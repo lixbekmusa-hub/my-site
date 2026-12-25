@@ -1,0 +1,6 @@
+{
+  "name": "NetGuard Academy",
+  "description": "Интерактивный учебный портал по сетевой безопасности и готовый Python-проект NetGuard для портфолио на GitHub и деплоя на Cloudflare Pages.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
