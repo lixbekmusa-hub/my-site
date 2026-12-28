@@ -356,8 +356,8 @@ export function MiniPacketTracer() {
                 onClick={() => handleLoadPreset(p.id)}
                 className={`px-3 py-1.5 text-xs font-semibold rounded-xl border transition-colors cursor-pointer whitespace-nowrap ${
                   topology.id === p.id
-                    ? 'bg-cyan-600 text-white border-cyan-600 dark:bg-cyan-400/15 dark:text-cyan-200 dark:border-cyan-400/45'
-                    : 'border-slate-200 dark:border-white/[0.08] text-slate-700 dark:text-slate-300 hover:border-cyan-500/40'
+                    ? 'bg-flame-600 text-white border-flame-600 dark:bg-flame-400/15 dark:text-flame-200 dark:border-flame-400/45'
+                    : 'border-warm-200 dark:border-white/[0.08] text-warm-700 dark:text-warm-300 hover:border-flame-500/40'
                 }`}
               >
                 {p.name}
@@ -369,7 +369,7 @@ export function MiniPacketTracer() {
             <button
               type="button"
               onClick={handleExportJson}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:border-cyan-500/40 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-warm-200 dark:border-white/[0.1] text-warm-700 dark:text-warm-200 hover:border-flame-500/40 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               <span>JSON</span>
@@ -377,7 +377,7 @@ export function MiniPacketTracer() {
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:border-cyan-500/40 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-warm-200 dark:border-white/[0.1] text-warm-700 dark:text-warm-200 hover:border-flame-500/40 cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" />
               <span>Импорт</span>
@@ -392,7 +392,7 @@ export function MiniPacketTracer() {
             <button
               type="button"
               onClick={() => handleLoadPreset(topology.id)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-warm-200 dark:border-white/[0.1] text-warm-600 dark:text-warm-400 hover:text-warm-900 dark:hover:text-warm-100 cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               <span>Сброс</span>
@@ -401,7 +401,7 @@ export function MiniPacketTracer() {
         </div>
 
         {/* Add nodes + link toggle */}
-        <div className="pt-2.5 border-t border-slate-200/80 dark:border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+        <div className="pt-2.5 border-t border-warm-200/80 dark:border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             {([
               { kind: 'pc', label: 'ПК' },
@@ -413,9 +413,9 @@ export function MiniPacketTracer() {
                 key={item.kind}
                 type="button"
                 onClick={() => handleAddDevice(item.kind)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-white/[0.1] bg-white/70 dark:bg-white/[0.04] text-slate-800 dark:text-slate-200 hover:border-cyan-500/45 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-warm-200 dark:border-white/[0.1] bg-white/70 dark:bg-white/[0.04] text-warm-800 dark:text-warm-200 hover:border-flame-500/45 cursor-pointer"
               >
-                <Plus className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                <Plus className="w-3.5 h-3.5 text-flame-600 dark:text-flame-400" />
                 <span>{item.label}</span>
               </button>
             ))}
@@ -428,8 +428,8 @@ export function MiniPacketTracer() {
               }}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
                 linkMode
-                  ? 'bg-amber-500/20 border-amber-500/50 text-amber-700 dark:text-amber-300'
-                  : 'border-slate-200 dark:border-white/[0.1] bg-white/70 dark:bg-white/[0.04] text-slate-800 dark:text-slate-200 hover:border-cyan-500/45'
+                  ? 'bg-flame-500/20 border-flame-500/50 text-flame-700 dark:text-flame-300'
+                  : 'border-warm-200 dark:border-white/[0.1] bg-white/70 dark:bg-white/[0.04] text-warm-800 dark:text-warm-200 hover:border-flame-500/45'
               }`}
             >
               <Cable className="w-3.5 h-3.5" />
@@ -449,7 +449,7 @@ export function MiniPacketTracer() {
         </div>
 
         {statusNotice && (
-          <div className="text-xs text-cyan-700 dark:text-cyan-300 font-medium">
+          <div className="text-xs text-flame-700 dark:text-flame-300 font-medium">
             {statusNotice}
           </div>
         )}
@@ -477,7 +477,7 @@ export function MiniPacketTracer() {
                 aria-label="Устройство-источник"
                 value={srcId}
                 onChange={(e) => setSrcId(e.target.value)}
-                className="px-3 py-2 text-xs font-mono rounded-xl border border-slate-300 dark:border-white/[0.1] bg-white dark:bg-slate-950/80 text-slate-900 dark:text-slate-100"
+                className="px-3 py-2 text-xs font-mono rounded-xl border border-warm-300 dark:border-white/[0.1] bg-white dark:bg-warm-950/80 text-warm-900 dark:text-warm-100"
               >
                 {topology.devices.map((d) => (
                   <option key={d.id} value={d.id}>
@@ -486,7 +486,7 @@ export function MiniPacketTracer() {
                 ))}
               </select>
 
-              <span className="text-xs text-slate-400 font-mono">→</span>
+              <span className="text-xs text-warm-400 font-mono">→</span>
 
               <input
                 type="text"
@@ -494,14 +494,14 @@ export function MiniPacketTracer() {
                 value={dstIp}
                 onChange={(e) => setDstIp(e.target.value)}
                 placeholder="IP назначения"
-                className="w-36 px-3 py-2 text-xs font-mono rounded-xl border border-slate-300 dark:border-white/[0.1] bg-white dark:bg-slate-950/80 text-slate-900 dark:text-slate-100"
+                className="w-36 px-3 py-2 text-xs font-mono rounded-xl border border-warm-300 dark:border-white/[0.1] bg-white dark:bg-warm-950/80 text-warm-900 dark:text-warm-100"
               />
 
               <select
                 aria-label="Протокол"
                 value={protocol}
                 onChange={(e) => setProtocol(e.target.value as PacketProtocol)}
-                className="px-3 py-2 text-xs font-mono rounded-xl border border-slate-300 dark:border-white/[0.1] bg-white dark:bg-slate-950/80 text-slate-900 dark:text-slate-100"
+                className="px-3 py-2 text-xs font-mono rounded-xl border border-warm-300 dark:border-white/[0.1] bg-white dark:bg-warm-950/80 text-warm-900 dark:text-warm-100"
               >
                 <option value="ICMP">ICMP (ping)</option>
                 <option value="ARP">ARP</option>
@@ -511,7 +511,7 @@ export function MiniPacketTracer() {
               <button
                 type="button"
                 onClick={handleLaunchPacket}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-cyan-600 text-white hover:bg-cyan-500 dark:bg-cyan-400 dark:text-[#080B11] dark:hover:bg-cyan-300 cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-flame-600 text-white hover:bg-flame-500 dark:bg-flame-400 dark:text-[color:var(--ng-console)] dark:hover:bg-flame-300 cursor-pointer whitespace-nowrap"
               >
                 <Send className="w-3.5 h-3.5" />
                 <span>Отправить пакет</span>
@@ -519,7 +519,7 @@ export function MiniPacketTracer() {
             </div>
 
             {simResult && (
-              <div className="pt-2.5 border-t border-slate-200/80 dark:border-white/[0.06] space-y-2.5">
+              <div className="pt-2.5 border-t border-warm-200/80 dark:border-white/[0.06] space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span
                     className={`font-semibold ${
@@ -540,7 +540,7 @@ export function MiniPacketTracer() {
                           setPlaying(false);
                           setHopIdx((h) => Math.max(0, h - 1));
                         }}
-                        className="p-1.5 rounded-lg border border-slate-200 dark:border-white/[0.1] cursor-pointer"
+                        className="p-1.5 rounded-lg border border-warm-200 dark:border-white/[0.1] cursor-pointer"
                       >
                         <SkipBack className="w-3.5 h-3.5" />
                       </button>
@@ -548,7 +548,7 @@ export function MiniPacketTracer() {
                         type="button"
                         aria-label={playing ? 'Пауза' : 'Воспроизвести'}
                         onClick={() => setPlaying((p) => !p)}
-                        className="p-1.5 rounded-lg border border-slate-200 dark:border-white/[0.1] cursor-pointer"
+                        className="p-1.5 rounded-lg border border-warm-200 dark:border-white/[0.1] cursor-pointer"
                       >
                         {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                       </button>
@@ -559,7 +559,7 @@ export function MiniPacketTracer() {
                           setPlaying(false);
                           setHopIdx((h) => Math.min(simResult.events.length - 1, h + 1));
                         }}
-                        className="p-1.5 rounded-lg border border-slate-200 dark:border-white/[0.1] cursor-pointer"
+                        className="p-1.5 rounded-lg border border-warm-200 dark:border-white/[0.1] cursor-pointer"
                       >
                         <SkipForward className="w-3.5 h-3.5" />
                       </button>
@@ -572,7 +572,7 @@ export function MiniPacketTracer() {
                     className={`p-3 rounded-xl border text-xs space-y-1.5 ${
                       activeEvent.status === 'drop'
                         ? 'border-rose-500/40 bg-rose-500/10 text-rose-950 dark:text-rose-100'
-                        : 'border-cyan-500/35 bg-cyan-500/[0.07] text-slate-800 dark:text-slate-100'
+                        : 'border-flame-500/35 bg-flame-500/[0.07] text-warm-800 dark:text-warm-100'
                     }`}
                   >
                     <div className="font-mono text-[11px] flex flex-wrap gap-x-4 gap-y-1 opacity-90">
@@ -582,12 +582,12 @@ export function MiniPacketTracer() {
                       <span>TTL: {activeEvent.ttl}</span>
                     </div>
                     {activeEvent.matchedRule && (
-                      <div className="font-mono text-[11px] text-cyan-700 dark:text-cyan-300">
+                      <div className="font-mono text-[11px] text-flame-700 dark:text-flame-300">
                         Правило / маршрут: {activeEvent.matchedRule}
                       </div>
                     )}
                     {activeEvent.natNote && (
-                      <div className="font-mono text-[11px] text-violet-700 dark:text-violet-300">
+                      <div className="font-mono text-[11px] text-flame-700 dark:text-flame-300">
                         {activeEvent.natNote}
                       </div>
                     )}

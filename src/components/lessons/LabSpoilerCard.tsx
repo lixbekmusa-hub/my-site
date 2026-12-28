@@ -17,7 +17,7 @@ export function LabSpoilerCard({
 
   return (
     <div className="space-y-4">
-      <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+      <p className="text-sm text-warm-700 dark:text-warm-200 leading-relaxed">
         {task}
       </p>
 
@@ -32,7 +32,7 @@ export function LabSpoilerCard({
               <button
                 type="button"
                 onClick={() => setUnlocked(false)}
-                className="text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 cursor-pointer"
+                className="text-xs font-medium text-warm-500 hover:text-warm-900 dark:text-warm-400 dark:hover:text-warm-100 cursor-pointer"
               >
                 Скрыть
               </button>
@@ -43,22 +43,22 @@ export function LabSpoilerCard({
           <button
             type="button"
             onClick={() => setUnlocked(true)}
-            className="group w-full rounded-2xl border border-slate-300/80 dark:border-white/[0.1] bg-gradient-to-br from-cyan-500/[0.08] via-slate-900/5 to-violet-500/[0.08] dark:from-cyan-500/[0.09] dark:via-slate-950/60 dark:to-violet-500/[0.09] backdrop-blur-md p-6 flex flex-col sm:flex-row items-center justify-between gap-4 cursor-pointer transition-all hover:border-cyan-500/40"
+            className="group w-full rounded-2xl border border-warm-300/80 dark:border-white/[0.1] bg-gradient-to-br from-flame-500/[0.08] via-warm-900/5 to-flame-500/[0.08] dark:from-flame-500/[0.09] dark:via-warm-950/60 dark:to-flame-500/[0.09] backdrop-blur-md p-6 flex flex-col sm:flex-row items-center justify-between gap-4 cursor-pointer transition-all hover:border-flame-500/40"
           >
             <div className="flex items-center gap-3.5 text-left">
-              <div className="w-10 h-10 rounded-xl bg-slate-900/10 dark:bg-white/[0.06] border border-slate-300/60 dark:border-white/[0.1] flex items-center justify-center shrink-0 transition-transform group-hover:scale-105">
-                <Lock className="w-4 h-4 text-cyan-700 dark:text-cyan-400" />
+              <div className="w-10 h-10 rounded-xl bg-warm-900/10 dark:bg-white/[0.06] border border-warm-300/60 dark:border-white/[0.1] flex items-center justify-center shrink-0 transition-transform group-hover:scale-105">
+                <Lock className="w-4 h-4 text-flame-700 dark:text-flame-400" />
               </div>
               <div>
-                <div className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                <div className="font-display text-sm font-semibold text-warm-900 dark:text-warm-100">
                   Показать решение
                 </div>
-                <div className="text-xs text-slate-600 dark:text-slate-400">
+                <div className="text-xs text-warm-600 dark:text-warm-400">
                   Сначала попробуйте выполнить задание сами, затем сверьтесь с эталоном.
                 </div>
               </div>
             </div>
-            <span className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-cyan-600 text-white dark:bg-cyan-500 dark:text-slate-950 whitespace-nowrap shrink-0">
+            <span className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-flame-600 text-white dark:bg-flame-500 dark:text-warm-950 whitespace-nowrap shrink-0">
               Разблокировать
             </span>
           </button>

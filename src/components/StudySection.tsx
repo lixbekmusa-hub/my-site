@@ -1,3 +1,5 @@
+import { portalHref } from '../navigation/portalRoute';
+import { FlightTitle } from './PortalMotion';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
@@ -207,6 +209,9 @@ function renderLessonComponent(
 
 interface StudySectionProps {
   activeTab: StudyTabId;
+  openLessonId: string | null;
+  onOpenLesson: (id: string) => void;
+  onCloseLesson: () => void;
   onChangeTab: (tab: StudyTabId) => void;
   completedIds: string[];
   onToggleCompleted: (id: string) => void;
@@ -217,6 +222,9 @@ interface StudySectionProps {
 
 export function StudySection({
   activeTab,
+  openLessonId,
+  onOpenLesson,
+  onCloseLesson,
   onChangeTab,
   completedIds,
   onToggleCompleted,
@@ -227,7 +235,6 @@ export function StudySection({
   const [search, setSearch] = useState('');
   const [levelFilter, setLevelFilter] = useState<'Все' | DifficultyLevel>('Все');
   const [showAddForm, setShowAddForm] = useState(false);
-  const [openLessonId, setOpenLessonId] = useState<string | null>(null);
 
   const [newTitle, setNewTitle] = useState('');
   const [newUrl, setNewUrl] = useState('');
@@ -239,10 +246,6 @@ export function StudySection({
   const [ghCache, setGhCache] = useState<GitHubCachePayload | null>(loadGitHubCache);
   const [ghLoading, setGhLoading] = useState(false);
   const [ghError, setGhError] = useState('');
-
-  useEffect(() => {
-    setOpenLessonId(null);
-  }, [activeTab]);
 
   const allSources = useMemo<SourceItem[]>(
     () => [...customResources.map(toSourceItem), ...SOURCES_CATALOG],
@@ -383,11 +386,6 @@ export function StudySection({
     return fuzzySearchSources(allSources, search, activeTab, levelFilter);
   }, [activeTab, allSources, levelFilter, search]);
 
-  const handleOpenLesson = (id: string) => {
-    setOpenLessonId(id);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
-
   const handleSubmitNew = (e: React.FormEvent) => {
     e.preventDefault();
     const title = newTitle.trim();
@@ -469,13 +467,11 @@ export function StudySection({
         <div className="flex items-center gap-5 min-w-0">
           <CircularProgressRing percent={totalOverallPercent} size={82} strokeWidth={6} />
           <div className="space-y-1.5 min-w-0">
-            <p className="text-xs font-mono font-medium text-cyan-700 dark:text-cyan-400 tabular-nums">
+            <p className="text-xs font-mono font-medium text-flame-700 dark:text-flame-400 tabular-nums">
               {completedTotalLessons} / {READY_LESSONS.length} уроков пройдено
             </p>
-            <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white text-balance">
-              Учеба и практика
-            </h1>
-            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 max-w-[62ch]">
+            <FlightTitle className="font-display text-2xl sm:text-3xl font-extrabold text-warm-900 dark:text-white text-balance">Учеба и практика</FlightTitle>
+            <p className="text-xs sm:text-sm text-warm-600 dark:text-warm-400 max-w-[62ch]">
               Пять практических направлений по 30 уроков, живой каталог GitHub-проектов и
               встроенный симулятор локальной сети.
             </p>
@@ -489,7 +485,7 @@ export function StudySection({
               setNewCategory(activeTab);
               setShowAddForm((prev) => !prev);
             }}
-            className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-xl border border-slate-300 dark:border-white/[0.12] bg-white/80 dark:bg-white/[0.04] text-slate-800 dark:text-slate-100 hover:border-cyan-500/40 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-xl border border-warm-300 dark:border-white/[0.12] bg-white/80 dark:bg-white/[0.04] text-warm-800 dark:text-warm-100 hover:border-flame-500/40 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4" />
             <span>{showAddForm ? 'Скрыть форму' : 'Добавить источник'}</span>
@@ -501,7 +497,7 @@ export function StudySection({
       {showAddForm && (
         <ObsidianPanel padding="md">
           <form onSubmit={handleSubmitNew} className="space-y-4">
-            <div className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
+            <div className="font-display text-sm font-bold text-warm-900 dark:text-warm-100">
               Добавить свой справочник или GitHub-репозиторий
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -510,19 +506,19 @@ export function StudySection({
                 value={newTitle}
                 onChange={(e) => setNewTitle(e.target.value)}
                 placeholder="Название"
-                className="px-3.5 py-2.5 text-sm rounded-xl border border-slate-300 dark:border-white/[0.1] bg-white dark:bg-slate-950/70 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                className="px-3.5 py-2.5 text-sm rounded-xl border border-warm-300 dark:border-white/[0.1] bg-white dark:bg-warm-950/70 text-warm-900 dark:text-warm-100 focus:outline-none focus:ring-2 focus:ring-flame-500"
               />
               <input
                 type="text"
                 value={newUrl}
                 onChange={(e) => setNewUrl(e.target.value)}
                 placeholder="URL (https://...)"
-                className="px-3.5 py-2.5 text-sm rounded-xl border border-slate-300 dark:border-white/[0.1] bg-white dark:bg-slate-950/70 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                className="px-3.5 py-2.5 text-sm rounded-xl border border-warm-300 dark:border-white/[0.1] bg-white dark:bg-warm-950/70 text-warm-900 dark:text-warm-100 focus:outline-none focus:ring-2 focus:ring-flame-500"
               />
               <select
                 value={newCategory}
                 onChange={(e) => setNewCategory(e.target.value as StudyCategoryId)}
-                className="px-3.5 py-2.5 text-sm rounded-xl border border-slate-300 dark:border-white/[0.1] bg-white dark:bg-slate-950/70 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                className="px-3.5 py-2.5 text-sm rounded-xl border border-warm-300 dark:border-white/[0.1] bg-white dark:bg-warm-950/70 text-warm-900 dark:text-warm-100 focus:outline-none focus:ring-2 focus:ring-flame-500"
               >
                 {STUDY_CATEGORIES.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -533,7 +529,7 @@ export function StudySection({
               <select
                 value={newLevel}
                 onChange={(e) => setNewLevel(e.target.value as DifficultyLevel)}
-                className="px-3.5 py-2.5 text-sm rounded-xl border border-slate-300 dark:border-white/[0.1] bg-white dark:bg-slate-950/70 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                className="px-3.5 py-2.5 text-sm rounded-xl border border-warm-300 dark:border-white/[0.1] bg-white dark:bg-warm-950/70 text-warm-900 dark:text-warm-100 focus:outline-none focus:ring-2 focus:ring-flame-500"
               >
                 <option value="С нуля">С нуля</option>
                 <option value="Средний">Средний</option>
@@ -546,11 +542,11 @@ export function StudySection({
                 value={newDesc}
                 onChange={(e) => setNewDesc(e.target.value)}
                 placeholder="Короткое описание…"
-                className="flex-1 px-3.5 py-2.5 text-sm rounded-xl border border-slate-300 dark:border-white/[0.1] bg-white dark:bg-slate-950/70 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                className="flex-1 px-3.5 py-2.5 text-sm rounded-xl border border-warm-300 dark:border-white/[0.1] bg-white dark:bg-warm-950/70 text-warm-900 dark:text-warm-100 focus:outline-none focus:ring-2 focus:ring-flame-500"
               />
               <button
                 type="submit"
-                className="px-5 py-2.5 text-sm font-semibold text-white bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-400 dark:text-[#080B11] rounded-xl cursor-pointer whitespace-nowrap"
+                className="px-5 py-2.5 text-sm font-semibold text-white bg-flame-600 hover:bg-flame-500 dark:bg-flame-400 dark:text-[color:var(--ng-console)] rounded-xl cursor-pointer whitespace-nowrap"
               >
                 Сохранить
               </button>
@@ -579,8 +575,8 @@ export function StudySection({
                 onClick={() => setLevelFilter(lvl)}
                 className={`px-3.5 py-1.5 text-xs font-semibold rounded-xl border transition-all cursor-pointer whitespace-nowrap ${
                   levelFilter === lvl
-                    ? 'bg-cyan-600 text-white border-cyan-600 shadow-[0_0_18px_-5px_rgba(6,182,212,0.55)] dark:bg-cyan-400/15 dark:text-cyan-200 dark:border-cyan-400/45'
-                    : 'obsidian-panel text-slate-700 dark:text-slate-300 hover:border-cyan-500/35'
+                    ? 'bg-flame-600 text-white border-flame-600 shadow-[0_0_18px_-5px_color-mix(in_srgb,var(--ng-accent)_55%,transparent)] dark:bg-flame-400/15 dark:text-flame-200 dark:border-flame-400/45'
+                    : 'obsidian-panel text-warm-700 dark:text-warm-300 hover:border-flame-500/35'
                 }`}
               >
                 {lvl}
@@ -589,7 +585,7 @@ export function StudySection({
           </div>
 
           <div className="relative w-full sm:w-72">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-4 h-4 text-warm-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="search"
               value={search}
@@ -599,27 +595,33 @@ export function StudySection({
                   ? 'Поиск по репозиториям и тегам…'
                   : 'Поиск по урокам и источникам…'
               }
-              className="w-full pl-10 pr-3.5 py-2.5 text-xs rounded-xl obsidian-panel text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+              className="w-full pl-10 pr-3.5 py-2.5 text-xs rounded-xl obsidian-panel text-warm-900 dark:text-warm-100 placeholder:text-warm-400 dark:placeholder:text-warm-500 focus:outline-none focus:ring-2 focus:ring-flame-500"
             />
           </div>
         </div>
       )}
 
+      {openLessonId && !activeLesson && (
+        <div role="status" className="obsidian-panel p-4">
+          Урок по этому адресу не найден. Выберите урок из списка ниже.
+        </div>
+      )}
+
       {/* Main Content Area */}
       {activeLesson ? (
-        <div className="space-y-6 animate-ng-fade-up">
+        <div key={activeLesson.id} className="space-y-6 animate-ng-fade-up" data-lesson-id={activeLesson.id}>
           {/* Top Lesson Nav Bar */}
           <ObsidianPanel padding="sm" className="flex flex-wrap items-center justify-between gap-3">
             <button
               type="button"
-              onClick={() => setOpenLessonId(null)}
-              className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.05] transition-colors cursor-pointer"
+              onClick={onCloseLesson}
+              className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-semibold rounded-lg border border-warm-200 dark:border-white/[0.1] text-warm-700 dark:text-warm-200 hover:bg-warm-100 dark:hover:bg-white/[0.05] transition-colors cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Назад к списку</span>
             </button>
 
-            <div className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+            <div className="text-xs font-mono text-warm-500 dark:text-warm-400 tabular-nums">
               {activeCategoryMeta?.shortTitle} → Урок{' '}
               {String(activeLesson.order).padStart(2, '0')} /{' '}
               {String(sectionReadyLessons.length).padStart(2, '0')}
@@ -629,8 +631,8 @@ export function StudySection({
               <button
                 type="button"
                 disabled={!prevLesson}
-                onClick={() => prevLesson && handleOpenLesson(prevLesson.id)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.05] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                onClick={() => prevLesson && onOpenLesson(prevLesson.id)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-warm-200 dark:border-white/[0.1] text-warm-700 dark:text-warm-200 hover:bg-warm-100 dark:hover:bg-white/[0.05] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 <span>Назад</span>
@@ -638,13 +640,18 @@ export function StudySection({
               <button
                 type="button"
                 disabled={!nextLesson}
-                onClick={() => nextLesson && handleOpenLesson(nextLesson.id)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-cyan-600 text-white hover:bg-cyan-500 dark:bg-cyan-400 dark:text-[#080B11] dark:hover:bg-cyan-300 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                onClick={() => nextLesson && onOpenLesson(nextLesson.id)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-flame-600 text-white hover:bg-flame-500 dark:bg-flame-400 dark:text-[color:var(--ng-console)] dark:hover:bg-flame-300 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               >
                 <span>Следующий урок</span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>
+          </ObsidianPanel>
+
+          <ObsidianPanel padding="sm" className="space-y-1">
+            <h2 className="font-display font-bold">Цель урока</h2>
+            <p className="text-sm text-warm-700 dark:text-warm-300">{activeLesson.objective ?? activeLesson.summary}</p>
           </ObsidianPanel>
 
           {renderLessonComponent(
@@ -659,11 +666,8 @@ export function StudySection({
           <ObsidianPanel padding="sm" className="flex flex-wrap items-center justify-between gap-3">
             <button
               type="button"
-              onClick={() => {
-                setOpenLessonId(null);
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.05] cursor-pointer"
+              onClick={onCloseLesson}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl border border-warm-200 dark:border-white/[0.1] text-warm-700 dark:text-warm-200 hover:bg-warm-100 dark:hover:bg-white/[0.05] cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>К списку «{activeCategoryMeta?.shortTitle}»</span>
@@ -673,8 +677,8 @@ export function StudySection({
               {prevLesson && (
                 <button
                   type="button"
-                  onClick={() => handleOpenLesson(prevLesson.id)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.05] cursor-pointer"
+                  onClick={() => onOpenLesson(prevLesson.id)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl border border-warm-200 dark:border-white/[0.1] text-warm-700 dark:text-warm-200 hover:bg-warm-100 dark:hover:bg-white/[0.05] cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
                   <span>Предыдущий урок</span>
@@ -683,8 +687,8 @@ export function StudySection({
               {nextLesson && (
                 <button
                   type="button"
-                  onClick={() => handleOpenLesson(nextLesson.id)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-cyan-600 text-white hover:bg-cyan-500 dark:bg-cyan-400 dark:text-[#080B11] dark:hover:bg-cyan-300 shadow-[0_0_22px_-6px_rgba(6,182,212,0.6)] cursor-pointer"
+                  onClick={() => onOpenLesson(nextLesson.id)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-flame-600 text-white hover:bg-flame-500 dark:bg-flame-400 dark:text-[color:var(--ng-console)] dark:hover:bg-flame-300 shadow-[0_0_22px_-6px_color-mix(in_srgb,var(--ng-accent)_60%,transparent)] cursor-pointer"
                 >
                   <span>Следующий урок</span>
                   <ArrowRight className="w-3.5 h-3.5" />
@@ -699,10 +703,10 @@ export function StudySection({
           <div className="space-y-4">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
               <div className="space-y-1">
-                <h2 className="font-display text-2xl font-bold text-slate-900 dark:text-white">
+                <h2 className="font-display text-2xl font-bold text-warm-900 dark:text-white">
                   {activeCategoryMeta?.title}
                 </h2>
-                <p className="text-sm text-slate-600 dark:text-slate-400 max-w-[70ch]">
+                <p className="text-sm text-warm-600 dark:text-warm-400 max-w-[70ch]">
                   {activeCategoryMeta?.subtitle}
                 </p>
               </div>
@@ -710,7 +714,7 @@ export function StudySection({
               {activeTab === 'github' && (
                 <div className="flex flex-wrap items-center gap-3 shrink-0">
                   {ghCache && (
-                    <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                    <span className="text-xs font-mono text-warm-500 dark:text-warm-400 tabular-nums">
                       кеш:{' '}
                       {new Date(ghCache.fetchedAt).toLocaleTimeString('ru-RU', {
                         hour: '2-digit',
@@ -722,7 +726,7 @@ export function StudySection({
                     type="button"
                     onClick={() => void fetchGitHubMetadata()}
                     disabled={ghLoading}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-400 dark:text-[#080B11] dark:hover:bg-cyan-300 rounded-xl shadow-[0_0_22px_-6px_rgba(6,182,212,0.55)] transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-flame-600 hover:bg-flame-500 dark:bg-flame-400 dark:text-[color:var(--ng-console)] dark:hover:bg-flame-300 rounded-xl shadow-[0_0_22px_-6px_color-mix(in_srgb,var(--ng-accent)_55%,transparent)] transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${ghLoading ? 'animate-spin' : ''}`} />
                     <span>{ghLoading ? 'Синхронизация…' : 'Синхронизировать с GitHub'}</span>
@@ -748,22 +752,16 @@ export function StudySection({
               {/* Section Progress Bar */}
               <ObsidianPanel padding="md" className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-slate-900 dark:text-slate-100 inline-flex items-center gap-2">
-                    <BookOpen className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                  <span className="font-semibold text-warm-900 dark:text-warm-100 inline-flex items-center gap-2">
+                    <BookOpen className="w-4 h-4 text-flame-600 dark:text-flame-400" />
                     <span>Прогресс раздела</span>
                   </span>
-                  <span className="text-slate-600 dark:text-slate-400 tabular-nums font-mono">
+                  <span className="text-warm-600 dark:text-warm-400 tabular-nums font-mono">
                     {sectionDoneCount} / {sectionReadyLessons.length} ({sectionPercent}%)
                   </span>
                 </div>
-                <div className="h-2 rounded-full bg-slate-200 dark:bg-white/[0.06] overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-emerald-500 transition-all duration-500"
-                    style={{
-                      width: `${sectionPercent}%`,
-                      boxShadow: sectionPercent > 0 ? '0 0 12px rgba(6, 182, 212, 0.5)' : undefined,
-                    }}
-                  />
+                <div className="ng-charge" data-full={sectionPercent === 100} role="progressbar" aria-label="Прогресс раздела" aria-valuenow={sectionPercent}>
+                  <div style={{ transform: `scaleX(${sectionPercent / 100})` }} />
                 </div>
               </ObsidianPanel>
 
@@ -773,7 +771,7 @@ export function StudySection({
                   {/* Connecting vertical line */}
                   <span
                     aria-hidden="true"
-                    className="absolute left-[11px] sm:left-[15px] top-4 bottom-4 w-px bg-gradient-to-b from-cyan-500/40 via-slate-300 dark:via-white/[0.1] to-emerald-500/40"
+                    className="absolute left-[11px] sm:left-[15px] top-4 bottom-4 w-px bg-gradient-to-b from-flame-500/40 via-warm-300 dark:via-white/[0.1] to-emerald-500/40"
                   />
 
                   {filteredReadyLessons.map((lesson) => {
@@ -786,7 +784,7 @@ export function StudySection({
                           className={`absolute -left-6 sm:-left-8 top-1/2 -translate-y-1/2 w-[22px] sm:w-[30px] h-[22px] sm:h-[30px] rounded-full flex items-center justify-center font-mono text-[10px] sm:text-[11px] font-bold border transition-colors ${
                             done
                               ? 'bg-emerald-500/20 border-emerald-500/70 text-emerald-600 dark:text-emerald-300'
-                              : 'bg-white dark:bg-[#0B0F17] border-slate-300 dark:border-white/[0.14] text-cyan-700 dark:text-cyan-400'
+                              : 'bg-white dark:bg-[color:var(--ng-console)] border-warm-300 dark:border-white/[0.14] text-flame-700 dark:text-flame-400'
                           }`}
                         >
                           {String(lesson.order).padStart(2, '0')}
@@ -797,19 +795,23 @@ export function StudySection({
                             done ? 'border-emerald-500/35 dark:border-emerald-500/30' : ''
                           }`}
                         >
-                          <button
-                            type="button"
-                            onClick={() => handleOpenLesson(lesson.id)}
+                          <a
+                            href={portalHref({ section: 'study', tab: lesson.section, lessonId: lesson.id })}
+                            onClick={(event) => {
+                              if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+                              event.preventDefault();
+                              onOpenLesson(lesson.id);
+                            }}
                             className="flex-1 text-left flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer min-w-0"
                           >
                             <div className="min-w-0 space-y-1">
-                              <h3 className="font-display text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
+                              <h3 className="font-display text-sm sm:text-base font-bold text-warm-900 dark:text-warm-100">
                                 {lesson.title}
                               </h3>
-                              <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
+                              <p className="text-xs text-warm-600 dark:text-warm-400 line-clamp-2">
                                 {lesson.summary}
                               </p>
-                              <div className="pt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                              <div className="pt-1 flex flex-wrap items-center gap-2 text-xs text-warm-500 dark:text-warm-400">
                                 <DifficultyText level={lesson.level} />
                                 <span aria-hidden="true">·</span>
                                 <span className="inline-flex items-center gap-1 tabular-nums">
@@ -827,11 +829,11 @@ export function StudySection({
                               </div>
                             </div>
 
-                            <span className="text-xs font-semibold text-cyan-700 dark:text-cyan-400 whitespace-nowrap shrink-0 inline-flex items-center gap-1">
+                            <span className="text-xs font-semibold text-flame-700 dark:text-flame-400 whitespace-nowrap shrink-0 inline-flex items-center gap-1">
                               <span>Открыть</span>
                               <ArrowRight className="w-3.5 h-3.5" />
                             </span>
-                          </button>
+                          </a>
 
                           <button
                             type="button"
@@ -839,12 +841,12 @@ export function StudySection({
                               done ? 'Снять отметку о прохождении' : 'Отметить пройденным'
                             }
                             onClick={() => onToggleCompleted(lesson.id)}
-                            className="self-center p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer shrink-0"
+                            className="self-center p-2 rounded-xl hover:bg-warm-100 dark:hover:bg-white/[0.06] cursor-pointer shrink-0"
                           >
                             {done ? (
                               <CheckCircle2 className="w-5 h-5 text-emerald-500" />
                             ) : (
-                              <Circle className="w-5 h-5 text-slate-400 dark:text-slate-600" />
+                              <Circle className="w-5 h-5 text-warm-400 dark:text-warm-600" />
                             )}
                           </button>
                         </div>
@@ -853,7 +855,7 @@ export function StudySection({
                   })}
                 </div>
               ) : (
-                <ObsidianPanel padding="md" className="text-center text-xs text-slate-500 dark:text-slate-400">
+                <ObsidianPanel padding="md" className="text-center text-xs text-warm-500 dark:text-warm-400">
                   По текущему фильтру уроки не найдены.
                 </ObsidianPanel>
               )}
@@ -863,17 +865,17 @@ export function StudySection({
           {/* Sources Block OR GitHub Cards Only */}
           <section className="space-y-4">
             {isLessonSection(activeTab) && (
-              <div className="pt-6 border-t border-slate-200/80 dark:border-white/[0.07] flex items-center justify-between gap-3">
+              <div className="pt-6 border-t border-warm-200/80 dark:border-white/[0.07] flex items-center justify-between gap-3">
                 <div>
-                  <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                  <h3 className="font-display text-lg font-bold text-warm-900 dark:text-white">
                     Источники и справочники
                   </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  <p className="text-xs text-warm-500 dark:text-warm-400 mt-0.5">
                     Проверенная документация и площадки для практики по разделу «
                     {activeCategoryMeta?.shortTitle}».
                   </p>
                 </div>
-                <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                <span className="text-xs font-mono text-warm-500 dark:text-warm-400 tabular-nums shrink-0">
                   {visibleSources.length} шт.
                 </span>
               </div>
@@ -910,7 +912,7 @@ export function StudySection({
                 })}
               </div>
             ) : (
-              <ObsidianPanel padding="md" className="text-center text-xs text-slate-500 dark:text-slate-400">
+              <ObsidianPanel padding="md" className="text-center text-xs text-warm-500 dark:text-warm-400">
                 По текущему поиску источники не найдены.
               </ObsidianPanel>
             )}

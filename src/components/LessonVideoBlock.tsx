@@ -150,25 +150,25 @@ export function LessonVideoBlock({ lessonId, lessonTitle }: LessonVideoBlockProp
   };
 
   return (
-    <section className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">
+    <section className="p-6 rounded-2xl bg-white dark:bg-warm-900 border border-warm-200 dark:border-warm-800 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
+          <h3 className="font-display text-lg font-bold text-warm-900 dark:text-warm-100">
             Видео по теме
           </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+          <p className="text-xs text-warm-500 dark:text-warm-400 mt-0.5">
             Официальный плеер <code className="font-mono">youtube-nocookie.com</code> с параметрами <code className="font-mono">start</code>/<code className="font-mono">end</code> или ваш локальный файл. ID и таймкоды не выдумываются.
           </p>
         </div>
 
-        <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-50 dark:bg-slate-950">
+        <div className="inline-flex rounded-xl border border-warm-200 dark:border-warm-700 p-0.5 bg-warm-50 dark:bg-warm-950">
           <button
             type="button"
             onClick={() => setMode('youtube')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg cursor-pointer ${
               mode === 'youtube'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-500 dark:text-slate-400'
+                ? 'bg-white dark:bg-warm-800 text-warm-900 dark:text-warm-100 shadow-xs'
+                : 'text-warm-500 dark:text-warm-400'
             }`}
           >
             <Youtube className="w-3.5 h-3.5" />
@@ -179,8 +179,8 @@ export function LessonVideoBlock({ lessonId, lessonTitle }: LessonVideoBlockProp
             onClick={() => setMode('local')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg cursor-pointer ${
               mode === 'local'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-500 dark:text-slate-400'
+                ? 'bg-white dark:bg-warm-800 text-warm-900 dark:text-warm-100 shadow-xs'
+                : 'text-warm-500 dark:text-warm-400'
             }`}
           >
             <Film className="w-3.5 h-3.5" />
@@ -192,7 +192,7 @@ export function LessonVideoBlock({ lessonId, lessonTitle }: LessonVideoBlockProp
       {mode === 'youtube' ? (
         <div className="space-y-4">
           {savedYt ? (
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-950">
+            <div className="rounded-xl border border-warm-200 dark:border-warm-800 overflow-hidden bg-warm-950">
               <div className="aspect-video w-full">
                 <iframe
                   src={buildEmbedUrl(savedYt)}
@@ -203,12 +203,12 @@ export function LessonVideoBlock({ lessonId, lessonTitle }: LessonVideoBlockProp
                   className="w-full h-full border-0"
                 />
               </div>
-              <div className="px-4 py-3 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="px-4 py-3 bg-white dark:bg-warm-900 border-t border-warm-200 dark:border-warm-800 flex flex-wrap items-center justify-between gap-3 text-xs">
                 <div>
-                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                  <div className="font-semibold text-warm-900 dark:text-warm-100">
                     {savedYt.title}
                   </div>
-                  <div className="text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                  <div className="text-warm-500 dark:text-warm-400 mt-0.5 tabular-nums">
                     Автор: {savedYt.author}
                     {savedYt.startSec ? ` · start: ${savedYt.startSec}s` : ''}
                     {savedYt.endSec ? ` · end: ${savedYt.endSec}s` : ''}
@@ -217,7 +217,7 @@ export function LessonVideoBlock({ lessonId, lessonTitle }: LessonVideoBlockProp
                 <button
                   type="button"
                   onClick={handleClearYouTube}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-red-500 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-warm-300 dark:border-warm-700 text-warm-600 dark:text-warm-300 hover:text-red-500 cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>Заменить</span>
@@ -226,7 +226,7 @@ export function LessonVideoBlock({ lessonId, lessonTitle }: LessonVideoBlockProp
             </div>
           ) : (
             <form onSubmit={handleSaveYouTube} className="space-y-3">
-              <p className="text-xs text-slate-600 dark:text-slate-400">
+              <p className="text-xs text-warm-600 dark:text-warm-400">
                 Непроверенные ссылки не подставляются заранее. Вставьте проверенную ссылку на YouTube — видео сохранится для этого урока в <code className="font-mono">localStorage</code> и откроется через официальный <code className="font-mono">youtube-nocookie.com/embed</code>.
               </p>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -235,21 +235,21 @@ export function LessonVideoBlock({ lessonId, lessonTitle }: LessonVideoBlockProp
                   value={urlInput}
                   onChange={(e) => setUrlInput(e.target.value)}
                   placeholder="Ссылка YouTube или ID (например, https://youtu.be/...)"
-                  className="md:col-span-2 px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  className="md:col-span-2 px-3 py-2 text-sm rounded-lg border border-warm-300 dark:border-warm-700 bg-warm-50 dark:bg-warm-950 text-warm-900 dark:text-warm-100 focus:outline-none focus:ring-2 focus:ring-flame-500"
                 />
                 <input
                   type="text"
                   value={titleInput}
                   onChange={(e) => setTitleInput(e.target.value)}
                   placeholder="Название видео"
-                  className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  className="px-3 py-2 text-sm rounded-lg border border-warm-300 dark:border-warm-700 bg-warm-50 dark:bg-warm-950 text-warm-900 dark:text-warm-100 focus:outline-none focus:ring-2 focus:ring-flame-500"
                 />
                 <input
                   type="text"
                   value={authorInput}
                   onChange={(e) => setAuthorInput(e.target.value)}
                   placeholder="Автор / канал"
-                  className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  className="px-3 py-2 text-sm rounded-lg border border-warm-300 dark:border-warm-700 bg-warm-50 dark:bg-warm-950 text-warm-900 dark:text-warm-100 focus:outline-none focus:ring-2 focus:ring-flame-500"
                 />
                 <input
                   type="number"
@@ -257,7 +257,7 @@ export function LessonVideoBlock({ lessonId, lessonTitle }: LessonVideoBlockProp
                   value={startInput}
                   onChange={(e) => setStartInput(e.target.value)}
                   placeholder="start (сек, необязательно)"
-                  className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  className="px-3 py-2 text-sm rounded-lg border border-warm-300 dark:border-warm-700 bg-warm-50 dark:bg-warm-950 text-warm-900 dark:text-warm-100 font-mono focus:outline-none focus:ring-2 focus:ring-flame-500"
                 />
                 <input
                   type="number"
@@ -265,13 +265,13 @@ export function LessonVideoBlock({ lessonId, lessonTitle }: LessonVideoBlockProp
                   value={endInput}
                   onChange={(e) => setEndInput(e.target.value)}
                   placeholder="end (сек, необязательно)"
-                  className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  className="px-3 py-2 text-sm rounded-lg border border-warm-300 dark:border-warm-700 bg-warm-50 dark:bg-warm-950 text-warm-900 dark:text-warm-100 font-mono focus:outline-none focus:ring-2 focus:ring-flame-500"
                 />
               </div>
               {error && <p className="text-xs text-red-600 dark:text-red-400">{error}</p>}
               <button
                 type="submit"
-                className="px-4 py-2 text-xs font-semibold rounded-lg bg-sky-700 hover:bg-sky-800 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400 text-white cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-flame-700 hover:bg-flame-800 dark:bg-flame-500 dark:text-warm-950 dark:hover:bg-flame-400 text-white cursor-pointer"
               >
                 Подключить видео
               </button>
@@ -280,7 +280,7 @@ export function LessonVideoBlock({ lessonId, lessonTitle }: LessonVideoBlockProp
         </div>
       ) : (
         <div className="space-y-4">
-          <p className="text-xs text-slate-600 dark:text-slate-400">
+          <p className="text-xs text-warm-600 dark:text-warm-400">
             Для ваших собственных видео или роликов с лицензией, разрешающей переработку (например, CC-BY).
             Файл воспроизводится локально в браузере и никуда не загружается.
           </p>
@@ -291,28 +291,28 @@ export function LessonVideoBlock({ lessonId, lessonTitle }: LessonVideoBlockProp
               value={localAuthor}
               onChange={(e) => setLocalAuthor(e.target.value)}
               placeholder="Автор видео"
-              className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+              className="px-3 py-2 text-sm rounded-lg border border-warm-300 dark:border-warm-700 bg-warm-50 dark:bg-warm-950 text-warm-900 dark:text-warm-100 focus:outline-none focus:ring-2 focus:ring-flame-500"
             />
             <input
               type="text"
               value={localLicense}
               onChange={(e) => setLocalLicense(e.target.value)}
               placeholder="Лицензия (например, CC BY 4.0 / своё видео)"
-              className="px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+              className="px-3 py-2 text-sm rounded-lg border border-warm-300 dark:border-warm-700 bg-warm-50 dark:bg-warm-950 text-warm-900 dark:text-warm-100 focus:outline-none focus:ring-2 focus:ring-flame-500"
             />
           </div>
 
-          <label className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+          <label className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg border border-warm-300 dark:border-warm-700 bg-warm-50 dark:bg-warm-950 text-warm-800 dark:text-warm-200 hover:bg-warm-100 dark:hover:bg-warm-800 cursor-pointer">
             <Upload className="w-4 h-4" />
             <span>{localFileName ? `Выбрано: ${localFileName}` : 'Выбрать видеофайл (MP4/WebM)'}</span>
             <input type="file" accept="video/*" onChange={handleLocalFile} className="sr-only" />
           </label>
 
           {localUrl && (
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-950">
+            <div className="rounded-xl border border-warm-200 dark:border-warm-800 overflow-hidden bg-warm-950">
               <video controls src={localUrl} className="w-full max-h-[460px] block" />
-              <div className="px-4 py-2.5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
-                Файл: <strong className="text-slate-900 dark:text-slate-100">{localFileName}</strong>
+              <div className="px-4 py-2.5 bg-white dark:bg-warm-900 border-t border-warm-200 dark:border-warm-800 text-xs text-warm-600 dark:text-warm-400">
+                Файл: <strong className="text-warm-900 dark:text-warm-100">{localFileName}</strong>
                 {localAuthor ? ` · Автор: ${localAuthor}` : ''}
                 {localLicense ? ` · Лицензия: ${localLicense}` : ''}
               </div>

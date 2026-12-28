@@ -15,6 +15,7 @@ export interface CompactLesson {
   level: 'С нуля' | 'Средний' | 'Продвинутый';
   duration: string;
   summary: string;
+  objective?: string;
   tags: string[];
   plain: string;
   analogy: string;

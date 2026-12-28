@@ -1,3 +1,6 @@
+import type { NoteDraft } from '../features/notes/useNoteDraft';
+import { PersonalNotes } from './PersonalNotes';
+import { FlightTitle } from './PortalMotion';
 import { useMemo, useState } from 'react';
 import {
   CheckCircle2,
@@ -14,8 +17,7 @@ import {
 interface InterviewSectionProps {
   masteredIds: number[];
   onToggleMastered: (id: number) => void;
-  notes: string;
-  onChangeNotes: (value: string) => void;
+  noteDraft: NoteDraft;
 }
 
 type Mode = 'cards' | 'quiz' | 'notes';
@@ -33,8 +35,7 @@ const CATEGORIES: CategoryFilter[] = [
 export function InterviewSection({
   masteredIds,
   onToggleMastered,
-  notes,
-  onChangeNotes,
+  noteDraft,
 }: InterviewSectionProps) {
   const [mode, setMode] = useState<Mode>('cards');
   const [category, setCategory] = useState<CategoryFilter>('Все');
@@ -94,22 +95,20 @@ export function InterviewSection({
 
   return (
     <div className="space-y-8">
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-6">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-warm-200 dark:border-warm-800 pb-6">
         <div>
-          <p className="text-xs font-medium text-sky-800 dark:text-sky-400">
+          <p className="text-xs font-medium text-flame-800 dark:text-flame-400">
             Подготовка к техническому собеседованию · <span className="tabular-nums">{masteredIds.length} / {INTERVIEW_QUESTIONS.length}</span> изучено
           </p>
-          <h1 className="mt-1 font-display text-3xl font-bold text-slate-900 dark:text-slate-100 text-balance">
-            15 вопросов с ответами и самопроверка
-          </h1>
-          <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 max-w-[68ch]">
+          <FlightTitle className="mt-1 font-display text-3xl font-bold text-warm-900 dark:text-warm-100 text-balance">15 вопросов с ответами и самопроверка</FlightTitle>
+          <p className="mt-2 text-sm text-warm-600 dark:text-warm-400 max-w-[68ch]">
             Разбирайте вопросы по модулям NetGuard, проверяйте себя в режиме теста и сохраняйте
             личные конспекты прямо здесь — всё хранится в браузере.
           </p>
         </div>
 
         {/* Mode segmented control */}
-        <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-1 shrink-0 w-fit">
+        <div className="inline-flex rounded-xl border border-warm-200 dark:border-warm-800 bg-warm-100 dark:bg-warm-900 p-1 shrink-0 w-fit">
           {([
             ['cards', 'Карточки'],
             ['quiz', 'Тест'],
@@ -121,8 +120,8 @@ export function InterviewSection({
               onClick={() => setMode(id)}
               className={`px-4 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
                 mode === id
-                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  ? 'bg-white dark:bg-warm-800 text-warm-900 dark:text-warm-100 shadow-xs'
+                  : 'text-warm-600 dark:text-warm-400 hover:text-warm-900 dark:hover:text-warm-100'
               }`}
             >
               {label}
@@ -143,8 +142,8 @@ export function InterviewSection({
                   onClick={() => setCategory(cat)}
                   className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
                     category === cat
-                      ? 'bg-sky-700 text-white border-sky-700 dark:bg-sky-500 dark:text-slate-950 dark:border-sky-500'
-                      : 'bg-white text-slate-700 border-slate-200 hover:border-slate-400 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-800'
+                      ? 'bg-flame-700 text-white border-flame-700 dark:bg-flame-500 dark:text-warm-950 dark:border-flame-500'
+                      : 'bg-white text-warm-700 border-warm-200 hover:border-warm-400 dark:bg-warm-900 dark:text-warm-300 dark:border-warm-800'
                   }`}
                 >
                   {cat}
@@ -153,18 +152,18 @@ export function InterviewSection({
             </div>
 
             <div className="relative w-full md:w-64">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-4 h-4 text-warm-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Поиск по вопросам…"
-                className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-600"
+                className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-warm-300 dark:border-warm-700 bg-white dark:bg-warm-900 text-warm-900 dark:text-warm-100 focus:outline-none focus:ring-2 focus:ring-flame-600"
               />
             </div>
           </div>
 
-          <div className="divide-y divide-slate-200 dark:divide-slate-800 border-t border-b border-slate-200 dark:border-slate-800">
+          <div className="divide-y divide-warm-200 dark:divide-warm-800 border-t border-b border-warm-200 dark:border-warm-800">
             {filteredQuestions.map((item) => {
               const isOpen = expandedIds.includes(item.id);
               const mastered = masteredIds.includes(item.id);
@@ -176,8 +175,8 @@ export function InterviewSection({
                       onClick={() => toggleExpand(item.id)}
                       className="text-left flex-1 cursor-pointer group"
                     >
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                        <span className="font-mono font-semibold text-sky-800 dark:text-sky-400 tabular-nums">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-warm-500 dark:text-warm-400">
+                        <span className="font-mono font-semibold text-flame-800 dark:text-flame-400 tabular-nums">
                           {String(item.id).padStart(2, '0')}
                         </span>
                         <span aria-hidden="true">·</span>
@@ -193,7 +192,7 @@ export function InterviewSection({
                           </>
                         )}
                       </div>
-                      <h2 className="mt-1.5 font-display text-base sm:text-lg font-semibold text-slate-900 dark:text-slate-100 group-hover:text-sky-800 dark:group-hover:text-sky-300 transition-colors">
+                      <h2 className="mt-1.5 font-display text-base sm:text-lg font-semibold text-warm-900 dark:text-warm-100 group-hover:text-flame-800 dark:group-hover:text-flame-300 transition-colors">
                         {item.question}
                       </h2>
                     </button>
@@ -202,7 +201,7 @@ export function InterviewSection({
                       type="button"
                       onClick={() => toggleExpand(item.id)}
                       aria-label={isOpen ? 'Свернуть ответ' : 'Показать ответ'}
-                      className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                      className="p-2 rounded-lg text-warm-500 hover:bg-warm-100 dark:hover:bg-warm-800 cursor-pointer shrink-0"
                     >
                       {isOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
                     </button>
@@ -210,11 +209,11 @@ export function InterviewSection({
 
                   {isOpen && (
                     <div className="pt-1 space-y-4 max-w-[75ch]">
-                      <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
+                      <p className="text-sm text-warm-700 dark:text-warm-300 leading-relaxed">
                         {item.answer}
                       </p>
                       <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                        <p className="text-xs font-medium text-sky-800 dark:text-sky-400">
+                        <p className="text-xs font-medium text-flame-800 dark:text-flame-400">
                           Коротко: {item.takeaway}
                         </p>
                         <button
@@ -223,7 +222,7 @@ export function InterviewSection({
                           className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
                             mastered
                               ? 'bg-emerald-50 border-emerald-300 text-emerald-800 dark:bg-emerald-950/50 dark:border-emerald-800 dark:text-emerald-300'
-                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-200'
+                              : 'bg-white border-warm-300 text-warm-700 hover:bg-warm-50 dark:bg-warm-900 dark:border-warm-700 dark:text-warm-200'
                           }`}
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
@@ -240,19 +239,19 @@ export function InterviewSection({
       )}
 
       {mode === 'quiz' && (
-        <div className="max-w-[720px] p-6 sm:p-8 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-6">
+        <div className="max-w-[720px] p-6 sm:p-8 rounded-xl bg-white dark:bg-warm-900 border border-warm-200 dark:border-warm-800 space-y-6">
           {!quizFinished ? (
             <>
-              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+              <div className="flex items-center justify-between text-xs text-warm-500 dark:text-warm-400">
                 <span className="tabular-nums">
                   Вопрос {quizIndex + 1} из {INTERVIEW_QUESTIONS.length} · {currentQuiz.category}
                 </span>
-                <span className="tabular-nums font-semibold text-slate-800 dark:text-slate-200">
+                <span className="tabular-nums font-semibold text-warm-800 dark:text-warm-200">
                   Счёт: {score}
                 </span>
               </div>
 
-              <h2 className="font-display text-xl font-bold text-slate-900 dark:text-slate-100 leading-snug">
+              <h2 className="font-display text-xl font-bold text-warm-900 dark:text-warm-100 leading-snug">
                 {currentQuiz.question}
               </h2>
 
@@ -263,7 +262,7 @@ export function InterviewSection({
                   const isChosen = idx === selectedOption;
 
                   let style =
-                    'bg-slate-50 border-slate-200 text-slate-800 hover:border-sky-500 dark:bg-slate-950 dark:border-slate-800 dark:text-slate-200';
+                    'bg-warm-50 border-warm-200 text-warm-800 hover:border-flame-500 dark:bg-warm-950 dark:border-warm-800 dark:text-warm-200';
                   if (isAnswered && isCorrect) {
                     style =
                       'bg-emerald-50 border-emerald-600 text-emerald-900 dark:bg-emerald-950/60 dark:border-emerald-500 dark:text-emerald-200';
@@ -286,15 +285,15 @@ export function InterviewSection({
               </div>
 
               {selectedOption !== null && (
-                <div className="pt-2 space-y-4 border-t border-slate-200 dark:border-slate-800">
-                  <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-                    <strong className="text-slate-900 dark:text-slate-100">Пояснение:</strong>{' '}
+                <div className="pt-2 space-y-4 border-t border-warm-200 dark:border-warm-800">
+                  <p className="text-sm text-warm-700 dark:text-warm-300 leading-relaxed">
+                    <strong className="text-warm-900 dark:text-warm-100">Пояснение:</strong>{' '}
                     {currentQuiz.answer}
                   </p>
                   <button
                     type="button"
                     onClick={handleNextQuiz}
-                    className="px-5 py-2.5 text-sm font-semibold text-white bg-sky-700 hover:bg-sky-800 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400 rounded-lg cursor-pointer"
+                    className="px-5 py-2.5 text-sm font-semibold text-white bg-flame-700 hover:bg-flame-800 dark:bg-flame-500 dark:text-warm-950 dark:hover:bg-flame-400 rounded-lg cursor-pointer"
                   >
                     {quizIndex + 1 >= INTERVIEW_QUESTIONS.length ? 'Показать результат' : 'Следующий вопрос'}
                   </button>
@@ -303,13 +302,13 @@ export function InterviewSection({
             </>
           ) : (
             <div className="space-y-4 text-center py-6">
-              <div className="font-display text-4xl font-bold text-sky-700 dark:text-sky-400 tabular-nums">
+              <div className="font-display text-4xl font-bold text-flame-700 dark:text-flame-400 tabular-nums">
                 {score} / {INTERVIEW_QUESTIONS.length}
               </div>
-              <h2 className="font-display text-xl font-semibold text-slate-900 dark:text-slate-100">
+              <h2 className="font-display text-xl font-semibold text-warm-900 dark:text-warm-100">
                 Тест завершён
               </h2>
-              <p className="text-sm text-slate-600 dark:text-slate-400 max-w-md mx-auto">
+              <p className="text-sm text-warm-600 dark:text-warm-400 max-w-md mx-auto">
                 {score >= 12
                   ? 'Отличный результат! Вы уверенно объясните архитектуру и решения безопасности NetGuard на собеседовании.'
                   : 'Хороший старт! Вернитесь во вкладку «Карточки», повторите сложные темы и попробуйте снова.'}
@@ -317,7 +316,7 @@ export function InterviewSection({
               <button
                 type="button"
                 onClick={handleRestartQuiz}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-sky-700 hover:bg-sky-800 dark:bg-sky-500 dark:text-slate-950 rounded-lg cursor-pointer"
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-flame-700 hover:bg-flame-800 dark:bg-flame-500 dark:text-warm-950 rounded-lg cursor-pointer"
               >
                 <RotateCcw className="w-4 h-4" />
                 <span>Пройти ещё раз</span>
@@ -328,25 +327,7 @@ export function InterviewSection({
       )}
 
       {mode === 'notes' && (
-        <div className="max-w-[820px] space-y-3">
-          <label
-            htmlFor="study-notes"
-            className="block font-display text-base font-semibold text-slate-900 dark:text-slate-100"
-          >
-            Личные заметки и конспект обучения
-          </label>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Сохраняются автоматически в localStorage вашего браузера. Можно записывать свою подсеть, MAC-адреса роутера, команды Linux или вопросы для повторения.
-          </p>
-          <textarea
-            id="study-notes"
-            rows={12}
-            value={notes}
-            onChange={(e) => onChangeNotes(e.target.value)}
-            placeholder="Например: Моя домашняя подсеть 192.168.0.0/24. Повторить отличие ARP от ICMP и параметры ProtectSystem=strict в systemd..."
-            className="w-full p-4 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 leading-relaxed focus:outline-none focus:ring-2 focus:ring-sky-600"
-          />
-        </div>
+        <PersonalNotes draft={noteDraft} />
       )}
     </div>
   );

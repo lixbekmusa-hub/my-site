@@ -1,3 +1,4 @@
+import { FlightTitle } from './PortalMotion';
 import { ExternalLink, Layers, Terminal, Wrench } from 'lucide-react';
 import { MiniPacketTracer } from '../features/practice/packet-tracer/MiniPacketTracer';
 import { SimulatorSection } from './SimulatorSection';
@@ -124,17 +125,17 @@ function StepQueuedPanel({
   return (
     <ObsidianPanel padding="lg" className="space-y-4">
       <div className="flex items-start gap-4">
-        <div className="w-11 h-11 rounded-xl border border-cyan-500/30 bg-cyan-500/10 flex items-center justify-center shrink-0">
-          <Icon className="w-5 h-5 text-cyan-600 dark:text-cyan-400" />
+        <div className="w-11 h-11 rounded-xl border border-flame-500/30 bg-flame-500/10 flex items-center justify-center shrink-0">
+          <Icon className="w-5 h-5 text-flame-600 dark:text-flame-400" />
         </div>
         <div className="space-y-1.5 max-w-[68ch]">
-          <div className="text-xs font-mono font-semibold text-cyan-700 dark:text-cyan-400">
+          <div className="text-xs font-mono font-semibold text-flame-700 dark:text-flame-400">
             {stepLabel}
           </div>
-          <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+          <h3 className="font-display text-lg font-bold text-warm-900 dark:text-white">
             {title}
           </h3>
-          <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+          <p className="text-sm text-warm-600 dark:text-warm-300 leading-relaxed">
             {description}
           </p>
         </div>
@@ -143,7 +144,7 @@ function StepQueuedPanel({
         <button
           type="button"
           onClick={onOpenPacketTracer}
-          className="px-4 py-2 text-xs font-semibold rounded-xl bg-cyan-600 text-white hover:bg-cyan-500 dark:bg-cyan-400 dark:text-[#080B11] dark:hover:bg-cyan-300 cursor-pointer transition-colors"
+          className="px-4 py-2 text-xs font-semibold rounded-xl bg-flame-600 text-white hover:bg-flame-500 dark:bg-flame-400 dark:text-[color:var(--ng-console)] dark:hover:bg-flame-300 cursor-pointer transition-colors"
         >
           Открыть рабочий Мини-Packet Tracer
         </button>
@@ -165,10 +166,8 @@ export function PracticeSection({ activeTab, onChangeTab }: PracticeSectionProps
     <div className="space-y-6">
       {/* Compact Workspace Header */}
       <div className="space-y-1.5">
-        <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white text-balance">
-          Практика
-        </h1>
-        <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 max-w-[72ch]">
+        <FlightTitle className="font-display text-2xl sm:text-3xl font-extrabold text-warm-900 dark:text-white text-balance">Практика</FlightTitle>
+        <p className="text-xs sm:text-sm text-warm-600 dark:text-warm-400 max-w-[72ch]">
           Встроенные интерактивные стенды прямо внутри браузера. Внешние альтернативы и движки
           вынесены вниз каждой вкладки.
         </p>
@@ -185,10 +184,10 @@ export function PracticeSection({ activeTab, onChangeTab }: PracticeSectionProps
       {/* Active Interactive Tool (FIRST, full width) */}
       <section className="space-y-4">
         <div className="space-y-1">
-          <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
+          <h2 className="font-display text-xl font-bold text-warm-900 dark:text-white">
             {activeMeta.title}
           </h2>
-          <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 max-w-[76ch]">
+          <p className="text-xs sm:text-sm text-warm-600 dark:text-warm-400 max-w-[76ch]">
             {activeMeta.subtitle}
           </p>
         </div>
@@ -229,13 +228,13 @@ export function PracticeSection({ activeTab, onChangeTab }: PracticeSectionProps
       </section>
 
       {/* Bottom Block: Sources & External Sandboxes (STRICTLY AT BOTTOM) */}
-      <footer className="pt-4 border-t border-slate-200/80 dark:border-white/[0.08]">
+      <footer className="pt-4 border-t border-warm-200/80 dark:border-white/[0.08]">
         <ObsidianPanel padding="md" className="space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
+            <h3 className="font-display text-sm font-bold text-warm-900 dark:text-warm-100">
               Источники и внешние стенды
             </h3>
-            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+            <span className="text-[11px] font-mono text-warm-500 dark:text-warm-400">
               {activeMeta.engineNote}
             </span>
           </div>
@@ -246,11 +245,11 @@ export function PracticeSection({ activeTab, onChangeTab }: PracticeSectionProps
                 href={src.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-white/[0.09] bg-white/70 dark:bg-white/[0.03] text-slate-700 dark:text-slate-300 hover:border-cyan-500/45 hover:text-cyan-700 dark:hover:text-cyan-300 transition-colors"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono rounded-lg border border-warm-200 dark:border-white/[0.09] bg-white/70 dark:bg-white/[0.03] text-warm-700 dark:text-warm-300 hover:border-flame-500/45 hover:text-flame-700 dark:hover:text-flame-300 transition-colors"
               >
                 <span>{src.label}</span>
                 {src.note && (
-                  <span className="font-sans text-[11px] text-slate-400 dark:text-slate-500">
+                  <span className="font-sans text-[11px] text-warm-400 dark:text-warm-500">
                     ({src.note})
                   </span>
                 )}

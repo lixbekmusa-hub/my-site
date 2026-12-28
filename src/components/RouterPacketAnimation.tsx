@@ -199,14 +199,14 @@ export function RouterPacketAnimation() {
   const nodeActive = (id: string) => current.activeNodes.includes(id);
 
   return (
-    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+    <div className="rounded-2xl border border-warm-200 dark:border-warm-800 bg-white dark:bg-warm-900 overflow-hidden">
       {/* Controls Bar */}
-      <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+      <div className="px-4 sm:px-5 py-3.5 border-b border-warm-200 dark:border-warm-800 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={handlePlayPause}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-sky-700 hover:bg-sky-800 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400 text-white transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-flame-700 hover:bg-flame-800 dark:bg-flame-500 dark:text-warm-950 dark:hover:bg-flame-400 text-white transition-colors cursor-pointer"
           >
             {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
             <span>{playing ? 'Пауза' : 'Старт'}</span>
@@ -216,7 +216,7 @@ export function RouterPacketAnimation() {
             type="button"
             onClick={handleStepBack}
             disabled={stepIdx === 0}
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-warm-300 dark:border-warm-700 text-warm-700 dark:text-warm-200 hover:bg-warm-100 dark:hover:bg-warm-800 disabled:opacity-40 cursor-pointer"
           >
             <SkipBack className="w-3.5 h-3.5" />
             <span>Шаг назад</span>
@@ -226,7 +226,7 @@ export function RouterPacketAnimation() {
             type="button"
             onClick={handleStepForward}
             disabled={stepIdx === STEPS.length - 1}
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-warm-300 dark:border-warm-700 text-warm-700 dark:text-warm-200 hover:bg-warm-100 dark:hover:bg-warm-800 disabled:opacity-40 cursor-pointer"
           >
             <span>Шаг вперёд</span>
             <SkipForward className="w-3.5 h-3.5" />
@@ -236,15 +236,15 @@ export function RouterPacketAnimation() {
             type="button"
             onClick={handleReset}
             aria-label="С начала"
-            className="p-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            className="p-1.5 rounded-lg border border-warm-300 dark:border-warm-700 text-warm-600 dark:text-warm-300 hover:bg-warm-100 dark:hover:bg-warm-800 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
         </div>
 
         <div className="flex items-center gap-2 text-xs">
-          <span className="text-slate-500 dark:text-slate-400">Скорость:</span>
-          <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-50 dark:bg-slate-950">
+          <span className="text-warm-500 dark:text-warm-400">Скорость:</span>
+          <div className="inline-flex rounded-lg border border-warm-200 dark:border-warm-700 p-0.5 bg-warm-50 dark:bg-warm-950">
             {SPEEDS.map((sp) => (
               <button
                 key={sp.label}
@@ -252,8 +252,8 @@ export function RouterPacketAnimation() {
                 onClick={() => setSpeedMs(sp.ms)}
                 className={`px-2 py-1 text-[11px] font-mono rounded-md cursor-pointer transition-colors ${
                   speedMs === sp.ms
-                    ? 'bg-sky-700 text-white dark:bg-sky-500 dark:text-slate-950 font-semibold'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    ? 'bg-flame-700 text-white dark:bg-flame-500 dark:text-warm-950 font-semibold'
+                    : 'text-warm-500 dark:text-warm-400 hover:text-warm-900 dark:hover:text-warm-100'
                 }`}
               >
                 {sp.label}
@@ -264,7 +264,7 @@ export function RouterPacketAnimation() {
       </div>
 
       {/* SVG Topology Stage */}
-      <div className="bg-slate-950 px-3 sm:px-5 pt-4 pb-2 overflow-x-auto">
+      <div className="bg-warm-950 px-3 sm:px-5 pt-4 pb-2 overflow-x-auto">
         <svg
           viewBox="0 0 920 265"
           className="w-full min-w-[680px] h-auto block select-none"
@@ -278,11 +278,11 @@ export function RouterPacketAnimation() {
             width="450"
             height="218"
             rx="14"
-            fill="rgba(56,189,248,0.04)"
-            stroke="rgba(56,189,248,0.18)"
+            fill="color-mix(in srgb,var(--ng-accent) 4%,transparent)"
+            stroke="color-mix(in srgb,var(--ng-accent) 18%,transparent)"
             strokeDasharray="6 5"
           />
-          <text x="42" y="48" fill="#7dd3fc" fontSize="11.5" fontFamily="JetBrains Mono, monospace">
+          <text x="42" y="48" fill="var(--ng-flame-light)" fontSize="11.5" fontFamily="JetBrains Mono, monospace">
             Подсеть A · 192.168.10.0/24
           </text>
 
@@ -292,11 +292,11 @@ export function RouterPacketAnimation() {
             width="320"
             height="218"
             rx="14"
-            fill="rgba(52,211,153,0.04)"
-            stroke="rgba(52,211,153,0.18)"
+            fill="color-mix(in srgb,var(--ng-success) 4%,transparent)"
+            stroke="color-mix(in srgb,var(--ng-success) 18%,transparent)"
             strokeDasharray="6 5"
           />
-          <text x="594" y="48" fill="#6ee7b7" fontSize="11.5" fontFamily="JetBrains Mono, monospace">
+          <text x="594" y="48" fill="var(--ng-success)" fontSize="11.5" fontFamily="JetBrains Mono, monospace">
             Подсеть B · 10.20.30.0/24
           </text>
 
@@ -306,7 +306,7 @@ export function RouterPacketAnimation() {
             y1="138"
             x2="262"
             y2="138"
-            stroke={current.activeWire === 'pc-sw' ? '#38bdf8' : '#334155'}
+            stroke={current.activeWire === 'pc-sw' ? 'var(--ng-accent)' : 'var(--ng-line)'}
             strokeWidth={current.activeWire === 'pc-sw' ? 4 : 2.5}
           />
           <line
@@ -314,7 +314,7 @@ export function RouterPacketAnimation() {
             y1="138"
             x2="470"
             y2="138"
-            stroke={current.activeWire === 'sw-r1' ? '#38bdf8' : '#334155'}
+            stroke={current.activeWire === 'sw-r1' ? 'var(--ng-accent)' : 'var(--ng-line)'}
             strokeWidth={current.activeWire === 'sw-r1' ? 4 : 2.5}
           />
           <line
@@ -322,21 +322,21 @@ export function RouterPacketAnimation() {
             y1="138"
             x2="762"
             y2="138"
-            stroke={current.activeWire === 'r1-srv' ? '#34d399' : '#334155'}
+            stroke={current.activeWire === 'r1-srv' ? 'var(--ng-success)' : 'var(--ng-line)'}
             strokeWidth={current.activeWire === 'r1-srv' ? 4 : 2.5}
           />
 
           {/* Interface labels on Router */}
-          <text x="454" y="122" fill="#94a3b8" fontSize="10" textAnchor="end" fontFamily="JetBrains Mono, monospace">
+          <text x="454" y="122" fill="var(--ng-console-muted)" fontSize="10" textAnchor="end" fontFamily="JetBrains Mono, monospace">
             G0/0 · .1
           </text>
-          <text x="454" y="160" fill="#64748b" fontSize="9.5" textAnchor="end" fontFamily="JetBrains Mono, monospace">
+          <text x="454" y="160" fill="var(--ng-line)" fontSize="9.5" textAnchor="end" fontFamily="JetBrains Mono, monospace">
             BB:BB:01
           </text>
-          <text x="596" y="122" fill="#94a3b8" fontSize="10" textAnchor="start" fontFamily="JetBrains Mono, monospace">
+          <text x="596" y="122" fill="var(--ng-console-muted)" fontSize="10" textAnchor="start" fontFamily="JetBrains Mono, monospace">
             G0/1 · .1
           </text>
-          <text x="596" y="160" fill="#64748b" fontSize="9.5" textAnchor="start" fontFamily="JetBrains Mono, monospace">
+          <text x="596" y="160" fill="var(--ng-line)" fontSize="9.5" textAnchor="start" fontFamily="JetBrains Mono, monospace">
             CC:CC:02
           </text>
 
@@ -348,20 +348,20 @@ export function RouterPacketAnimation() {
               width="96"
               height="72"
               rx="10"
-              fill="#0f172a"
-              stroke={nodeActive('pc') ? '#38bdf8' : '#475569'}
+              fill="var(--ng-console-raised)"
+              stroke={nodeActive('pc') ? 'var(--ng-accent)' : 'var(--ng-line)'}
               strokeWidth={nodeActive('pc') ? 2.5 : 1.5}
             />
-            <text x="110" y="132" fill="#f1f5f9" fontSize="14" fontWeight="700" textAnchor="middle" fontFamily="Manrope, sans-serif">
+            <text x="110" y="132" fill="var(--ng-console-text)" fontSize="14" fontWeight="700" textAnchor="middle" fontFamily="Manrope, sans-serif">
               PC1
             </text>
-            <text x="110" y="152" fill="#94a3b8" fontSize="10" textAnchor="middle" fontFamily="JetBrains Mono, monospace">
+            <text x="110" y="152" fill="var(--ng-console-muted)" fontSize="10" textAnchor="middle" fontFamily="JetBrains Mono, monospace">
               192.168.10.10
             </text>
-            <text x="110" y="196" fill="#64748b" fontSize="10" textAnchor="middle" fontFamily="JetBrains Mono, monospace">
+            <text x="110" y="196" fill="var(--ng-line)" fontSize="10" textAnchor="middle" fontFamily="JetBrains Mono, monospace">
               AA:AA:AA:11:11:11
             </text>
-            <text x="110" y="212" fill="#475569" fontSize="10" textAnchor="middle">
+            <text x="110" y="212" fill="var(--ng-line)" fontSize="10" textAnchor="middle">
               GW: 192.168.10.1
             </text>
           </g>
@@ -374,17 +374,17 @@ export function RouterPacketAnimation() {
               width="96"
               height="60"
               rx="10"
-              fill="#0f172a"
-              stroke={nodeActive('sw') ? '#38bdf8' : '#475569'}
+              fill="var(--ng-console-raised)"
+              stroke={nodeActive('sw') ? 'var(--ng-accent)' : 'var(--ng-line)'}
               strokeWidth={nodeActive('sw') ? 2.5 : 1.5}
             />
-            <text x="310" y="136" fill="#f1f5f9" fontSize="13.5" fontWeight="700" textAnchor="middle" fontFamily="Manrope, sans-serif">
+            <text x="310" y="136" fill="var(--ng-console-text)" fontSize="13.5" fontWeight="700" textAnchor="middle" fontFamily="Manrope, sans-serif">
               SW1
             </text>
-            <text x="310" y="154" fill="#94a3b8" fontSize="10" textAnchor="middle">
+            <text x="310" y="154" fill="var(--ng-console-muted)" fontSize="10" textAnchor="middle">
               L2 свитч
             </text>
-            <text x="310" y="196" fill="#64748b" fontSize="10" textAnchor="middle">
+            <text x="310" y="196" fill="var(--ng-line)" fontSize="10" textAnchor="middle">
               Только MAC-таблица
             </text>
           </g>
@@ -395,17 +395,17 @@ export function RouterPacketAnimation() {
               cx="525"
               cy="138"
               r="55"
-              fill="#0f172a"
-              stroke={nodeActive('r1') ? '#f59e0b' : '#38bdf8'}
+              fill="var(--ng-console-raised)"
+              stroke={nodeActive('r1') ? 'var(--ng-flame-mid)' : 'var(--ng-accent)'}
               strokeWidth={nodeActive('r1') ? 3 : 2}
             />
-            <text x="525" y="134" fill="#f8fafc" fontSize="16" fontWeight="700" textAnchor="middle" fontFamily="Manrope, sans-serif">
+            <text x="525" y="134" fill="var(--ng-console-text)" fontSize="16" fontWeight="700" textAnchor="middle" fontFamily="Manrope, sans-serif">
               R1
             </text>
-            <text x="525" y="152" fill="#cbd5e1" fontSize="10.5" textAnchor="middle">
+            <text x="525" y="152" fill="var(--ng-console-muted)" fontSize="10.5" textAnchor="middle">
               Роутер (L3)
             </text>
-            <text x="525" y="216" fill="#94a3b8" fontSize="10" textAnchor="middle">
+            <text x="525" y="216" fill="var(--ng-console-muted)" fontSize="10" textAnchor="middle">
               Меняет L2-кадр · TTL - 1
             </text>
           </g>
@@ -418,20 +418,20 @@ export function RouterPacketAnimation() {
               width="98"
               height="72"
               rx="10"
-              fill="#0f172a"
-              stroke={nodeActive('srv') ? '#34d399' : '#475569'}
+              fill="var(--ng-console-raised)"
+              stroke={nodeActive('srv') ? 'var(--ng-success)' : 'var(--ng-line)'}
               strokeWidth={nodeActive('srv') ? 2.5 : 1.5}
             />
-            <text x="811" y="132" fill="#f1f5f9" fontSize="14" fontWeight="700" textAnchor="middle" fontFamily="Manrope, sans-serif">
+            <text x="811" y="132" fill="var(--ng-console-text)" fontSize="14" fontWeight="700" textAnchor="middle" fontFamily="Manrope, sans-serif">
               SRV1
             </text>
-            <text x="811" y="152" fill="#94a3b8" fontSize="10" textAnchor="middle" fontFamily="JetBrains Mono, monospace">
+            <text x="811" y="152" fill="var(--ng-console-muted)" fontSize="10" textAnchor="middle" fontFamily="JetBrains Mono, monospace">
               10.20.30.50
             </text>
-            <text x="811" y="196" fill="#64748b" fontSize="10" textAnchor="middle" fontFamily="JetBrains Mono, monospace">
+            <text x="811" y="196" fill="var(--ng-line)" fontSize="10" textAnchor="middle" fontFamily="JetBrains Mono, monospace">
               DD:DD:DD:55:55:55
             </text>
-            <text x="811" y="212" fill="#475569" fontSize="10" textAnchor="middle">
+            <text x="811" y="212" fill="var(--ng-line)" fontSize="10" textAnchor="middle">
               GW: 10.20.30.1
             </text>
           </g>
@@ -449,14 +449,14 @@ export function RouterPacketAnimation() {
               width="68"
               height="26"
               rx="6"
-              fill={current.step >= 5 ? '#059669' : current.step === 3 || current.step === 4 ? '#d97706' : '#0284c7'}
-              stroke="#f8fafc"
+              fill={current.step >= 5 ? 'var(--ng-success)' : current.step === 3 || current.step === 4 ? 'var(--ng-accent-ink)' : 'var(--ng-accent-ink)'}
+              stroke="var(--ng-console-text)"
               strokeWidth="1.2"
             />
             <text
               x="0"
               y="3"
-              fill="#ffffff"
+              fill="var(--ng-console-text)"
               fontSize="10.5"
               fontWeight="700"
               textAnchor="middle"
@@ -464,13 +464,13 @@ export function RouterPacketAnimation() {
             >
               ПАКЕТ
             </text>
-            <line x1="0" y1="12" x2="0" y2="30" stroke="#94a3b8" strokeWidth="1.2" strokeDasharray="3 2" />
+            <line x1="0" y1="12" x2="0" y2="30" stroke="var(--ng-console-muted)" strokeWidth="1.2" strokeDasharray="3 2" />
           </g>
         </svg>
       </div>
 
       {/* Step selector strip */}
-      <div className="px-4 sm:px-5 py-3 border-t border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex flex-wrap items-center gap-1.5">
+      <div className="px-4 sm:px-5 py-3 border-t border-b border-warm-200 dark:border-warm-800 bg-warm-50 dark:bg-warm-950/60 flex flex-wrap items-center gap-1.5">
         {STEPS.map((s, idx) => (
           <button
             key={s.step}
@@ -481,8 +481,8 @@ export function RouterPacketAnimation() {
             }}
             className={`px-2.5 py-1 text-xs font-mono rounded-md transition-colors cursor-pointer tabular-nums ${
               idx === stepIdx
-                ? 'bg-sky-700 text-white dark:bg-sky-500 dark:text-slate-950 font-semibold'
-                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800'
+                ? 'bg-flame-700 text-white dark:bg-flame-500 dark:text-warm-950 font-semibold'
+                : 'text-warm-600 dark:text-warm-400 hover:bg-warm-200 dark:hover:bg-warm-800'
             }`}
           >
             Шаг {s.step}
@@ -493,46 +493,46 @@ export function RouterPacketAnimation() {
       {/* Step explanation + Packet Headers + Routing Table */}
       <div className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-5 space-y-2">
-          <div className="text-xs font-mono font-semibold text-sky-700 dark:text-sky-400 tabular-nums">
+          <div className="text-xs font-mono font-semibold text-flame-700 dark:text-flame-400 tabular-nums">
             Шаг {current.step} из {STEPS.length}
           </div>
-          <h3 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100 leading-snug">
+          <h3 className="font-display text-lg font-bold text-warm-900 dark:text-warm-100 leading-snug">
             {current.title}
           </h3>
-          <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
+          <p className="text-sm text-warm-700 dark:text-warm-300 leading-relaxed">
             {current.summary}
           </p>
         </div>
 
         {/* Packet fields */}
         <div className="lg:col-span-3 space-y-2 text-xs font-mono">
-          <div className="font-sans font-semibold text-slate-900 dark:text-slate-100">
+          <div className="font-sans font-semibold text-warm-900 dark:text-warm-100">
             Что внутри пакета
           </div>
-          <div className="space-y-1.5 p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+          <div className="space-y-1.5 p-3 rounded-lg bg-warm-50 dark:bg-warm-950 border border-warm-200 dark:border-warm-800">
             <div>
-              <span className="text-slate-500">Src MAC: </span>
-              <span className={current.macChanged ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-slate-800 dark:text-slate-200'}>
+              <span className="text-warm-500">Src MAC: </span>
+              <span className={current.macChanged ? 'text-flame-600 dark:text-flame-400 font-semibold' : 'text-warm-800 dark:text-warm-200'}>
                 {current.srcMac}
               </span>
             </div>
             <div>
-              <span className="text-slate-500">Dst MAC: </span>
-              <span className={current.macChanged ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-slate-800 dark:text-slate-200'}>
+              <span className="text-warm-500">Dst MAC: </span>
+              <span className={current.macChanged ? 'text-flame-600 dark:text-flame-400 font-semibold' : 'text-warm-800 dark:text-warm-200'}>
                 {current.dstMac}
               </span>
             </div>
-            <div className="pt-1 border-t border-slate-200 dark:border-slate-800">
-              <span className="text-slate-500">Src IP:  </span>
-              <span className="text-sky-700 dark:text-sky-300">{current.srcIp}</span>
+            <div className="pt-1 border-t border-warm-200 dark:border-warm-800">
+              <span className="text-warm-500">Src IP:  </span>
+              <span className="text-flame-700 dark:text-flame-300">{current.srcIp}</span>
             </div>
             <div>
-              <span className="text-slate-500">Dst IP:  </span>
+              <span className="text-warm-500">Dst IP:  </span>
               <span className="text-emerald-700 dark:text-emerald-300">{current.dstIp}</span>
             </div>
             <div>
-              <span className="text-slate-500">TTL:     </span>
-              <span className={current.ttlChanged ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-slate-800 dark:text-slate-200'}>
+              <span className="text-warm-500">TTL:     </span>
+              <span className={current.ttlChanged ? 'text-flame-600 dark:text-flame-400 font-semibold' : 'text-warm-800 dark:text-warm-200'}>
                 {current.ttl}
               </span>
             </div>
@@ -541,19 +541,19 @@ export function RouterPacketAnimation() {
 
         {/* Routing Table */}
         <div className="lg:col-span-4 space-y-2 text-xs">
-          <div className="font-semibold text-slate-900 dark:text-slate-100">
+          <div className="font-semibold text-warm-900 dark:text-warm-100">
             Таблица маршрутизации R1
           </div>
-          <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-50 dark:bg-slate-950 font-mono">
+          <div className="rounded-lg border border-warm-200 dark:border-warm-800 overflow-hidden bg-warm-50 dark:bg-warm-950 font-mono">
             {ROUTING_TABLE_ROWS.map((row, idx) => {
               const selected = current.selectedRouteIndex === idx;
               return (
                 <div
                   key={row.prefix}
-                  className={`px-3 py-2 flex items-center justify-between gap-2 border-b last:border-b-0 border-slate-200 dark:border-slate-800 transition-colors ${
+                  className={`px-3 py-2 flex items-center justify-between gap-2 border-b last:border-b-0 border-warm-200 dark:border-warm-800 transition-colors ${
                     selected
                       ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold'
-                      : 'text-slate-600 dark:text-slate-400'
+                      : 'text-warm-600 dark:text-warm-400'
                   }`}
                 >
                   <span>
@@ -565,7 +565,7 @@ export function RouterPacketAnimation() {
               );
             })}
           </div>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+          <p className="text-[11px] text-warm-500 dark:text-warm-400">
             {current.selectedRouteIndex === 2
               ? 'Выбрана строка C 10.20.30.0/24 — выход через G0/1 (ether2).'
               : 'Роутер обращается к таблице на шагах 4–6.'}

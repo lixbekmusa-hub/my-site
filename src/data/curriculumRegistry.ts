@@ -31,6 +31,7 @@ export interface ReadyLessonItem {
   level: 'С нуля' | 'Средний' | 'Продвинутый';
   duration: string;
   summary: string;
+  objective?: string;
   tags: string[];
 }
 
@@ -111,6 +112,7 @@ const HANDCRAFTED_LESSONS: ReadyLessonItem[] = [
     level: LINUX_LESSON_META.level,
     duration: LINUX_LESSON_META.duration,
     summary: LINUX_LESSON_META.summary,
+    objective: LINUX_LESSON_META.objective,
     tags: LINUX_LESSON_META.tags,
   },
   {
@@ -195,6 +197,7 @@ export const READY_LESSONS: ReadyLessonItem[] = [
     level: lesson.level,
     duration: lesson.duration,
     summary: lesson.summary,
+    objective: lesson.objective,
     tags: lesson.tags,
   })),
 ];

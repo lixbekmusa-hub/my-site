@@ -56,17 +56,17 @@ export function SecurityAlertBanner({
 }: SecurityAlertBannerProps) {
   const palette =
     tone === 'cyan'
-      ? 'bg-cyan-500/[0.06] border-cyan-500/25 text-cyan-950 dark:text-cyan-100'
+      ? 'bg-flame-500/[0.06] border-flame-500/25 text-flame-950 dark:text-flame-100'
       : tone === 'emerald'
         ? 'bg-emerald-500/[0.06] border-emerald-500/25 text-emerald-950 dark:text-emerald-100'
-        : 'bg-amber-500/[0.06] border-amber-500/25 text-amber-950 dark:text-amber-100';
+        : 'bg-flame-500/[0.06] border-flame-500/25 text-flame-950 dark:text-flame-100';
 
   const iconColor =
     tone === 'cyan'
-      ? 'text-cyan-600 dark:text-cyan-400'
+      ? 'text-flame-600 dark:text-flame-400'
       : tone === 'emerald'
         ? 'text-emerald-600 dark:text-emerald-400'
-        : 'text-amber-600 dark:text-amber-400';
+        : 'text-flame-600 dark:text-flame-400';
 
   return (
     <div
@@ -90,8 +90,8 @@ export function DifficultyText({ level }: DifficultyTextProps) {
     level === 'С нуля'
       ? 'text-emerald-700 dark:text-emerald-400'
       : level === 'Средний'
-        ? 'text-cyan-700 dark:text-cyan-400'
-        : 'text-violet-700 dark:text-violet-400';
+        ? 'text-flame-700 dark:text-flame-400'
+        : 'text-flame-700 dark:text-flame-400';
   return <span className={`font-medium ${cls}`}>{level}</span>;
 }
 
@@ -126,8 +126,8 @@ export function CircularProgressRing({
       <svg width={size} height={size} className="-rotate-90">
         <defs>
           <linearGradient id="ng-ring-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#06B6D4" />
-            <stop offset="100%" stopColor="#10B981" />
+            <stop offset="0%" stopColor="var(--ng-accent)" />
+            <stop offset="100%" stopColor="var(--ng-flame-hot)" />
           </linearGradient>
         </defs>
         <circle
@@ -137,7 +137,7 @@ export function CircularProgressRing({
           fill="none"
           stroke="currentColor"
           strokeWidth={strokeWidth}
-          className="text-slate-200 dark:text-white/[0.08]"
+          className="text-warm-200 dark:text-white/[0.08]"
         />
         <circle
           cx={size / 2}
@@ -151,11 +151,11 @@ export function CircularProgressRing({
           strokeDashoffset={dashOffset}
           style={{
             transition: 'stroke-dashoffset 450ms cubic-bezier(0.16, 1, 0.3, 1)',
-            filter: clamped > 0 ? 'drop-shadow(0 0 6px rgba(6, 182, 212, 0.45))' : undefined,
+            filter: clamped > 0 ? 'drop-shadow(0 0 6px color-mix(in srgb,var(--ng-accent) 45%,transparent))' : undefined,
           }}
         />
       </svg>
-      <span className="absolute font-mono text-sm font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+      <span className="absolute font-mono text-sm font-semibold text-warm-900 dark:text-warm-100 tabular-nums">
         {clamped}%
       </span>
     </div>
@@ -196,10 +196,10 @@ export function SegmentedTabs<T extends string>({
             aria-selected={isActive}
             type="button"
             onClick={() => onChange(item.id)}
-            className={`relative px-3.5 py-2 text-xs font-semibold rounded-xl transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+            className={`relative px-3.5 py-2 text-xs font-semibold rounded-xl transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-flame-500 ${
               isActive
-                ? 'bg-cyan-600 text-white shadow-[0_0_20px_-4px_rgba(6,182,212,0.55)] dark:bg-cyan-400/15 dark:text-cyan-200 dark:ring-1 dark:ring-cyan-400/40'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-white/[0.05]'
+                ? 'bg-flame-600 text-white shadow-[0_0_20px_-4px_color-mix(in_srgb,var(--ng-accent)_55%,transparent)] dark:bg-flame-400/15 dark:text-flame-200 dark:ring-1 dark:ring-flame-400/40'
+                : 'text-warm-600 hover:text-warm-900 hover:bg-warm-200/60 dark:text-warm-400 dark:hover:text-warm-100 dark:hover:bg-white/[0.05]'
             }`}
           >
             <span>{item.label}</span>
@@ -207,8 +207,8 @@ export function SegmentedTabs<T extends string>({
               <span
                 className={`font-mono text-[11px] tabular-nums ${
                   isActive
-                    ? 'text-cyan-100 dark:text-cyan-300'
-                    : 'text-slate-400 dark:text-slate-500'
+                    ? 'text-flame-100 dark:text-flame-300'
+                    : 'text-warm-400 dark:text-warm-500'
                 }`}
               >
                 {item.count}

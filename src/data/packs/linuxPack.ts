@@ -9,8 +9,9 @@ export const LINUX_PACK: CompactLesson[] = [
     level: 'С нуля',
     duration: '15 мин',
     summary: 'Путь от нажатия кнопки питания до экрана входа: UEFI → GRUB → Kernel → systemd.',
+    objective: "Определите версию ядра и программу с PID 1. Объясните, на каком этапе загрузки начинают работать службы.",
     tags: ['Kernel', 'Boot', 'systemd'],
-    plain: 'Ядро (kernel) — главный посредник между программами и железом: оно управляет CPU, памятью, дисками и сетью. Всё, что работает поверх ядра (bash, ssh, python), — это user space.',
+    plain: "Загрузчик размещает ядро и начальную файловую систему в памяти. Ядро подготавливает устройства и запускает первый процесс пользовательского пространства. В большинстве серверных дистрибутивов это systemd, но контейнер может запустить под PID 1 само приложение.",
     analogy: 'Ядро — диспетчер аэропорта; приложения — самолёты, которые просят у него полосу (CPU) и топливо (RAM).',
     steps: [
       { label: 'BIOS / UEFI', text: 'Проверяет железо и ищет загрузчик на диске.' },
@@ -19,12 +20,20 @@ export const LINUX_PACK: CompactLesson[] = [
       { label: 'systemd (PID 1)', text: 'Стартует сеть, SSH и все службы сервера.' },
     ],
     commands: [
-      { title: 'Версия ядра и время загрузки', code: `uname -r\nsystemd-analyze`, desc: 'Показывает версию ядра и сколько секунд стартовала ОС.', output: `Startup finished in 1.2s (kernel) + 3.4s (userspace)` },
+      {
+        title: "Сведения о ядре и PID 1",
+        code: "uname -r\nps -p 1 -o pid=,comm=",
+        desc: "Первая строка показывает версию ядра, вторая — PID и имя программы.",
+        output: "6.1.0-30-amd64\n1 systemd",
+      },
     ],
     mistake: { symptom: 'После обновления ядра не стартует драйвер.', cause: 'Выбран новый образ без нужного модуля.', fix: 'В меню GRUB временно загрузитесь с предыдущего ядра.' },
-    lab: { task: 'Узнайте 5 самых медленных служб при старте вашей ВМ.', solution: `systemd-analyze blame | head -n 5` },
+    lab: {
+      task: "Сравните вывод на виртуальной машине и в имеющемся контейнере. Если на машине используется systemd, найдите три службы с самым долгим запуском.",
+      solution: "ps -p 1 -o pid=,comm=\nsystemd-analyze blame | head -n 3",
+    },
     quiz: { question: 'Какой процесс обычно получает PID 1 в современных дистрибутивах Linux?', options: ['bash', 'sshd', 'systemd', 'python3'], correctIndex: 2, explanation: 'systemd — первый процесс user space, запускающий остальные службы.' },
-    source: { title: 'The Linux Kernel Docs', url: 'https://www.kernel.org/doc/html/latest/' },
+    source: { title: "systemd-analyze — справочник systemd", url: "https://www.freedesktop.org/software/systemd/man/latest/systemd-analyze.html" },
   },
   {
     id: 'lin-03-fhs',
@@ -34,8 +43,9 @@ export const LINUX_PACK: CompactLesson[] = [
     level: 'С нуля',
     duration: '12 мин',
     summary: 'Где лежат конфиги (/etc), логи (/var/log), программы (/usr) и временные файлы (/tmp).',
+    objective: "Найдите конфигурацию машины, место для журналов и сведения о доступной памяти. Объясните, чем /proc отличается от обычного каталога на диске.",
     tags: ['FHS', '/etc', '/var'],
-    plain: 'В Linux нет дисков C: и D: — всё растёт из единого корня /. Зная назначение папок /etc, /var, /opt, /home, /proc, вы мгновенно ориентируетесь на любом сервере.',
+    plain: "Путь начинается с /. В /etc ищите системные настройки, в /var — данные, которые меняются во время работы, а в /home — файлы пользователей. Файлы в /proc похожи на обычные, но при чтении ядро выдаёт через них текущее состояние системы.",
     analogy: 'Как оглавление книги: всегда понятно, где искать настройки, а где журнал событий.',
     steps: [
       { label: '/etc', text: 'Конфигурационные файлы системы и служб.' },
@@ -44,12 +54,20 @@ export const LINUX_PACK: CompactLesson[] = [
       { label: '/proc и /sys', text: 'Виртуальные файлы ядра (CPU, RAM, сеть).' },
     ],
     commands: [
-      { title: 'Обзор корня системы', code: `ls -la /`, desc: 'Выводит все основные системные каталоги.', output: `bin etc home opt proc root tmp usr var` },
+      {
+        title: "Каталоги и сведения ядра",
+        code: "ls -ld /etc /var/log \"$HOME\" /proc\nhead -n 3 /proc/meminfo",
+        desc: "Сравните каталоги и прочитайте первые три показателя памяти. Числа зависят от машины.",
+        output: "MemTotal:        4026532 kB\nMemFree:         1012096 kB\nMemAvailable:    2725336 kB",
+      },
     ],
     mistake: { symptom: 'Хранят важные данные в /tmp.', cause: 'Не знают, что /tmp очищается при перезагрузке.', fix: 'Используйте /opt, /srv или /home для постоянных данных.' },
-    lab: { task: 'Посмотрите модель CPU и объём RAM через /proc.', solution: `head -n 5 /proc/meminfo` },
+    lab: {
+      task: "Назовите, где искать системные настройки и журналы. Сравните MemFree и MemAvailable и запишите, какое значение учитывает память, которую ядро может освободить.",
+      solution: "grep -E '^Mem(Free|Available):' /proc/meminfo\nls -ld /etc /var/log",
+    },
     quiz: { question: 'В какой папке обычно лежат настройки служб Linux?', options: ['/tmp', '/etc', '/bin', '/proc'], correctIndex: 1, explanation: '/etc хранит системные конфигурационные файлы.' },
-    source: { title: 'FHS Standard', url: 'https://refspecs.linuxfoundation.org/fhs.shtml' },
+    source: { title: "Filesystem Hierarchy Standard", url: "https://refspecs.linuxfoundation.org/FHS_3.0/fhs/index.html" },
   },
   {
     id: 'lin-04-links',
@@ -59,8 +77,9 @@ export const LINUX_PACK: CompactLesson[] = [
     level: 'Средний',
     duration: '12 мин',
     summary: 'Чем symlink (ln -s) отличается от hard link и почему иногда «кончаются иноды».',
+    objective: "Создайте жёсткую и символическую ссылки в отдельном временном каталоге и предскажите, что произойдёт при переименовании исходного файла.",
     tags: ['Inode', 'ln', 'Symlink'],
-    plain: 'Имя файла — это ярлык на структуру inode, которая хранит права, владельца и ссылки на блоки данных. Символическая ссылка (ln -s) указывает на путь, а жёсткая — прямо на тот же inode.',
+    plain: "Два имени в одном разделе могут указывать на один inode и тем самым на одни и те же данные. Так работает жёсткая ссылка. Символическая ссылка хранит путь. При открытии по этому имени система заново ищет указанный путь.",
     analogy: 'Symlink — записка с адресом офиса; hard link — второй ключ от той же двери.',
     steps: [
       { label: 'Inode', text: 'Уникальный номер метаданных файла на разделе.' },
@@ -69,12 +88,20 @@ export const LINUX_PACK: CompactLesson[] = [
       { label: 'df -i', text: 'Проверяет, не кончились ли свободные inode.' },
     ],
     commands: [
-      { title: 'Создание symlink и проверка df -i', code: `ln -s /opt/netguard/config.json ~/ng_cfg.json\nls -l ~/ng_cfg.json\ndf -i /`, desc: 'Создаёт мягкую ссылку и проверяет запас inode.', output: `ng_cfg.json -> /opt/netguard/config.json` },
+      {
+        title: "Создаём две ссылки рядом с файлом",
+        code: "lab_dir=$(mktemp -d)\nprintf \"%s\\n\" \"NetGuard\" > \"$lab_dir/original\"\nln \"$lab_dir/original\" \"$lab_dir/hard\"\nln -s original \"$lab_dir/soft\"\nls -li \"$lab_dir\"",
+        desc: "Сравните номера inode у original, hard и soft. Для решения оставьте эту сессию терминала открытой.",
+        output: "20481 -rw-r--r-- 2 user user 9 Apr  5 12:00 hard\n20481 -rw-r--r-- 2 user user 9 Apr  5 12:00 original\n20482 lrwxrwxrwx 1 user user 8 Apr  5 12:00 soft -> original",
+      },
     ],
     mistake: { symptom: 'Место на диске есть, но создать файл нельзя.', cause: 'Миллионы мелких файлов исчерпали inode.', fix: 'Проверьте df -i и удалите лишний кэш.' },
-    lab: { task: 'Проверьте номер inode любого файла через ls -i.', solution: `ls -i /etc/hostname` },
+    lab: {
+      task: "Переименуйте original в renamed в той же сессии и прочитайте файл через обе ссылки. Какая из них продолжает работать и почему?",
+      solution: "mv \"$lab_dir/original\" \"$lab_dir/renamed\"\ncat \"$lab_dir/hard\"\ncat \"$lab_dir/soft\"",
+    },
     quiz: { question: 'Какой командой проверяют свободные inode на разделе?', options: ['df -h', 'df -i', 'du -sh', 'free -m'], correctIndex: 1, explanation: 'Флаг -i показывает статистику inode вместо байтов.' },
-    source: { title: 'Linux Journey', url: 'https://linuxjourney.com/' },
+    source: { title: "GNU Coreutils — ln", url: "https://www.gnu.org/software/coreutils/manual/html_node/ln-invocation.html" },
   },
   {
     id: 'lin-05-text',
@@ -84,8 +111,9 @@ export const LINUX_PACK: CompactLesson[] = [
     level: 'С нуля',
     duration: '15 мин',
     summary: 'Быстрая работа с конфигами и логами прямо в терминале.',
+    objective: "Из небольшого журнала выделите записи WARN и посчитайте их по имени службы. Соберите конвейер из нескольких команд.",
     tags: ['grep', 'awk', 'sed'],
-    plain: 'Почти всё в Linux — текст. grep ищет строки, awk вырезает столбцы, sed заменяет по шаблону, а sort | uniq -c считает повторения.',
+    plain: "В конвейере каждая команда решает одну задачу. grep отбирает строки, awk печатает нужное поле, sort ставит одинаковые значения рядом, а uniq -c считает такие группы. Так можно проверить результат каждого шага перед тем, как добавлять следующий.",
     analogy: 'Как фильтр, сортировка и поиск-замена в огромной таблице, но в сто раз быстрее.',
     steps: [
       { label: 'grep', text: 'Отбор строк по слову или regex.' },
@@ -94,12 +122,20 @@ export const LINUX_PACK: CompactLesson[] = [
       { label: 'sort | uniq -c', text: 'Подсчёт самых частых значений.' },
     ],
     commands: [
-      { title: 'Примеры grep и awk', code: `grep -v '^#' /etc/ssh/sshd_config | grep -v '^$'\nawk -F: '{print $1}' /etc/passwd | head -n 5`, desc: 'Убирает комментарии в конфиге и выводит имена пользователей.', output: `root\ndaemon\nbin` },
+      {
+        title: "Считаем предупреждения по службам",
+        code: "printf '%s\\n' 'WARN dns timeout' 'INFO dns ready' 'WARN ssh retry' 'WARN dns retry' | grep '^WARN ' | awk '{print $2}' | sort | uniq -c",
+        desc: "Вывод содержит число предупреждений и имя службы. Команда работает на примере и не изменяет файлы системы.",
+        output: "      2 dns\n      1 ssh",
+      },
     ],
     mistake: { symptom: 'sed -i испортил файл при опечатке.', cause: 'Правка на месте без предварительного просмотра.', fix: 'Сначала запускайте sed без -i, и только убедившись — с -i.bak.' },
-    lab: { task: 'Посчитайте число строк в /etc/passwd, где используется /bin/bash.', solution: `grep -c '/bin/bash' /etc/passwd` },
+    lab: {
+      task: "Добавьте к примеру строку WARN ssh timeout, затем отсортируйте счётчики от большего к меньшему. Проверьте, что INFO не попал в итог.",
+      solution: "printf '%s\\n' 'WARN dns timeout' 'INFO dns ready' 'WARN ssh retry' 'WARN dns retry' 'WARN ssh timeout' | grep '^WARN ' | awk '{print $2}' | sort | uniq -c | sort -nr",
+    },
     quiz: { question: 'Какой флаг grep скрывает строки, совпадающие с шаблоном?', options: ['-i', '-v', '-r', '-n'], correctIndex: 1, explanation: 'grep -v инвертирует совпадение (удобно скрывать комментарии ^#).' },
-    source: { title: 'LinuxCommand.org', url: 'https://linuxcommand.org/' },
+    source: { title: "GNU Grep — руководство", url: "https://www.gnu.org/software/grep/manual/grep.html" },
   },
   {
     id: 'lin-06-pipes',

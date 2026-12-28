@@ -38,6 +38,7 @@ export const LINUX_LESSON_META = {
   category: 'Linux' as const,
   level: 'С нуля' as const,
   duration: '30–35 мин',
+  objective: 'На учебной машине найдите текущий каталог, прочитайте права файла и отличите прослушивающий сокет от запущенной службы.',
   summary:
     'Практическая база администратора: навигация и права доступа (rwx), процессы и открытые порты, вход по SSH-ключам, управление службами systemd, чтение логов journalctl и свой первый безопасный bash-скрипт.',
   tags: ['Linux', 'chmod', 'ps', 'ss', 'SSH', 'systemd', 'journalctl', 'Bash'],

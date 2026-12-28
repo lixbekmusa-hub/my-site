@@ -217,15 +217,15 @@ export function SimulatorSection() {
 
   return (
     <div className="space-y-8">
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-6">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-warm-200 dark:border-warm-800 pb-6">
         <div>
-          <p className="text-xs font-medium text-sky-800 dark:text-sky-400">
+          <p className="text-xs font-medium text-flame-800 dark:text-flame-400">
             Интерактивная песочница в браузере (учебная симуляция)
           </p>
-          <h1 className="mt-1 font-display text-3xl font-bold text-slate-900 dark:text-slate-100 text-balance">
+          <h1 className="mt-1 font-display text-3xl font-bold text-warm-900 dark:text-warm-100 text-balance">
             Симулятор работы NetGuard
           </h1>
-          <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 max-w-[68ch]">
+          <p className="mt-2 text-sm text-warm-600 dark:text-warm-400 max-w-[68ch]">
             Проверьте предохранитель частных подсетей, симулируйте появление неизвестного ноутбука или
             опасного порта 23 (Telnet) и скачайте настоящий HTML-отчёт с рекомендациями.
           </p>
@@ -234,7 +234,7 @@ export function SimulatorSection() {
         <button
           type="button"
           onClick={handleExportHtml}
-          className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-sky-700 hover:bg-sky-800 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-flame-700 hover:bg-flame-800 dark:bg-flame-500 dark:text-warm-950 dark:hover:bg-flame-400 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <FileDown className="w-4 h-4" />
           <span>Скачать HTML-отчёт</span>
@@ -247,14 +247,14 @@ export function SimulatorSection() {
         <div className="lg:col-span-8 space-y-6">
           {/* Subnet progress indicator while scanning */}
           {scanning && (
-            <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
-              <div className="flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300">
+            <div className="p-4 rounded-xl bg-white dark:bg-warm-900 border border-warm-200 dark:border-warm-800 space-y-2">
+              <div className="flex items-center justify-between text-xs font-medium text-warm-700 dark:text-warm-300">
                 <span>Симуляция ping sweep → ARP-кэш → TCP connect_ex…</span>
                 <span className="font-mono tabular-nums">{scanProgress}%</span>
               </div>
-              <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+              <div className="w-full h-2 rounded-full bg-warm-200 dark:bg-warm-800 overflow-hidden">
                 <div
-                  className="h-full bg-sky-600 dark:bg-sky-400 transition-all duration-200"
+                  className="h-full bg-flame-600 dark:bg-flame-400 transition-all duration-200"
                   style={{ width: `${scanProgress}%` }}
                 />
               </div>
@@ -262,12 +262,12 @@ export function SimulatorSection() {
           )}
 
           {/* Device Table */}
-          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+          <div className="rounded-xl bg-white dark:bg-warm-900 border border-warm-200 dark:border-warm-800 overflow-hidden">
+            <div className="px-5 py-4 border-b border-warm-200 dark:border-warm-800 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-base font-semibold text-warm-900 dark:text-warm-100">
                 Обнаруженные устройства ({devices.length})
               </h2>
-              <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              <span className="text-xs text-warm-500 dark:text-warm-400 tabular-nums">
                 Доверенных: {devices.filter((d) => d.isTrusted).length} · Новых: {devices.filter((d) => !d.isTrusted).length}
               </span>
             </div>
@@ -275,7 +275,7 @@ export function SimulatorSection() {
             <div className="overflow-x-auto">
               <table className="w-full text-sm text-left border-collapse">
                 <thead>
-                  <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  <tr className="bg-warm-50 dark:bg-warm-800/60 border-b border-warm-200 dark:border-warm-800 text-xs font-semibold text-warm-600 dark:text-warm-300">
                     <th className="py-3 px-4">IP-адрес</th>
                     <th className="py-3 px-4">MAC и производитель</th>
                     <th className="py-3 px-4">Открытые порты</th>
@@ -283,35 +283,35 @@ export function SimulatorSection() {
                     <th className="py-3 px-4 text-right">Действие</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                <tbody className="divide-y divide-warm-200 dark:divide-warm-800">
                   {devices.map((dev) => {
                     const visiblePorts = dev.openPorts.filter((p) => selectedPorts.includes(p));
                     const hasRisk = visiblePorts.some((p) => RISKY_SET.has(p));
                     return (
                       <tr
                         key={dev.key}
-                        className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                        className="hover:bg-warm-50 dark:hover:bg-warm-800/40 transition-colors"
                       >
                         <td className="py-3.5 px-4 align-top whitespace-nowrap">
-                          <div className="font-mono font-medium text-slate-900 dark:text-slate-100 tabular-nums">
+                          <div className="font-mono font-medium text-warm-900 dark:text-warm-100 tabular-nums">
                             {dev.ip}
                           </div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400">
+                          <div className="text-xs text-warm-500 dark:text-warm-400">
                             {dev.hostname || 'без DNS-имени'}
                           </div>
                         </td>
                         <td className="py-3.5 px-4 align-top">
-                          <div className="font-mono text-xs text-slate-800 dark:text-slate-200 tabular-nums">
+                          <div className="font-mono text-xs text-warm-800 dark:text-warm-200 tabular-nums">
                             {dev.mac}
                           </div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          <div className="text-xs text-warm-500 dark:text-warm-400 mt-0.5">
                             {dev.vendor}
                           </div>
                         </td>
                         <td className="py-3.5 px-4 align-top">
                           {visiblePorts.length > 0 ? (
                             <div className="space-y-1">
-                              <div className="font-mono text-xs text-slate-900 dark:text-slate-100 tabular-nums">
+                              <div className="font-mono text-xs text-warm-900 dark:text-warm-100 tabular-nums">
                                 {visiblePorts.join(', ')}
                               </div>
                               {hasRisk && (
@@ -322,7 +322,7 @@ export function SimulatorSection() {
                               )}
                             </div>
                           ) : (
-                            <span className="text-xs text-slate-400 dark:text-slate-500">закрыты</span>
+                            <span className="text-xs text-warm-400 dark:text-warm-500">закрыты</span>
                           )}
                         </td>
                         <td className="py-3.5 px-4 align-top whitespace-nowrap">
@@ -332,7 +332,7 @@ export function SimulatorSection() {
                               <span>Доверенное</span>
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-400">
+                            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-flame-700 dark:text-flame-400">
                               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                               <span>Новое</span>
                             </span>
@@ -342,7 +342,7 @@ export function SimulatorSection() {
                           <button
                             type="button"
                             onClick={() => handleToggleTrust(dev.key)}
-                            className="px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                            className="px-3 py-1.5 text-xs font-medium rounded-md border border-warm-300 dark:border-warm-700 text-warm-700 dark:text-warm-200 hover:bg-warm-100 dark:hover:bg-warm-800 transition-colors cursor-pointer"
                           >
                             {dev.isTrusted ? 'Снять доверие' : 'Доверять'}
                           </button>
@@ -356,16 +356,16 @@ export function SimulatorSection() {
           </div>
 
           {/* SQLite Event History Log */}
-          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+          <div className="rounded-xl bg-white dark:bg-warm-900 border border-warm-200 dark:border-warm-800 overflow-hidden">
+            <div className="px-5 py-4 border-b border-warm-200 dark:border-warm-800 flex items-center justify-between">
+              <h2 className="font-display text-base font-semibold text-warm-900 dark:text-warm-100">
                 Журнал событий (модель SQLite)
               </h2>
-              <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              <span className="text-xs text-warm-500 dark:text-warm-400 tabular-nums">
                 Записей: {events.length}
               </span>
             </div>
-            <ul className="divide-y divide-slate-200 dark:divide-slate-800 max-h-[260px] overflow-y-auto">
+            <ul className="divide-y divide-warm-200 dark:divide-warm-800 max-h-[260px] overflow-y-auto">
               {events.map((ev) => {
                 const levelText =
                   ev.severity === 'critical'
@@ -377,17 +377,17 @@ export function SimulatorSection() {
                   ev.severity === 'critical'
                     ? 'text-red-700 dark:text-red-400'
                     : ev.severity === 'warning'
-                      ? 'text-amber-700 dark:text-amber-400'
-                      : 'text-slate-500 dark:text-slate-400';
+                      ? 'text-flame-700 dark:text-flame-400'
+                      : 'text-warm-500 dark:text-warm-400';
                 return (
                   <li key={ev.id} className="px-5 py-3 text-sm flex flex-col sm:flex-row sm:items-baseline gap-2">
-                    <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                    <span className="font-mono text-xs text-warm-500 dark:text-warm-400 tabular-nums shrink-0">
                       {ev.timestamp}
                     </span>
                     <span className={`text-xs font-semibold shrink-0 ${levelColor}`}>
                       {levelText}
                     </span>
-                    <span className="text-slate-700 dark:text-slate-300">{ev.message}</span>
+                    <span className="text-warm-700 dark:text-warm-300">{ev.message}</span>
                   </li>
                 );
               })}
@@ -398,15 +398,15 @@ export function SimulatorSection() {
         {/* Right Control & Concept Deck (4 cols) */}
         <div className="lg:col-span-4 space-y-5">
           {/* Subnet Guard Validator */}
-          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+          <div className="p-5 rounded-xl bg-white dark:bg-warm-900 border border-warm-200 dark:border-warm-800 space-y-4">
             <div>
               <label
                 htmlFor="subnet-input"
-                className="block font-display text-sm font-semibold text-slate-900 dark:text-slate-100"
+                className="block font-display text-sm font-semibold text-warm-900 dark:text-warm-100"
               >
                 Разрешённая подсеть (allowed_subnets)
               </label>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              <p className="text-xs text-warm-500 dark:text-warm-400 mt-1">
                 Попробуйте ввести публичный адрес, например <code className="font-mono">8.8.8.0/24</code>, чтобы увидеть работу защиты.
               </p>
             </div>
@@ -416,7 +416,7 @@ export function SimulatorSection() {
               type="text"
               value={subnetInput}
               onChange={(e) => setSubnetInput(e.target.value)}
-              className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-600"
+              className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-warm-300 dark:border-warm-700 bg-warm-50 dark:bg-warm-950 text-warm-900 dark:text-warm-100 focus:outline-none focus:ring-2 focus:ring-flame-600"
               placeholder="192.168.1.0/24"
             />
 
@@ -440,7 +440,7 @@ export function SimulatorSection() {
                 type="button"
                 onClick={runSimulatedScan}
                 disabled={!cidrStatus.valid || scanning}
-                className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-sky-700 hover:bg-sky-800 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-flame-700 hover:bg-flame-800 dark:bg-flame-500 dark:text-warm-950 dark:hover:bg-flame-400 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
               >
                 <Play className="w-3.5 h-3.5" />
                 <span>{scanning ? 'Сканирую…' : 'Запустить скан'}</span>
@@ -449,7 +449,7 @@ export function SimulatorSection() {
                 type="button"
                 onClick={handleReset}
                 aria-label="Сбросить симулятор"
-                className="inline-flex items-center justify-center px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="inline-flex items-center justify-center px-3 py-2 rounded-lg border border-warm-300 dark:border-warm-700 text-warm-600 dark:text-warm-300 hover:bg-warm-100 dark:hover:bg-warm-800 cursor-pointer"
               >
                 <RotateCcw className="w-4 h-4" />
               </button>
@@ -457,15 +457,15 @@ export function SimulatorSection() {
           </div>
 
           {/* Scenarios */}
-          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
-            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+          <div className="p-5 rounded-xl bg-white dark:bg-warm-900 border border-warm-200 dark:border-warm-800 space-y-3">
+            <h3 className="font-display text-sm font-semibold text-warm-900 dark:text-warm-100">
               Учебные сценарии
             </h3>
             <button
               type="button"
               onClick={handleAddUnknownDevice}
               disabled={guestAdded}
-              className="w-full inline-flex items-center justify-between px-3.5 py-2.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
+              className="w-full inline-flex items-center justify-between px-3.5 py-2.5 text-sm font-medium rounded-lg border border-warm-300 dark:border-warm-700 text-warm-800 dark:text-warm-200 hover:bg-warm-50 dark:hover:bg-warm-800 transition-colors cursor-pointer disabled:opacity-50"
             >
               <span>Подключить неизвестный ноутбук</span>
               <Plus className="w-4 h-4 shrink-0" />
@@ -474,20 +474,20 @@ export function SimulatorSection() {
               type="button"
               onClick={handleOpenTelnet}
               disabled={telnetOpened}
-              className="w-full inline-flex items-center justify-between px-3.5 py-2.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
+              className="w-full inline-flex items-center justify-between px-3.5 py-2.5 text-sm font-medium rounded-lg border border-warm-300 dark:border-warm-700 text-warm-800 dark:text-warm-200 hover:bg-warm-50 dark:hover:bg-warm-800 transition-colors cursor-pointer disabled:opacity-50"
             >
               <span>Открыть опасный порт 23 (Telnet)</span>
-              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <AlertTriangle className="w-4 h-4 shrink-0 text-flame-600 dark:text-flame-400" />
             </button>
           </div>
 
           {/* Port Allowlist */}
-          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+          <div className="p-5 rounded-xl bg-white dark:bg-warm-900 border border-warm-200 dark:border-warm-800 space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+              <h3 className="font-display text-sm font-semibold text-warm-900 dark:text-warm-100">
                 Список TCP-портов
               </h3>
-              <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              <span className="text-xs text-warm-500 dark:text-warm-400 tabular-nums">
                 {selectedPorts.length} активн.
               </span>
             </div>
@@ -503,8 +503,8 @@ export function SimulatorSection() {
                     onClick={() => togglePort(port)}
                     className={`px-2.5 py-1.5 text-xs font-mono font-medium rounded-md border transition-colors cursor-pointer tabular-nums ${
                       active
-                        ? 'bg-sky-700 text-white border-sky-700 dark:bg-sky-500 dark:text-slate-950 dark:border-sky-500'
-                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:border-slate-400 dark:bg-slate-950 dark:text-slate-400 dark:border-slate-800'
+                        ? 'bg-flame-700 text-white border-flame-700 dark:bg-flame-500 dark:text-warm-950 dark:border-flame-500'
+                        : 'bg-warm-50 text-warm-600 border-warm-200 hover:border-warm-400 dark:bg-warm-950 dark:text-warm-400 dark:border-warm-800'
                     }`}
                   >
                     {port}
@@ -515,12 +515,12 @@ export function SimulatorSection() {
           </div>
 
           {/* Telegram Alert Preview */}
-          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
-            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+          <div className="p-5 rounded-xl bg-white dark:bg-warm-900 border border-warm-200 dark:border-warm-800 space-y-3">
+            <h3 className="font-display text-sm font-semibold text-warm-900 dark:text-warm-100">
               Предпросмотр уведомления Telegram
             </h3>
             {telegramPreview.length > 0 ? (
-              <div className="p-3.5 rounded-lg bg-slate-100 dark:bg-slate-950 text-xs text-slate-800 dark:text-slate-200 space-y-1.5 leading-relaxed">
+              <div className="p-3.5 rounded-lg bg-warm-100 dark:bg-warm-950 text-xs text-warm-800 dark:text-warm-200 space-y-1.5 leading-relaxed">
                 <div className="font-semibold">NetGuard: обнаружены изменения в сети</div>
                 {telegramPreview.map((ev) => (
                   <div key={ev.id}>
@@ -530,7 +530,7 @@ export function SimulatorSection() {
                 ))}
               </div>
             ) : (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
+              <p className="text-xs text-warm-500 dark:text-warm-400">
                 Важных изменений пока нет. Запустите один из учебных сценариев выше, чтобы увидеть формат алерта.
               </p>
             )}

@@ -1,3 +1,4 @@
+import { useMotionDisabled } from './PortalMotion';
 import { useEffect, useState } from 'react';
 import { Pause, Play, RotateCcw, ShieldCheck } from 'lucide-react';
 import type { CybersecVariant } from '../data/cybersecLessons';
@@ -120,7 +121,12 @@ const ANIM_CONFIG: Record<
 export function CybersecAnimation({ variant }: { variant: CybersecVariant }) {
   const config = ANIM_CONFIG[variant];
   const [stepIdx, setStepIdx] = useState(0);
-  const [playing, setPlaying] = useState(true);
+  const stopped = useMotionDisabled();
+  const [playing, setPlaying] = useState(!stopped);
+
+  useEffect(() => {
+    if (stopped) setPlaying(false);
+  }, [stopped]);
 
   useEffect(() => {
     setStepIdx(0);
@@ -138,11 +144,11 @@ export function CybersecAnimation({ variant }: { variant: CybersecVariant }) {
   const current = config.steps[stepIdx] ?? config.steps[0];
 
   return (
-    <div className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">
+    <div className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-warm-900 border border-warm-200 dark:border-warm-800 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <ShieldCheck className="w-4 h-4 text-sky-700 dark:text-sky-400" />
-          <h4 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
+          <ShieldCheck className="w-4 h-4 text-flame-700 dark:text-flame-400" />
+          <h4 className="font-display text-sm font-bold text-warm-900 dark:text-warm-100">
             {config.title}
           </h4>
         </div>
@@ -151,7 +157,7 @@ export function CybersecAnimation({ variant }: { variant: CybersecVariant }) {
           <button
             type="button"
             onClick={() => setPlaying((p) => !p)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-warm-300 dark:border-warm-700 bg-warm-50 dark:bg-warm-950 text-warm-800 dark:text-warm-200 hover:bg-warm-100 dark:hover:bg-warm-800 cursor-pointer"
           >
             {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
             <span>{playing ? 'Пауза' : 'Старт'}</span>
@@ -162,7 +168,7 @@ export function CybersecAnimation({ variant }: { variant: CybersecVariant }) {
               setPlaying(false);
               setStepIdx(0);
             }}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-warm-300 dark:border-warm-700 bg-warm-50 dark:bg-warm-950 text-warm-600 dark:text-warm-400 hover:text-warm-900 dark:hover:text-warm-100 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Сброс</span>
@@ -179,8 +185,8 @@ export function CybersecAnimation({ variant }: { variant: CybersecVariant }) {
               key={node}
               className={`relative p-3.5 rounded-xl border text-center transition-all duration-300 ${
                 active
-                  ? 'bg-sky-50 border-sky-600 text-sky-900 dark:bg-sky-950/60 dark:border-sky-400 dark:text-sky-100 scale-[1.02]'
-                  : 'bg-slate-50 border-slate-200 text-slate-500 dark:bg-slate-950/60 dark:border-slate-800 dark:text-slate-400'
+                  ? 'bg-flame-50 border-flame-600 text-flame-900 dark:bg-flame-950/60 dark:border-flame-400 dark:text-flame-100 scale-[1.02]'
+                  : 'bg-warm-50 border-warm-200 text-warm-500 dark:bg-warm-950/60 dark:border-warm-800 dark:text-warm-400'
               }`}
             >
               <div className="font-mono text-[11px] opacity-65 tabular-nums">
@@ -193,12 +199,12 @@ export function CybersecAnimation({ variant }: { variant: CybersecVariant }) {
       </div>
 
       {/* Active Step Explanation */}
-      <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="p-4 rounded-xl bg-warm-50 dark:bg-warm-950 border border-warm-200 dark:border-warm-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="space-y-1">
-          <div className="text-xs font-semibold text-sky-700 dark:text-sky-400">
+          <div className="text-xs font-semibold text-flame-700 dark:text-flame-400">
             {current.label}
           </div>
-          <p className="text-sm text-slate-700 dark:text-slate-300">{current.desc}</p>
+          <p className="text-sm text-warm-700 dark:text-warm-300">{current.desc}</p>
         </div>
         <div className="font-mono text-xs text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
           {current.statusText}
@@ -217,8 +223,8 @@ export function CybersecAnimation({ variant }: { variant: CybersecVariant }) {
             }}
             className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
               stepIdx === idx
-                ? 'bg-sky-700 text-white border-sky-700 dark:bg-sky-500 dark:text-slate-950 dark:border-sky-500'
-                : 'bg-white text-slate-600 border-slate-200 hover:border-slate-400 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-800'
+                ? 'bg-flame-700 text-white border-flame-700 dark:bg-flame-500 dark:text-warm-950 dark:border-flame-500'
+                : 'bg-white text-warm-600 border-warm-200 hover:border-warm-400 dark:bg-warm-900 dark:text-warm-300 dark:border-warm-800'
             }`}
           >
             Шаг {idx + 1}

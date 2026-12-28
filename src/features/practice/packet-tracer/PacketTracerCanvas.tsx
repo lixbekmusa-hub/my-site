@@ -74,8 +74,8 @@ export function PacketTracerCanvas({
       : (packetFrom?.y ?? 0) - 34;
 
   return (
-    <div className="relative rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-[#0B0F17] overflow-hidden shadow-[0_14px_40px_-14px_rgba(0,0,0,0.65)]">
-      <div className="px-4 py-2 border-b border-white/[0.07] bg-[#0F1521]/90 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+    <div className="relative rounded-2xl border border-warm-200 dark:border-white/[0.08] bg-[color:var(--ng-console)] overflow-hidden shadow-[0_14px_40px_-14px_color-mix(in_srgb,var(--ng-ink)_65%,transparent)]">
+      <div className="px-4 py-2 border-b border-white/[0.07] bg-[color:var(--ng-console-raised)]/90 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-warm-400">
         <span>
           {linkMode
             ? pendingLinkDeviceId
@@ -83,7 +83,7 @@ export function PacketTracerCanvas({
               : 'Режим кабеля: кликните по первому устройству'
             : 'Перетаскивайте узлы мышью · Клик по узлу открывает CLI · Клик по кабелю удаляет его'}
         </span>
-        <span className="tabular-nums text-cyan-400">
+        <span className="tabular-nums text-flame-400">
           {devices.length} узл. · {links.length} линк.
         </span>
       </div>
@@ -122,11 +122,11 @@ export function PacketTracerCanvas({
 
             const stroke = isActiveLink
               ? activeEvent.status === 'drop'
-                ? '#F43F5E'
-                : '#06B6D4'
+                ? 'var(--ng-error)'
+                : 'var(--ng-accent)'
               : linkUp
-                ? 'rgba(56, 189, 248, 0.45)'
-                : 'rgba(148, 163, 184, 0.25)';
+                ? 'color-mix(in srgb,var(--ng-accent) 45%,transparent)'
+                : 'color-mix(in srgb,var(--ng-console-muted) 25%,transparent)';
 
             const midX = (a.x + b.x) / 2;
             const midY = (a.y + b.y) / 2;
@@ -164,7 +164,7 @@ export function PacketTracerCanvas({
                   x={midX}
                   y={midY - 6}
                   textAnchor="middle"
-                  className="fill-slate-400"
+                  className="fill-warm-400"
                   style={{ fontSize: '9px', fontFamily: 'var(--font-mono)' }}
                 >
                   {link.aInterface} ↔ {link.bInterface}
@@ -180,16 +180,16 @@ export function PacketTracerCanvas({
             const primaryIp = dev.interfaces.find((i) => i.ip)?.ip;
             const hasUpIf = dev.interfaces.some((i) => i.adminUp);
             const ringColor = isPending
-              ? '#F59E0B'
+              ? 'var(--ng-flame-mid)'
               : isSelected
-                ? '#06B6D4'
+                ? 'var(--ng-accent)'
                 : !hasUpIf
-                  ? '#F43F5E'
+                  ? 'var(--ng-error)'
                   : dev.kind === 'router'
-                    ? '#38BDF8'
+                    ? 'var(--ng-accent)'
                     : dev.kind === 'switch'
-                      ? '#A855F7'
-                      : '#10B981';
+                      ? 'var(--ng-accent)'
+                      : 'var(--ng-success)';
 
             return (
               <g
@@ -201,12 +201,12 @@ export function PacketTracerCanvas({
                 {(isSelected || isPending) && (
                   <circle
                     r={33}
-                    fill={isPending ? 'rgba(245,158,11,0.16)' : 'rgba(6,182,212,0.16)'}
+                    fill={isPending ? 'color-mix(in srgb,var(--ng-flame-mid) 16%,transparent)' : 'color-mix(in srgb,var(--ng-accent) 16%,transparent)'}
                   />
                 )}
                 <circle
                   r={24}
-                  fill="#0F172A"
+                  fill="var(--ng-console-raised)"
                   stroke={ringColor}
                   strokeWidth={isSelected || isPending ? 2.6 : 1.8}
                   filter={isSelected || isPending ? 'url(#pt-glow)' : undefined}
@@ -240,7 +240,7 @@ export function PacketTracerCanvas({
                 <text
                   y={38}
                   textAnchor="middle"
-                  fill="#F1F5F9"
+                  fill="var(--ng-console-text)"
                   style={{ fontSize: '11.5px', fontWeight: 700, fontFamily: 'var(--font-display)' }}
                 >
                   {dev.name}
@@ -249,7 +249,7 @@ export function PacketTracerCanvas({
                   <text
                     y={51}
                     textAnchor="middle"
-                    fill="#94A3B8"
+                    fill="var(--ng-console-muted)"
                     style={{ fontSize: '9.5px', fontFamily: 'var(--font-mono)' }}
                   >
                     {primaryIp}
@@ -274,15 +274,15 @@ export function PacketTracerCanvas({
                 width={96}
                 height={26}
                 rx={8}
-                fill={activeEvent.status === 'drop' ? '#4C0519' : '#082F49'}
-                stroke={activeEvent.status === 'drop' ? '#F43F5E' : '#38BDF8'}
+                fill={activeEvent.status === 'drop' ? 'var(--ng-error-ink)' : 'var(--ng-ink)'}
+                stroke={activeEvent.status === 'drop' ? 'var(--ng-error)' : 'var(--ng-accent)'}
                 strokeWidth={1.75}
                 filter="url(#pt-glow)"
               />
               <text
                 y={3}
                 textAnchor="middle"
-                fill={activeEvent.status === 'drop' ? '#FECDD3' : '#E0F2FE'}
+                fill={activeEvent.status === 'drop' ? 'var(--ng-error-light)' : 'var(--ng-console-text)'}
                 style={{ fontSize: '10px', fontWeight: 700, fontFamily: 'var(--font-mono)' }}
               >
                 {activeEvent.status === 'drop' ? 'DROP' : activeEvent.protocol} · H{activeEvent.hop}

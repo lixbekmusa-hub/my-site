@@ -1,5 +1,10 @@
+import { useMotionDisabled } from './PortalMotion';
 import { useEffect, useRef, useState } from 'react';
 import { ScanLine } from 'lucide-react';
+
+function colorWithAlpha(hex: string, alpha: number) {
+  return `${hex}${Math.round(alpha * 255).toString(16).padStart(2, '0')}`;
+}
 
 interface TopoNode {
   id: string;
@@ -37,6 +42,7 @@ const EDGES: Array<[number, number]> = [
 ];
 
 export function NetworkHeroCanvas() {
+  const motionDisabled = useMotionDisabled();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const scanPulseRef = useRef<number>(-1);
   const hoveredRef = useRef<number>(-1);
@@ -54,7 +60,22 @@ export function NetworkHeroCanvas() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const styles = getComputedStyle(canvas);
+    const color = (name: string) => styles.getPropertyValue(`--ng-${name}`).trim();
+    const gold = color('accent');
+    const orange = color('flame-hot');
+    const light = color('flame-light');
+    const muted = color('console-muted');
+    const nodeBackground = color('console');
+    const pale = color('console-text');
+    let pointer: { x: number; y: number } | null = null;
+    const sparks = Array.from({ length: 35 }, (_, index) => ({
+      x: Math.random(),
+      y: Math.random(),
+      speed: .0012 + Math.random() * .004,
+      phase: index * 1.7,
+    }));
+    let tick = 0;
     let frameId = 0;
     let width = 0;
     let height = 0;
@@ -65,29 +86,29 @@ export function NetworkHeroCanvas() {
         toIdx: b,
         t: (idx * 0.21) % 1,
         speed: 0.0045 + idx * 0.0007,
-        color: b === 5 ? '#f59e0b' : b === 1 ? '#38bdf8' : '#34d399',
+        color: b === 5 ? orange : b === 1 ? gold : light,
       },
       {
         fromIdx: b,
         toIdx: a,
         t: ((idx * 0.21) + 0.5) % 1,
         speed: 0.0038 + idx * 0.0006,
-        color: b === 5 ? '#f59e0b' : '#38bdf8',
+        color: b === 5 ? orange : gold,
       },
     ]);
 
     const resize = () => {
       const rect = canvas.getBoundingClientRect();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      width = Math.max(300, rect.width);
+      width = Math.max(1, rect.width);
       height = Math.max(280, rect.height);
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
+      const pixelWidth = Math.round(width * dpr);
+      const pixelHeight = Math.round(height * dpr);
+      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      redraw();
     };
-
-    resize();
-    window.addEventListener('resize', resize);
 
     const getPointerNode = (clientX: number, clientY: number) => {
       const rect = canvas.getBoundingClientRect();
@@ -104,18 +125,24 @@ export function NetworkHeroCanvas() {
 
     const handleMove = (e: PointerEvent) => {
       const idx = getPointerNode(e.clientX, e.clientY);
+      const rect = canvas.getBoundingClientRect();
+      pointer = { x: e.clientX - rect.left, y: e.clientY - rect.top };
       hoveredRef.current = idx;
+      if (motionDisabled) redraw();
       setHoveredNode(idx >= 0 ? NODES[idx] : null);
       canvas.style.cursor = idx >= 0 ? 'pointer' : 'default';
     };
 
     const handleLeave = () => {
+      pointer = null;
       hoveredRef.current = -1;
+      if (motionDisabled) redraw();
       setHoveredNode(null);
     };
 
     const handleClick = () => {
       scanPulseRef.current = 0;
+      if (motionDisabled) redraw();
     };
 
     canvas.addEventListener('pointermove', handleMove);
@@ -125,27 +152,21 @@ export function NetworkHeroCanvas() {
     let autoPulseTimer = 0;
 
     const draw = () => {
+      frameId = 0;
+      if (document.hidden) return;
+      tick += 1;
       ctx.clearRect(0, 0, width, height);
 
-      // Subtle architectural grid
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
-      ctx.lineWidth = 1;
-      const step = 36;
-      for (let x = step; x < width; x += step) {
-        ctx.beginPath();
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, height);
-        ctx.stroke();
+      // Sparse manga screen tone behind the topology.
+      ctx.fillStyle = muted;
+      ctx.globalAlpha = .17;
+      for (let x = 10; x < width; x += 15) {
+        for (let y = 10; y < height; y += 15) ctx.fillRect(x, y, 1.5, 1.5);
       }
-      for (let y = step; y < height; y += step) {
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(width, y);
-        ctx.stroke();
-      }
+      ctx.globalAlpha = 1;
 
       // Auto-trigger gentle scan ring every ~5s
-      if (!prefersReduced) {
+      if (!motionDisabled) {
         autoPulseTimer += 1;
         if (autoPulseTimer > 310 && scanPulseRef.current < 0) {
           scanPulseRef.current = 0;
@@ -159,21 +180,21 @@ export function NetworkHeroCanvas() {
 
       // Scan wave ring
       if (scanPulseRef.current >= 0) {
-        const radius = scanPulseRef.current * maxRadius;
+        const radius = (motionDisabled ? .55 : scanPulseRef.current) * maxRadius;
         const alpha = Math.max(0, 1 - scanPulseRef.current);
         ctx.beginPath();
         ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-        ctx.strokeStyle = `rgba(56, 189, 248, ${alpha * 0.55})`;
+        ctx.strokeStyle = colorWithAlpha(gold, alpha * 0.55);
         ctx.lineWidth = 2;
         ctx.stroke();
 
         ctx.beginPath();
         ctx.arc(cx, cy, radius * 0.92, 0, Math.PI * 2);
-        ctx.strokeStyle = `rgba(56, 189, 248, ${alpha * 0.16})`;
+        ctx.strokeStyle = colorWithAlpha(gold, alpha * 0.16);
         ctx.lineWidth = 1;
         ctx.stroke();
 
-        scanPulseRef.current += 0.012;
+        scanPulseRef.current += motionDisabled ? 1 : 0.012;
         if (scanPulseRef.current >= 1) {
           scanPulseRef.current = -1;
         }
@@ -194,10 +215,10 @@ export function NetworkHeroCanvas() {
         ctx.lineTo(x2, y2);
         if (nB.kind === 'guest') {
           ctx.setLineDash([5, 5]);
-          ctx.strokeStyle = isHighlighted ? 'rgba(245, 158, 11, 0.85)' : 'rgba(245, 158, 11, 0.38)';
+          ctx.strokeStyle = isHighlighted ? colorWithAlpha(orange, 0.85) : colorWithAlpha(orange, 0.38);
         } else {
           ctx.setLineDash([]);
-          ctx.strokeStyle = isHighlighted ? 'rgba(56, 189, 248, 0.8)' : 'rgba(148, 163, 184, 0.28)';
+          ctx.strokeStyle = isHighlighted ? colorWithAlpha(gold, 0.8) : colorWithAlpha(muted, 0.28);
         }
         ctx.lineWidth = isHighlighted ? 2 : 1.25;
         ctx.stroke();
@@ -205,7 +226,7 @@ export function NetworkHeroCanvas() {
       }
 
       // Animated data packets
-      if (!prefersReduced) {
+      if (!motionDisabled) {
         for (const p of packets) {
           p.t = (p.t + p.speed) % 1;
           const nA = NODES[p.fromIdx];
@@ -220,13 +241,37 @@ export function NetworkHeroCanvas() {
 
           ctx.beginPath();
           ctx.arc(px, py, 7, 0, Math.PI * 2);
-          ctx.fillStyle = p.color === '#f59e0b'
-            ? 'rgba(245, 158, 11, 0.22)'
-            : p.color === '#34d399'
-              ? 'rgba(52, 211, 153, 0.2)'
-              : 'rgba(56, 189, 248, 0.22)';
+          ctx.fillStyle = p.color === orange
+            ? colorWithAlpha(orange, 0.22)
+            : p.color === light
+              ? colorWithAlpha(light, 0.2)
+              : colorWithAlpha(gold, 0.22);
           ctx.fill();
         }
+      }
+
+      if (!motionDisabled) {
+        const count = width < 520 ? 14 : sparks.length;
+        for (let i = 0; i < count; i += 1) {
+          const spark = sparks[i];
+          spark.y -= spark.speed;
+          if (spark.y < -.06) spark.y = 1.06;
+          const x = spark.x * width;
+          const y = spark.y * height;
+          const sway = Math.sin(tick * .032 + spark.phase) * 14;
+          const dx = pointer ? x - pointer.x : 0;
+          const dy = pointer ? y - pointer.y : 0;
+          const repulsion = pointer ? Math.max(0, 1 - Math.hypot(dx, dy) / 105) : 0;
+          const px = x + sway + dx * repulsion * .85;
+          ctx.globalAlpha = .28 + repulsion * .58;
+          ctx.strokeStyle = i % 3 === 0 ? orange : gold;
+          ctx.lineWidth = i % 3 === 0 ? 2 : 1;
+          ctx.beginPath();
+          ctx.moveTo(px, y);
+          ctx.quadraticCurveTo(px - sway * .35, y + 7, px - sway * .55, y + 16 + repulsion * 12);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
       }
 
       // Nodes
@@ -239,25 +284,25 @@ export function NetworkHeroCanvas() {
 
         const accent =
           node.kind === 'guest'
-            ? '#f59e0b'
+            ? orange
             : node.kind === 'guard' || node.kind === 'router'
-              ? '#38bdf8'
-              : '#34d399';
+              ? gold
+              : light;
 
         // Outer halo
         if (hovered || node.kind === 'router' || node.kind === 'guard') {
           ctx.beginPath();
           ctx.arc(x, y, radius + (hovered ? 10 : 6), 0, Math.PI * 2);
           ctx.fillStyle = node.kind === 'guest'
-            ? 'rgba(245, 158, 11, 0.14)'
-            : 'rgba(56, 189, 248, 0.12)';
+            ? colorWithAlpha(orange, 0.14)
+            : colorWithAlpha(gold, 0.12);
           ctx.fill();
         }
 
         // Body
         ctx.beginPath();
         ctx.arc(x, y, radius, 0, Math.PI * 2);
-        ctx.fillStyle = '#0f172a';
+        ctx.fillStyle = nodeBackground;
         ctx.fill();
         ctx.lineWidth = hovered ? 2.5 : 1.75;
         ctx.strokeStyle = accent;
@@ -272,48 +317,55 @@ export function NetworkHeroCanvas() {
         // Label
         ctx.font = '600 12px "Plus Jakarta Sans", system-ui, sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillStyle = '#e2e8f0';
+        ctx.fillStyle = pale;
         const labelY = node.ny < 0.2 ? y + radius + 18 : y + radius + 16;
         ctx.fillText(node.label, x, labelY);
 
         ctx.font = '400 10.5px "JetBrains Mono", monospace';
-        ctx.fillStyle = '#94a3b8';
+        ctx.fillStyle = muted;
         ctx.fillText(node.ip, x, labelY + 14);
       }
 
-      if (!prefersReduced) {
-        frameId = window.requestAnimationFrame(draw);
-      }
+      if (!motionDisabled) frameId = requestAnimationFrame(draw);
     };
 
-    draw();
+    function redraw() {
+      cancelAnimationFrame(frameId);
+      draw();
+    }
+
+    const resizeObserver = new ResizeObserver(resize);
+    resizeObserver.observe(canvas);
+    document.addEventListener('visibilitychange', redraw);
+    resize();
 
     return () => {
       window.cancelAnimationFrame(frameId);
-      window.removeEventListener('resize', resize);
+      resizeObserver.disconnect();
+      document.removeEventListener('visibilitychange', redraw);
       canvas.removeEventListener('pointermove', handleMove);
       canvas.removeEventListener('pointerleave', handleLeave);
       canvas.removeEventListener('click', handleClick);
     };
-  }, [scanTick]);
+  }, [scanTick, motionDisabled]);
 
   return (
-    <div className="relative h-full min-h-[340px] rounded-2xl border border-slate-200/80 dark:border-white/[0.1] bg-[#0B0F17] overflow-hidden flex flex-col shadow-[0_18px_48px_-16px_rgba(0,0,0,0.65)]">
-      <div className="px-4 py-3 border-b border-white/[0.07] bg-[#0F1521]/85 backdrop-blur-md flex items-center justify-between gap-3">
+    <div className="relative h-full min-h-[340px] rounded-2xl border border-warm-200/80 dark:border-white/[0.1] bg-[color:var(--ng-console)] overflow-hidden flex flex-col shadow-[0_18px_48px_-16px_var(--ng-border)]">
+      <div className="px-4 py-3 border-b border-white/[0.07] bg-[color:var(--ng-console-raised)]/85 backdrop-blur-md flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <div className="hidden sm:flex items-center gap-1.5 shrink-0" aria-hidden="true">
             <span className="w-2.5 h-2.5 rounded-full bg-rose-500/80" />
-            <span className="w-2.5 h-2.5 rounded-full bg-amber-400/80" />
+            <span className="w-2.5 h-2.5 rounded-full bg-flame-400/80" />
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-400/80" />
           </div>
-          <div className="text-xs font-mono text-slate-300 tabular-nums truncate">
+          <div className="text-xs font-mono text-[color:var(--ng-console-muted)] tabular-nums truncate">
             192.168.1.0/24 · {hoveredNode ? `${hoveredNode.label} (${hoveredNode.role})` : 'Наведите на узел или нажмите скан'}
           </div>
         </div>
         <button
           type="button"
           onClick={triggerScan}
-          className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-lg border border-cyan-400/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20 shadow-[0_0_16px_-6px_rgba(6,182,212,0.7)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-lg border border-flame-400/40 bg-flame-500/10 text-flame-300 hover:bg-flame-500/20 shadow-[0_0_16px_-6px_var(--ng-display-shadow)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
         >
           <ScanLine className="w-3.5 h-3.5" />
           <span>Импульс скана</span>
@@ -322,7 +374,7 @@ export function NetworkHeroCanvas() {
       <canvas
         ref={canvasRef}
         aria-label="Интерактивная анимация локальной сети NetGuard"
-        className="w-full flex-1 min-h-[290px] block"
+        className="w-full min-w-0 h-[335px] max-sm:h-[290px] flex-1 min-h-[290px] block"
       />
     </div>
   );

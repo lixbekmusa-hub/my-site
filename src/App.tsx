@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { usePortalRoute, type PortalRoute } from './navigation/portalRoute';
+import { PortalMotion, usePortalMotion } from './components/PortalMotion';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { CodeDrawer } from './components/CodeDrawer';
-import { Header, type NavSection } from './components/Header';
+import { Sidebar, type NavSection } from './components/Sidebar';
 import { InterviewSection } from './components/InterviewSection';
 import { OverviewSection } from './components/OverviewSection';
 import { PracticeSection } from './components/PracticeSection';
@@ -14,8 +16,13 @@ import {
   ROADMAP_ITEMS,
 } from './data/learningContent';
 import type { PracticeTabId } from './components/PracticeSection';
-import { type StudyResource } from './data/studyResources';
+import { STUDY_CATEGORIES, type StudyResource } from './data/studyResources';
+import { FloatingNotes } from './features/notes/FloatingNotes';
+import { GENERAL_NOTE, type NoteIdentity } from './features/notes/notesStore';
+import { useNoteDraft } from './features/notes/useNoteDraft';
 import { downloadProjectZip } from './utils/zipExporter';
+
+const KnowledgeBase = lazy(() => import('./features/notes/KnowledgeBase'));
 
 const STORAGE_KEY = 'netguard_academy_state_v2';
 
@@ -34,7 +41,7 @@ const DEFAULT_STATE: SavedState = {
   studyDoneIds: [],
   customResources: [],
   notes: '',
-  darkMode: true,
+  darkMode: false,
 };
 
 function loadInitialState(): SavedState {
@@ -48,7 +55,7 @@ function loadInitialState(): SavedState {
       studyDoneIds: Array.isArray(parsed.studyDoneIds) ? parsed.studyDoneIds : [],
       customResources: Array.isArray(parsed.customResources) ? parsed.customResources : [],
       notes: typeof parsed.notes === 'string' ? parsed.notes : '',
-      darkMode: typeof parsed.darkMode === 'boolean' ? parsed.darkMode : true,
+      darkMode: typeof parsed.darkMode === 'boolean' ? parsed.darkMode : false,
     };
   } catch {
     return DEFAULT_STATE;
@@ -56,12 +63,32 @@ function loadInitialState(): SavedState {
 }
 
 export default function App() {
-  const [section, setSection] = useState<NavSection>('overview');
-  const [studyTab, setStudyTab] = useState<StudyTabId>('networks');
+  const { route, navigate } = usePortalRoute();
+  const section = route.section;
+  const motion = usePortalMotion(section);
+  const [lastStudyTab, setLastStudyTab] = useState<StudyTabId>('networks');
   const [practiceTab, setPracticeTab] = useState<PracticeTabId>('packet-tracer');
   const [codeDrawerOpen, setCodeDrawerOpen] = useState(false);
   const [state, setState] = useState<SavedState>(loadInitialState);
   const [zipBusy, setZipBusy] = useState(false);
+  const [focusNotesSearch, setFocusNotesSearch] = useState(false);
+
+  const activeLesson = route.section === 'study'
+    ? READY_LESSONS.find((item) => item.id === route.lessonId && item.section === route.tab)
+    : undefined;
+  const lessonIdentity = useMemo<NoteIdentity | undefined>(() => {
+    if (!activeLesson) return;
+    const category = STUDY_CATEGORIES.find(({ id }) => id === activeLesson.section);
+    return {
+      id: `lesson:${activeLesson.id}`,
+      title: `${category?.shortTitle ?? activeLesson.section} / Урок ${activeLesson.order}`,
+      lessonId: activeLesson.id,
+      section: activeLesson.section,
+    };
+  }, [activeLesson]);
+  const generalDraft = useNoteDraft(GENERAL_NOTE, state.notes);
+  const lessonDraft = useNoteDraft(lessonIdentity);
+
 
   const totalChecklistSteps =
     LINUX_SETUP_STEPS.length + CLOUDFLARE_STEPS.length + ROADMAP_ITEMS.length;
@@ -84,22 +111,44 @@ export default function App() {
     }
   }, [state]);
 
+  const goTo = (destination: PortalRoute) => {
+    navigate(destination);
+    window.scrollTo({ top: 0, behavior: motion.stopped ? 'instant' : 'smooth' });
+  };
+
+  useEffect(() => {
+    if (section === 'notes' || codeDrawerOpen || motion.intro) return;
+    const openSearch = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.isComposing ||
+        (event.code !== 'KeyK' && event.key.toLowerCase() !== 'k') || document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      navigate({ section: 'notes' });
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      setFocusNotesSearch(true);
+    };
+    window.addEventListener('keydown', openSearch);
+    return () => window.removeEventListener('keydown', openSearch);
+  }, [codeDrawerOpen, motion.intro, navigate, section]);
+
   const handleNavigate = (next: NavSection) => {
-    setSection(next);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (next === 'study' && route.section === 'study') return;
+    goTo(next === 'study' ? { section: 'study', tab: lastStudyTab } : { section: next });
   };
 
   const handleOpenStudyTab = (tab: StudyTabId) => {
-    setStudyTab(tab);
-    setSection('study');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    setLastStudyTab(tab);
+    goTo({ section: 'study', tab });
   };
 
   const handleOpenPracticeTab = (tab: PracticeTabId) => {
     setPracticeTab(tab);
-    setSection('practice');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    goTo({ section: 'practice' });
   };
+
+  useEffect(() => {
+    if (route.section === 'study') setLastStudyTab(route.tab);
+    document.title = activeLesson ? `${activeLesson.title} · NetGuard` : 'NetGuard Academy — Учебный портал и Python-монитор сети';
+  }, [activeLesson, route]);
 
   const handleToggleMastered = (id: number) => {
     setState((prev) => ({
@@ -143,13 +192,15 @@ export default function App() {
     }));
   };
 
+  const toggleTheme = () => setState((prev) => ({ ...prev, darkMode: !prev.darkMode }));
+
   const handleResetProgress = () => {
+    if (generalDraft.body) generalDraft.change('');
     setState((prev) => ({
       ...prev,
       masteredIds: [],
       checkedIds: [],
       studyDoneIds: [],
-      notes: '',
     }));
   };
 
@@ -164,14 +215,29 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col cyber-canvas text-slate-900 dark:text-slate-100 transition-colors duration-200">
-      <Header
+    <PortalMotion.Provider value={motion.stopped}>
+    <div data-motion={motion.stopped ? "off" : "on"} onClickCapture={motion.burst} onPointerMove={motion.moveCard} onPointerLeave={motion.clearCard} className="ng-portal cyber-canvas text-warm-900 dark:text-warm-100 transition-colors duration-200">
+      <a href="#netguard-main" className="ng-skip-link">Перейти к содержимому</a>
+      <Sidebar
         activeSection={section}
         onNavigate={handleNavigate}
         onOpenCode={() => setCodeDrawerOpen(true)}
+        darkMode={state.darkMode}
+        onToggleTheme={toggleTheme}
+        motionDisabled={motion.stopped}
+        reducedMotion={motion.reduced}
+        onToggleMotion={motion.toggle}
       />
+      <div className="ng-portal-content">
 
-      <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 pt-8 sm:pt-10 pb-14">
+
+      {motion.intro && (
+        <button type="button" className="ng-intro" onClick={motion.closeIntro} aria-label="Пропустить заставку NetGuard">
+          <span>NetGuard</span>
+        </button>
+      )}
+      <div key={section} className="ng-section-slash" aria-hidden="true" />
+      <main id="netguard-main" tabIndex={-1} ref={motion.mainRef} className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 pt-8 sm:pt-10 pb-14">
         {section === 'overview' && (
           <OverviewSection
             onNavigate={handleNavigate}
@@ -185,17 +251,18 @@ export default function App() {
             studyDoneCount={doneLessonsCount}
             totalStudyCount={totalLessonsCount}
             darkMode={state.darkMode}
-            onToggleTheme={() =>
-              setState((prev) => ({ ...prev, darkMode: !prev.darkMode }))
-            }
+            onToggleTheme={toggleTheme}
             onResetProgress={handleResetProgress}
           />
         )}
 
         {section === 'study' && (
           <StudySection
-            activeTab={studyTab}
-            onChangeTab={setStudyTab}
+            activeTab={route.tab}
+            openLessonId={route.lessonId ?? null}
+            onChangeTab={handleOpenStudyTab}
+            onOpenLesson={(lessonId) => goTo({ section: 'study', tab: route.tab, lessonId })}
+            onCloseLesson={() => handleOpenStudyTab(route.tab)}
             completedIds={state.studyDoneIds}
             onToggleCompleted={handleToggleStudyDone}
             customResources={state.customResources}
@@ -209,6 +276,14 @@ export default function App() {
             activeTab={practiceTab}
             onChangeTab={setPracticeTab}
           />
+        )}
+
+        {section === 'notes' && (
+          <Suspense fallback={<p role="status">Загрузка заметок…</p>}>
+            <KnowledgeBase noteId={route.noteId} focusSearch={focusNotesSearch} onSearchFocused={() => setFocusNotesSearch(false)}
+              onOpen={(noteId) => goTo({ section: 'notes', noteId })}
+              onOpenLesson={(tab, lessonId) => goTo({ section: 'study', tab, lessonId })} />
+          </Suspense>
         )}
 
         {section === 'setup' && (
@@ -225,56 +300,64 @@ export default function App() {
           <InterviewSection
             masteredIds={state.masteredIds}
             onToggleMastered={handleToggleMastered}
-            notes={state.notes}
-            onChangeNotes={(notes) => setState((prev) => ({ ...prev, notes }))}
+            noteDraft={generalDraft}
           />
         )}
       </main>
 
-      <CodeDrawer
-        open={codeDrawerOpen}
-        onClose={() => setCodeDrawerOpen(false)}
-        onDownloadZip={handleDownloadZip}
-        zipBusy={zipBusy}
-      />
 
-      <footer className="border-t border-slate-200/80 dark:border-white/[0.07] bg-white/70 dark:bg-[#080B11]/70 backdrop-blur-lg">
-        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
+
+      <footer className="border-t border-warm-200/80 dark:border-white/[0.07] bg-white/70 dark:bg-[color:var(--ng-console)]/70 backdrop-blur-lg">
+        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-warm-500 dark:text-warm-400">
           <div>
             NetGuard Academy · 150 уроков и Python-монитор сети · Готово для GitHub и Cloudflare Pages
           </div>
-          <div className="flex items-center gap-5">
+          <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2">
             <button
               type="button"
               onClick={() => handleNavigate('study')}
-              className="hover:text-cyan-600 dark:hover:text-cyan-300 transition-colors cursor-pointer"
+              className="hover:text-flame-600 dark:hover:text-flame-300 transition-colors cursor-pointer"
             >
               Учеба
             </button>
             <button
               type="button"
               onClick={() => handleNavigate('practice')}
-              className="hover:text-cyan-600 dark:hover:text-cyan-300 transition-colors cursor-pointer"
+              className="hover:text-flame-600 dark:hover:text-flame-300 transition-colors cursor-pointer"
             >
               Практика
             </button>
             <button
               type="button"
               onClick={() => setCodeDrawerOpen(true)}
-              className="hover:text-cyan-600 dark:hover:text-cyan-300 transition-colors cursor-pointer"
+              className="hover:text-flame-600 dark:hover:text-flame-300 transition-colors cursor-pointer"
             >
               Исходный код
             </button>
             <button
               type="button"
               onClick={() => handleNavigate('interview')}
-              className="hover:text-cyan-600 dark:hover:text-cyan-300 transition-colors cursor-pointer"
+              className="hover:text-flame-600 dark:hover:text-flame-300 transition-colors cursor-pointer"
             >
               Собеседование
             </button>
           </div>
         </div>
       </footer>
+      </div>
+      <FloatingNotes
+        draft={lessonIdentity ? lessonDraft : generalDraft}
+        title={lessonIdentity?.title ?? GENERAL_NOTE.title}
+        lessonId={lessonIdentity?.lessonId}
+        blocked={codeDrawerOpen || motion.intro}
+      />
+      <CodeDrawer
+        open={codeDrawerOpen}
+        onClose={() => setCodeDrawerOpen(false)}
+        onDownloadZip={handleDownloadZip}
+        zipBusy={zipBusy}
+      />
     </div>
+    </PortalMotion.Provider>
   );
 }
