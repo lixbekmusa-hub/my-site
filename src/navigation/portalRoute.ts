@@ -25,7 +25,8 @@ export function readPortalRoute(pathname: string): PortalRoute {
   if (
     !tab &&
     !lessonId &&
-    (section === 'practice' ||
+    (section === 'daily' ||
+      section === 'practice' ||
       section === 'profile' ||
       section === 'goals' ||
       section === 'health' ||

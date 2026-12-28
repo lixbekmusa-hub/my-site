@@ -32,10 +32,14 @@ import {
 import { GoalsSection } from './components/goals/GoalsSection';
 import { HealthSection } from './components/health/HealthSection';
 import {
+  getTodayLog,
   loadHealthState,
   saveHealthState,
   type HealthState,
 } from './components/health/healthStorage';
+import { DailyMonitoringSection } from './components/daily/DailyMonitoringSection';
+import { todayIsoDate } from './components/profile/profileStorage';
+import { logActivity } from './services/dailyTrackerService';
 
 const KnowledgeBase = lazy(() => import('./features/notes/KnowledgeBase'));
 
@@ -109,8 +113,56 @@ export default function App() {
     title: string,
     body: string,
   ) => {
-    await saveHealthNote(folderId, title, body);
+    const noteId = await saveHealthNote(folderId, title, body);
+    logActivity('notes', `Заметка: ${title}`, 'Сохранено в раздел Здоровье/', 25, { noteId });
     setProfile((prev) => recordDailyActivity(prev, 'notes', title));
+  };
+
+  const handleQuickAddWater = (ml: number) => {
+    const key = todayIsoDate();
+    handleUpdateHealthState((prev) => {
+      const current = getTodayLog(prev, key);
+      return {
+        ...prev,
+        dailyLogs: {
+          ...prev.dailyLogs,
+          [key]: { ...current, waterMl: Math.min(8000, current.waterMl + ml) },
+        },
+      };
+    });
+    logActivity('hydration', `Вода: +${ml} мл`, 'Быстрый чекин из Мониторинга дня', 10);
+    setProfile((prev) => recordDailyActivity(prev, 'checks', `Вода: +${ml} мл`));
+  };
+
+  const handleQuickRecordWeight = (weightKg: number) => {
+    const key = todayIsoDate();
+    handleUpdateHealthState((prev) => {
+      const filtered = prev.weightHistory.filter((item) => item.date !== key);
+      return {
+        ...prev,
+        passport: { ...prev.passport, currentWeightKg: weightKg },
+        weightHistory: [
+          ...filtered,
+          { id: crypto.randomUUID(), date: key, weightKg },
+        ].sort((a, b) => b.date.localeCompare(a.date)),
+      };
+    });
+    logActivity('health', `Замер веса: ${weightKg} кг`, 'Обновлено в паспорте тела', 15);
+    setProfile((prev) => recordDailyActivity(prev, 'checks', `Вес: ${weightKg} кг`));
+  };
+
+  const handleQuickSaveNote = async (text: string) => {
+    const stamp = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+    const title = `Мысль ${todayIsoDate()} ${stamp}`;
+    const body = `# ${title}\n\n${text}\n\nТеги: #daily #thought`;
+    const noteId = await saveHealthNote('health:protocols', title, body);
+    logActivity('notes', `Быстрая мысль: ${text.slice(0, 60)}`, 'Добавлено из Мониторинга дня', 25, { noteId });
+    setProfile((prev) => recordDailyActivity(prev, 'notes', title));
+  };
+
+  const handleLogSolvedTask = (title: string) => {
+    logActivity('practice', title, 'Отмечено через быстрый чекин дня', 40);
+    setProfile((prev) => recordDailyActivity(prev, 'checks', title));
   };
 
   const activeLesson = route.section === 'study'
@@ -213,6 +265,7 @@ export default function App() {
 
   useEffect(() => {
     if (section === 'practice') {
+      logActivity('practice', 'Открыт практикум / симулятор сети', 'Переход в интерактивный полигон NetGuard', 20);
       setProfile((prev) => {
         if (prev.simulatorRuns > 0) return prev;
         const next = { ...prev, simulatorRuns: 1 };
@@ -226,6 +279,8 @@ export default function App() {
     const adding = !state.masteredIds.includes(id);
     if (adding) {
       const q = INTERVIEW_QUESTIONS.find((item) => item.id === id);
+      const label = q ? q.question.slice(0, 64) : `Вопрос #${id}`;
+      logActivity('interview', `Разобран вопрос: ${label}`, 'Собеседование NetGuard', 45);
       setProfile((prev) => recordDailyActivity(prev, 'interviews', q ? q.question.slice(0, 48) : undefined));
     }
     setState((prev) => ({
@@ -239,6 +294,7 @@ export default function App() {
   const handleToggleCheck = (id: string) => {
     const adding = !state.checkedIds.includes(id);
     if (adding) {
+      logActivity('setup', 'Закрыт шаг установки / роадмапа', `Идентификатор шага: ${id}`, 30);
       setProfile((prev) => recordDailyActivity(prev, 'checks'));
     }
     setState((prev) => ({
@@ -253,6 +309,12 @@ export default function App() {
     const adding = !state.studyDoneIds.includes(id);
     if (adding) {
       const lesson = READY_LESSONS.find((item) => item.id === id);
+      logActivity(
+        'study',
+        lesson ? `Завершён урок: ${lesson.title}` : 'Завершён урок',
+        lesson ? `Раздел: ${lesson.section} · Урок ${lesson.order}` : '',
+        100,
+      );
       setProfile((prev) => recordDailyActivity(prev, 'lessons', lesson?.title));
     }
     setState((prev) => ({
@@ -345,6 +407,26 @@ export default function App() {
           />
         )}
 
+        {section === 'daily' && (
+          <DailyMonitoringSection
+            profile={profile}
+            healthState={healthState}
+            onAddWater={handleQuickAddWater}
+            onRecordWeight={handleQuickRecordWeight}
+            onSaveQuickNote={handleQuickSaveNote}
+            onLogSolvedTask={handleLogSolvedTask}
+            onGoalCompleted={(title) => {
+              logActivity('goals', `Выполнена цель: ${title}`, 'Закрыто из Мониторинга дня', 75);
+              setProfile((prev) => recordDailyActivity(prev, 'checks', `Цель: ${title}`));
+            }}
+            onOpenSection={(target) => {
+              if (target === 'study') handleOpenStudyTab(lastStudyTab);
+              else goTo({ section: target });
+            }}
+            onOpenNote={(noteId) => goTo({ section: 'notes', noteId })}
+          />
+        )}
+
         {section === 'study' && (
           <StudySection
             activeTab={route.tab}
@@ -394,9 +476,10 @@ export default function App() {
 
         {section === 'goals' && (
           <GoalsSection
-            onGoalCompleted={(title) =>
-              setProfile((prev) => recordDailyActivity(prev, 'checks', `Цель: ${title}`))
-            }
+            onGoalCompleted={(title) => {
+              logActivity('goals', `Выполнена цель: ${title}`, 'График и Цели', 75);
+              setProfile((prev) => recordDailyActivity(prev, 'checks', `Цель: ${title}`));
+            }}
           />
         )}
 
@@ -404,9 +487,16 @@ export default function App() {
           <HealthSection
             state={healthState}
             onUpdateState={handleUpdateHealthState}
-            onLogHealthAction={(label) =>
-              setProfile((prev) => recordDailyActivity(prev, 'checks', label))
-            }
+            onLogHealthAction={(label) => {
+              const isWater = label.toLowerCase().includes('вода');
+              logActivity(
+                isWater ? 'hydration' : 'health',
+                label,
+                'BioGuard / Здоровье',
+                isWater ? 10 : 20,
+              );
+              setProfile((prev) => recordDailyActivity(prev, 'checks', label));
+            }}
             onSaveHealthNote={handleSaveHealthNote}
           />
         )}

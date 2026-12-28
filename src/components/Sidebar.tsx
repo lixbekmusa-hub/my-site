@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent } from 'react';
 import {
-  BookOpen, Dna, Github, House, Menu, MessagesSquare, Moon, NotebookPen, PanelLeftClose,
+  Activity, BookOpen, Dna, Github, House, Menu, MessagesSquare, Moon, NotebookPen, PanelLeftClose,
   PanelLeftOpen, Settings, Shield, Sun, Target, Terminal, User, X, Zap, ZapOff,
 } from 'lucide-react';
 
 const ITEMS = [
   { id: 'overview', label: 'Обзор', icon: House },
+  { id: 'daily', label: 'Мониторинг дня', icon: Activity },
   { id: 'study', label: 'Учёба', icon: BookOpen },
   { id: 'practice', label: 'Практика', icon: Terminal },
   { id: 'notes', label: 'Заметки', icon: NotebookPen },
