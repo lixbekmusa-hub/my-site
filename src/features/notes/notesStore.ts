@@ -1,5 +1,5 @@
 import { uniqueNoteTitle } from './wikiLinks';
-import { DIRECTION_FOLDERS, defaultFolderId } from './notesTypes';
+import { DIRECTION_FOLDERS, HEALTH_FOLDERS, defaultFolderId } from './notesTypes';
 import type { NoteFolder, NoteIdentity, NoteRecord, NotesLibrary } from './notesTypes';
 
 export type { NoteIdentity, NoteRecord } from './notesTypes';
@@ -144,5 +144,45 @@ export function saveNote(note: NoteRecord): Promise<void> {
       deleteToken: undefined,
     };
     await requestResult(notes.put(next));
+  });
+}
+
+export function ensureHealthFolders(): Promise<void> {
+  return notesTransaction('readwrite', async ({ folders }) => {
+    for (const folder of HEALTH_FOLDERS) {
+      const existing = await requestResult(folders.get(folder.id)) as NoteFolder | undefined;
+      if (!existing) {
+        await requestResult(folders.put(folder));
+      } else if (existing.deleteToken) {
+        await requestResult(folders.put({ ...folder, deleteToken: undefined }));
+      }
+    }
+  });
+}
+
+export function saveHealthNote(
+  folderId: 'health:audits' | 'health:measurements' | 'health:protocols',
+  title: string,
+  body: string,
+): Promise<string> {
+  return notesTransaction('readwrite', async ({ notes, folders }) => {
+    for (const folder of HEALTH_FOLDERS) {
+      const existingFolder = await requestResult(folders.get(folder.id)) as NoteFolder | undefined;
+      if (!existingFolder) {
+        await requestResult(folders.put(folder));
+      }
+    }
+    const all = await requestResult(notes.getAll()) as NoteRecord[];
+    const id = `health:${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const record: NoteRecord = {
+      id,
+      title: uniqueNoteTitle(title, all, id),
+      body,
+      section: 'health',
+      folderId,
+      updatedAt: Date.now(),
+    };
+    await requestResult(notes.put(record));
+    return id;
   });
 }

@@ -3,7 +3,7 @@ import type { NoteFolder, NoteRecord, NotesLibrary } from './notesTypes';
 import { noteMarkup, titleKey } from './wikiLinks';
 
 export type GraphNodeKind = 'note' | 'lesson' | 'tag';
-export type GraphDirection = LessonSectionId | 'general';
+export type GraphDirection = LessonSectionId | 'general' | 'health';
 export type GraphEdgeKind = 'wiki' | 'lesson' | 'tag' | 'sequence';
 
 export interface DirectionStyle {
@@ -20,6 +20,7 @@ export const DIRECTION_STYLES: Record<GraphDirection, DirectionStyle> = {
   linux: { id: 'linux', label: 'Linux', color: '#FFC400', core: '#FFF7CC', anchorAngle: Math.PI * 0.2 },
   code: { id: 'code', label: 'Код', color: '#A78BFA', core: '#EDE9FE', anchorAngle: Math.PI * 0.62 },
   devops: { id: 'devops', label: 'DevOps', color: '#34D399', core: '#D1FAE5', anchorAngle: Math.PI * 1.0 },
+  health: { id: 'health', label: 'Здоровье', color: '#10B981', core: '#D1FAE5', anchorAngle: Math.PI * 0.85 },
   general: { id: 'general', label: 'Общие', color: '#FFE45C', core: '#FFFBE0', anchorAngle: -Math.PI * 0.5 },
 };
 
@@ -29,6 +30,7 @@ export const DIRECTION_LIST: readonly DirectionStyle[] = [
   DIRECTION_STYLES.linux,
   DIRECTION_STYLES.code,
   DIRECTION_STYLES.devops,
+  DIRECTION_STYLES.health,
   DIRECTION_STYLES.general,
 ];
 
@@ -76,20 +78,21 @@ export interface GraphFilter {
   localDepth?: 1 | 2;
 }
 
-const VALID_DIRECTIONS: ReadonlySet<string> = new Set([
+const VALID_NOTE_DIRECTIONS: ReadonlySet<string> = new Set([
   'networks',
   'cybersec',
   'linux',
   'code',
   'devops',
+  'health',
 ]);
 
 function resolveDirection(
   note: NoteRecord,
   folderById: ReadonlyMap<string, NoteFolder>,
 ): GraphDirection {
-  if (note.section && VALID_DIRECTIONS.has(note.section)) {
-    return note.section as LessonSectionId;
+  if (note.section && VALID_NOTE_DIRECTIONS.has(note.section)) {
+    return note.section as GraphDirection;
   }
   let current = note.folderId ?? null;
   const visited = new Set<string>();
@@ -97,8 +100,8 @@ function resolveDirection(
     visited.add(current);
     const folder = folderById.get(current);
     if (!folder) break;
-    if (folder.section && VALID_DIRECTIONS.has(folder.section)) {
-      return folder.section as LessonSectionId;
+    if (folder.section && VALID_NOTE_DIRECTIONS.has(folder.section)) {
+      return folder.section as GraphDirection;
     }
     current = folder.parentId;
   }
@@ -205,9 +208,11 @@ export function buildKnowledgeGraph(
     const id = noteNodeId(note.id);
     const direction = resolveDirection(note, folderById);
     noteNodeByTitle.set(titleKey(note.title), id);
-    const subtitle = note.section && VALID_DIRECTIONS.has(note.section)
-      ? `${DIRECTION_STYLES[note.section as LessonSectionId].label} · Заметка урока`
-      : `Заметка · ${DIRECTION_STYLES[direction].label}`;
+    const subtitle = note.section === 'health'
+      ? 'Здоровье · Заметка BioGuard'
+      : note.section && VALID_NOTE_DIRECTIONS.has(note.section)
+        ? `${DIRECTION_STYLES[note.section as LessonSectionId].label} · Заметка урока`
+        : `Заметка · ${DIRECTION_STYLES[direction].label}`;
     nodes.push({
       id,
       kind: 'note',
@@ -222,7 +227,7 @@ export function buildKnowledgeGraph(
       vy: 0,
       noteId: note.id,
       lessonId: note.lessonId,
-      lessonSection: note.section && VALID_DIRECTIONS.has(note.section)
+      lessonSection: note.section && note.section !== 'health' && VALID_NOTE_DIRECTIONS.has(note.section)
         ? (note.section as LessonSectionId)
         : undefined,
     });

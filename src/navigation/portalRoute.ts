@@ -28,6 +28,7 @@ export function readPortalRoute(pathname: string): PortalRoute {
     (section === 'practice' ||
       section === 'profile' ||
       section === 'goals' ||
+      section === 'health' ||
       section === 'setup' ||
       section === 'interview')
   ) {

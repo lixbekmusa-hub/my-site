@@ -19,7 +19,7 @@ import {
 import type { PracticeTabId } from './components/PracticeSection';
 import { STUDY_CATEGORIES, type StudyResource } from './data/studyResources';
 import { FloatingNotes } from './features/notes/FloatingNotes';
-import { GENERAL_NOTE, type NoteIdentity } from './features/notes/notesStore';
+import { GENERAL_NOTE, ensureHealthFolders, saveHealthNote, type NoteIdentity } from './features/notes/notesStore';
 import { useNoteDraft } from './features/notes/useNoteDraft';
 import { downloadProjectZip } from './utils/zipExporter';
 import { ProfileSection } from './components/profile/ProfileSection';
@@ -30,6 +30,12 @@ import {
   type ProfileData,
 } from './components/profile/profileStorage';
 import { GoalsSection } from './components/goals/GoalsSection';
+import { HealthSection } from './components/health/HealthSection';
+import {
+  loadHealthState,
+  saveHealthState,
+  type HealthState,
+} from './components/health/healthStorage';
 
 const KnowledgeBase = lazy(() => import('./features/notes/KnowledgeBase'));
 
@@ -80,8 +86,32 @@ export default function App() {
   const [codeDrawerOpen, setCodeDrawerOpen] = useState(false);
   const [state, setState] = useState<SavedState>(loadInitialState);
   const [profile, setProfile] = useState<ProfileData>(loadProfileData);
+  const [healthState, setHealthState] = useState<HealthState>(loadHealthState);
   const [zipBusy, setZipBusy] = useState(false);
   const [focusNotesSearch, setFocusNotesSearch] = useState(false);
+
+  useEffect(() => {
+    void ensureHealthFolders().catch(() => {
+      // IndexedDB may be unavailable in restricted contexts.
+    });
+  }, []);
+
+  const handleUpdateHealthState = (updater: (prev: HealthState) => HealthState) => {
+    setHealthState((prev) => {
+      const next = updater(prev);
+      saveHealthState(next);
+      return next;
+    });
+  };
+
+  const handleSaveHealthNote = async (
+    folderId: 'health:audits' | 'health:measurements' | 'health:protocols',
+    title: string,
+    body: string,
+  ) => {
+    await saveHealthNote(folderId, title, body);
+    setProfile((prev) => recordDailyActivity(prev, 'notes', title));
+  };
 
   const activeLesson = route.section === 'study'
     ? READY_LESSONS.find((item) => item.id === route.lessonId && item.section === route.tab)
@@ -353,6 +383,7 @@ export default function App() {
         {section === 'profile' && (
           <ProfileSection
             profile={profile}
+            healthState={healthState}
             onUpdateProfile={handleUpdateProfile}
             studyDoneIds={state.studyDoneIds}
             masteredIds={state.masteredIds}
@@ -366,6 +397,17 @@ export default function App() {
             onGoalCompleted={(title) =>
               setProfile((prev) => recordDailyActivity(prev, 'checks', `Цель: ${title}`))
             }
+          />
+        )}
+
+        {section === 'health' && (
+          <HealthSection
+            state={healthState}
+            onUpdateState={handleUpdateHealthState}
+            onLogHealthAction={(label) =>
+              setProfile((prev) => recordDailyActivity(prev, 'checks', label))
+            }
+            onSaveHealthNote={handleSaveHealthNote}
           />
         )}
 

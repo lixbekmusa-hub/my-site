@@ -18,15 +18,23 @@ import { CircularProgressRing, ObsidianPanel } from '../ui/ObsidianUI';
 import { ActivityHeatmap } from './ActivityHeatmap';
 import { SkillRadar } from './SkillRadar';
 import {
+  computeBodyRadarAxes,
+  computeCyberAthleteBonus,
+  computeHealthAchievements,
+  type HealthState,
+} from '../health/healthStorage';
+import {
   computeAchievements,
   computeCurrentStreak,
   computeRank,
   computeSkillAxes,
+  todayIsoDate,
   type ProfileData,
 } from './profileStorage';
 
 interface ProfileSectionProps {
   profile: ProfileData;
+  healthState: HealthState;
   onUpdateProfile: (patch: Partial<ProfileData>) => void;
   studyDoneIds: readonly string[];
   masteredIds: readonly number[];
@@ -44,6 +52,7 @@ const SECTION_LABELS: Record<LessonSectionId, string> = {
 
 export function ProfileSection({
   profile,
+  healthState,
   onUpdateProfile,
   studyDoneIds,
   masteredIds,
@@ -82,12 +91,18 @@ export function ProfileSection({
   }, []);
 
   const doneLessonsCount = READY_LESSONS.filter((l) => studyDoneIds.includes(l.id)).length;
-  const totalExp =
+  const studyActiveToday = (profile.dailyActivity[todayIsoDate()]?.lessons ?? 0) > 0;
+  const cyberBonus = useMemo(
+    () => computeCyberAthleteBonus(healthState, studyActiveToday),
+    [healthState, studyActiveToday],
+  );
+  const rawExp =
     doneLessonsCount * 100 +
     masteredIds.length * 45 +
     checkedIds.length * 30 +
     notesCount * 25 +
     profile.simulatorRuns * 20;
+  const totalExp = Math.round(rawExp * cyberBonus.multiplier);
 
   const rank = useMemo(() => computeRank(totalExp), [totalExp]);
   const streakDays = useMemo(
@@ -109,34 +124,36 @@ export function ProfileSection({
       ),
     [studyDoneIds, masteredIds.length],
   );
+  const bodyAxes = useMemo(() => computeBodyRadarAxes(healthState), [healthState]);
 
   const nightSession = useMemo(() => {
     const hour = new Date().getHours();
     return hour >= 0 && hour < 5;
   }, []);
 
-  const achievements = useMemo(
-    () =>
-      computeAchievements({
-        lessons: READY_LESSONS,
-        completedLessonIds: studyDoneIds,
-        notesCount,
-        linkedNotesCount,
-        simulatorRuns: profile.simulatorRuns,
-        quizSuccessStreak: profile.quizSuccessStreak,
-        streakDays,
-        nightSession,
-      }),
-    [
-      studyDoneIds,
+  const achievements = useMemo(() => {
+    const base = computeAchievements({
+      lessons: READY_LESSONS,
+      completedLessonIds: studyDoneIds,
       notesCount,
       linkedNotesCount,
-      profile.simulatorRuns,
-      profile.quizSuccessStreak,
+      simulatorRuns: profile.simulatorRuns,
+      quizSuccessStreak: profile.quizSuccessStreak,
       streakDays,
       nightSession,
-    ],
-  );
+    });
+    const healthBadges = computeHealthAchievements(healthState);
+    return [...base, ...healthBadges];
+  }, [
+    studyDoneIds,
+    notesCount,
+    linkedNotesCount,
+    profile.simulatorRuns,
+    profile.quizSuccessStreak,
+    streakDays,
+    nightSession,
+    healthState,
+  ]);
 
   const overallPercent = Math.round(
     ((doneLessonsCount + masteredIds.length + checkedIds.length) /
@@ -205,6 +222,16 @@ export function ProfileSection({
                   <Calendar className="w-3.5 h-3.5 text-flame-600 dark:text-amber-400" aria-hidden="true" />
                   Старт: <strong className="text-warm-900 dark:text-amber-100">{profile.startDate}</strong>
                 </span>
+              </div>
+              <div
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold ${
+                  cyberBonus.active
+                    ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200'
+                    : 'border-warm-300/70 dark:border-white/10 bg-warm-100/60 dark:bg-white/[0.04] text-warm-600 dark:text-amber-200/70'
+                }`}
+              >
+                <Sparkles size={13} className={cyberBonus.active ? 'text-emerald-400' : 'opacity-60'} aria-hidden="true" />
+                <span>{cyberBonus.label}</span>
               </div>
             </div>
           </div>
@@ -289,13 +316,13 @@ export function ProfileSection({
         <ObsidianPanel padding="md" className="lg:col-span-5 flex flex-col justify-between gap-4">
           <div>
             <h2 className="font-display text-lg font-bold text-warm-900 dark:text-amber-100">
-              Радар боевых навыков
+              Двойной радар: Разум и Тело
             </h2>
             <p className="text-xs text-warm-600 dark:text-amber-200/70 mt-0.5">
-              Прогресс по 6 направлениям из реальных уроков и вопросов собеседования.
+              Янтарный контур — учёба, изумрудный — показатели из раздела «Здоровье».
             </p>
           </div>
-          <SkillRadar axes={skillAxes} />
+          <SkillRadar axes={skillAxes} bodyAxes={bodyAxes} />
         </ObsidianPanel>
 
         <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-4">

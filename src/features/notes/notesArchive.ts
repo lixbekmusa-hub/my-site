@@ -92,7 +92,7 @@ function readManifest(value: unknown): Manifest {
     const folder = object(value);
     const folderId = id(folder.id);
     const section = optionalId(folder.section);
-    if (section && !DIRECTION_FOLDERS.some((item) => item.id === folderId && item.section === section && folder.parentId === null)) return invalid();
+    if (section && !DIRECTION_FOLDERS.some((item) => item.id === folderId && item.section === section && item.parentId === folder.parentId)) return invalid();
     return { id: folderId, title: title(folder.title), parentId: folder.parentId === null ? null : id(folder.parentId), section };
   });
   const folderMap = new Map(folders.map((folder) => [folder.id, folder]));
@@ -117,7 +117,7 @@ function readManifest(value: unknown): Manifest {
     const folderId = note.folderId === null ? null : id(note.folderId);
     const lessonId = optionalId(note.lessonId);
     const section = optionalId(note.section);
-    if (Boolean(lessonId) !== Boolean(section) || section && !DIRECTION_FOLDERS.some((folder) => folder.section === section)) return invalid();
+    if ((section !== 'health' && Boolean(lessonId) !== Boolean(section)) || (section && !DIRECTION_FOLDERS.some((folder) => folder.section === section))) return invalid();
     if (folderId && !folderMap.has(folderId)) return invalid();
     if (typeof note.updatedAt !== 'number' || !Number.isFinite(note.updatedAt) || note.updatedAt < 0) return invalid();
     if (typeof note.file !== 'string' || !/^notes\/[^/\\\u0000-\u001f]{1,100}\.md$/u.test(note.file) ||

@@ -3,7 +3,8 @@ export type GoalCategory =
   | 'Linux'
   | 'Сертификация'
   | 'Пет-проект'
-  | 'Собеседования';
+  | 'Собеседования'
+  | 'Здоровье';
 
 export type GoalPriority = 'S' | 'A' | 'B';
 export type GoalScope = 'month' | 'year' | 'sprint';
@@ -46,6 +47,7 @@ export const GOAL_CATEGORIES: readonly GoalCategory[] = [
   'Сертификация',
   'Пет-проект',
   'Собеседования',
+  'Здоровье',
 ];
 
 export const PRIORITY_LABELS: Record<GoalPriority, string> = {
@@ -145,6 +147,48 @@ export function createInitialGoals(): GoalItem[] {
       createdAt: now - 86_400_000 * 10,
       completedAt: now - 86_400_000,
     },
+    ...createSyncedHealthGoals(now),
+  ];
+}
+
+export function createSyncedHealthGoals(now = Date.now()): GoalItem[] {
+  return [
+    {
+      id: 'goal-health-weight-74',
+      title: 'Сбросить вес до 74 кг к 1 августа',
+      description: 'Держать умеренный дефицит калорий, норму белка 2 г/кг и утреннее взвешивание.',
+      category: 'Здоровье',
+      deadline: '2027-08-01',
+      priority: 'S',
+      progress: 0,
+      done: false,
+      scope: 'year',
+      createdAt: now - 86_400_000 * 2,
+    },
+    {
+      id: 'goal-health-no-sugar',
+      title: '30 дней без сахара и соусов на ночь',
+      description: 'Исключить F-Tier продукты и поздний натрий для чистого лица и острых скул.',
+      category: 'Здоровье',
+      deadline: currentMonthOffset(1, 15),
+      priority: 'A',
+      progress: 0,
+      done: false,
+      scope: 'month',
+      createdAt: now - 86_400_000,
+    },
+    {
+      id: 'goal-health-chin-tucks',
+      title: 'Убрать передний наклон шеи (Chin Tucks каждый день)',
+      description: 'Выполнять вечерний протокол и 3×12 втягиваний подбородка для линии челюсти.',
+      category: 'Здоровье',
+      deadline: currentMonthOffset(1, 28),
+      priority: 'A',
+      progress: 0,
+      done: false,
+      scope: 'sprint',
+      createdAt: now,
+    },
   ];
 }
 
@@ -196,7 +240,10 @@ export function loadGoalsState(): GoalsStoragePayload {
       };
     }
     const parsed = JSON.parse(raw) as Partial<GoalsStoragePayload>;
-    const goals = Array.isArray(parsed.goals) ? parsed.goals.filter(isValidGoal) : createInitialGoals();
+    const rawGoals = Array.isArray(parsed.goals) ? parsed.goals.filter(isValidGoal) : createInitialGoals();
+    const existingIds = new Set(rawGoals.map((g) => g.id));
+    const missingHealth = createSyncedHealthGoals().filter((g) => !existingIds.has(g.id));
+    const goals = missingHealth.length ? [...rawGoals, ...missingHealth] : rawGoals;
     const milestones = Array.isArray(parsed.milestones)
       ? parsed.milestones.filter(isValidMilestone)
       : createInitialMilestones();
@@ -285,6 +332,7 @@ function normalizeCategory(raw: string): GoalCategory {
   if (lower.includes('лин') || lower.includes('linux') || lower.includes('ufw') || lower.includes('ssh')) return 'Linux';
   if (lower.includes('серт') || lower.includes('ccna') || lower.includes('exam') || lower.includes('экзам')) return 'Сертификация';
   if (lower.includes('пет') || lower.includes('проект') || lower.includes('project') || lower.includes('netguard')) return 'Пет-проект';
+  if (lower.includes('здоров') || lower.includes('health') || lower.includes('вес') || lower.includes('сахар') || lower.includes('ше') || lower.includes('осанк') || lower.includes('вод')) return 'Здоровье';
   if (lower.includes('собес') || lower.includes('интерв') || lower.includes('interview')) return 'Собеседования';
   return 'Сети';
 }
