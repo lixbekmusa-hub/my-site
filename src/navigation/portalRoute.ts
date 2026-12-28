@@ -22,7 +22,15 @@ export function readPortalRoute(pathname: string): PortalRoute {
   if (section === 'notes') {
     return { section, noteId: /^[a-z\d:_-]{1,150}$/i.test(tab) ? tab : undefined };
   }
-  if (!tab && !lessonId && (section === 'practice' || section === 'setup' || section === 'interview')) {
+  if (
+    !tab &&
+    !lessonId &&
+    (section === 'practice' ||
+      section === 'profile' ||
+      section === 'goals' ||
+      section === 'setup' ||
+      section === 'interview')
+  ) {
     return { section };
   }
   return { section: 'overview' };

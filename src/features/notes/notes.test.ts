@@ -79,3 +79,78 @@ test('archive validation rejects cyclic folders and unsafe Markdown paths', asyn
   }));
   await assert.rejects(importNotesArchive(await zip.generateAsync({ type: 'uint8array' })), /структура/);
 });
+
+test('knowledge graph builds notes, lessons, tags, degree sizes and local subgraphs', async () => {
+  const { buildKnowledgeGraph, filterKnowledgeGraph, lessonNodeId, noteNodeId, tagNodeId } = await import('./graphModel');
+  const library: NotesLibrary = {
+    folders: [{ id: 'direction:linux', title: 'Linux', parentId: null, section: 'linux' }],
+    notes: [
+      { id: 'n1', title: 'Linux / Урок 3', folderId: 'direction:linux', lessonId: 'lin-03', section: 'linux', updatedAt: 1, body: 'См. [[Сети]] #fhs #linux' },
+      { id: 'n2', title: 'Сети', folderId: null, updatedAt: 2, body: 'База #сети' },
+      { id: 'n3', title: 'Изолированная', folderId: null, updatedAt: 3, body: 'Без связей' },
+    ],
+  };
+  const lessons = [
+    { id: 'lin-02', section: 'linux' as const, order: 2, title: 'Ядро', level: 'С нуля' as const, duration: '10 мин', summary: '', tags: [] },
+    { id: 'lin-03', section: 'linux' as const, order: 3, title: 'FHS', level: 'С нуля' as const, duration: '10 мин', summary: '', tags: [] },
+  ];
+  const graph = buildKnowledgeGraph(library, lessons, ['lin-03']);
+  assert.ok(graph.nodes.some((n) => n.id === noteNodeId('n1') && n.direction === 'linux'));
+  assert.ok(graph.nodes.some((n) => n.id === lessonNodeId('linux', 'lin-03') && n.completed === true));
+  assert.ok(graph.nodes.some((n) => n.id === tagNodeId('fhs')));
+  const n1 = graph.nodes.find((n) => n.id === noteNodeId('n1'))!;
+  const n3 = graph.nodes.find((n) => n.id === noteNodeId('n3'))!;
+  assert.ok(n1.degree > n3.degree && n1.radius > n3.radius);
+
+  const local1 = filterKnowledgeGraph(graph, {
+    showNotes: true,
+    showLessons: true,
+    showTags: true,
+    directions: new Set(['networks', 'cybersec', 'linux', 'code', 'devops', 'general']),
+    localCenterId: noteNodeId('n1'),
+    localDepth: 1,
+  });
+  assert.ok(local1.nodes.some((n) => n.id === noteNodeId('n2')));
+  assert.ok(local1.nodes.some((n) => n.id === lessonNodeId('linux', 'lin-03')));
+  assert.ok(!local1.nodes.some((n) => n.id === noteNodeId('n3')));
+
+  const notesOnly = filterKnowledgeGraph(graph, {
+    showNotes: true,
+    showLessons: false,
+    showTags: false,
+    directions: new Set(['linux']),
+  });
+  assert.deepEqual(notesOnly.nodes.map((n) => n.id), [noteNodeId('n1')]);
+});
+
+test('Barnes-Hut force physics remains stable with 500 nodes', async () => {
+  const { nodeRadius } = await import('./graphModel');
+  const { createPhysicsState, seedInitialPositions, stepForceSimulation } = await import('./graphPhysics');
+  const nodes = Array.from({ length: 500 }, (_, i) => ({
+    id: `node-${i}`,
+    kind: (i % 3 === 0 ? 'note' : i % 3 === 1 ? 'lesson' : 'tag') as 'note' | 'lesson' | 'tag',
+    label: `Узел ${i}`,
+    direction: (['networks', 'cybersec', 'linux', 'code', 'devops'] as const)[i % 5],
+    degree: 2,
+    radius: nodeRadius('note', 2),
+    x: 0,
+    y: 0,
+    vx: 0,
+    vy: 0,
+  }));
+  const edges = Array.from({ length: 499 }, (_, i) => ({
+    id: `e-${i}`,
+    source: `node-${i}`,
+    target: `node-${i + 1}`,
+    kind: 'wiki' as const,
+    direction: nodes[i].direction,
+  }));
+  seedInitialPositions(nodes, false);
+  const state = createPhysicsState(false);
+  for (let i = 0; i < 30; i += 1) {
+    stepForceSimulation(nodes, edges, state);
+  }
+  assert.ok(nodes.every((n) => Number.isFinite(n.x) && Number.isFinite(n.y)));
+  assert.ok(state.alpha < 1);
+});
+

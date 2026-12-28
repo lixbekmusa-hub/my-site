@@ -43,6 +43,7 @@ const EDGES: Array<[number, number]> = [
 
 export function NetworkHeroCanvas() {
   const motionDisabled = useMotionDisabled();
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const scanPulseRef = useRef<number>(-1);
   const hoveredRef = useRef<number>(-1);
@@ -55,8 +56,9 @@ export function NetworkHeroCanvas() {
   };
 
   useEffect(() => {
+    const container = containerRef.current;
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!container || !canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -97,16 +99,31 @@ export function NetworkHeroCanvas() {
       },
     ]);
 
+    const MAX_CANVAS_DIM = 4096;
+    let lastDpr = 0;
+
     const resize = () => {
-      const rect = canvas.getBoundingClientRect();
+      const rect = container.getBoundingClientRect();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      width = Math.max(1, rect.width);
-      height = Math.max(280, rect.height);
-      const pixelWidth = Math.round(width * dpr);
-      const pixelHeight = Math.round(height * dpr);
+      const nextWidth = Math.max(1, Math.min(MAX_CANVAS_DIM, Math.round(rect.width)));
+      const nextHeight = Math.max(280, Math.min(MAX_CANVAS_DIM, Math.round(rect.height)));
+      const pixelWidth = Math.min(MAX_CANVAS_DIM, Math.round(nextWidth * dpr));
+      const pixelHeight = Math.min(MAX_CANVAS_DIM, Math.round(nextHeight * dpr));
+      if (
+        nextWidth === width &&
+        nextHeight === height &&
+        dpr === lastDpr &&
+        canvas.width === pixelWidth &&
+        canvas.height === pixelHeight
+      ) {
+        return;
+      }
+      width = nextWidth;
+      height = nextHeight;
+      lastDpr = dpr;
       if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
       if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
       redraw();
     };
 
@@ -153,7 +170,7 @@ export function NetworkHeroCanvas() {
 
     const draw = () => {
       frameId = 0;
-      if (document.hidden) return;
+      if (document.hidden || width <= 0 || height <= 0) return;
       tick += 1;
       ctx.clearRect(0, 0, width, height);
 
@@ -334,13 +351,23 @@ export function NetworkHeroCanvas() {
       draw();
     }
 
-    const resizeObserver = new ResizeObserver(resize);
-    resizeObserver.observe(canvas);
+    let resizeFrameId = 0;
+    const scheduleResize = () => {
+      if (resizeFrameId) return;
+      resizeFrameId = window.requestAnimationFrame(() => {
+        resizeFrameId = 0;
+        resize();
+      });
+    };
+
+    const resizeObserver = new ResizeObserver(scheduleResize);
+    resizeObserver.observe(container);
     document.addEventListener('visibilitychange', redraw);
     resize();
 
     return () => {
       window.cancelAnimationFrame(frameId);
+      window.cancelAnimationFrame(resizeFrameId);
       resizeObserver.disconnect();
       document.removeEventListener('visibilitychange', redraw);
       canvas.removeEventListener('pointermove', handleMove);
@@ -371,11 +398,16 @@ export function NetworkHeroCanvas() {
           <span>Импульс скана</span>
         </button>
       </div>
-      <canvas
-        ref={canvasRef}
-        aria-label="Интерактивная анимация локальной сети NetGuard"
-        className="w-full min-w-0 h-[335px] max-sm:h-[290px] flex-1 min-h-[290px] block"
-      />
+      <div
+        ref={containerRef}
+        className="relative w-full min-w-0 flex-1 min-h-[335px] max-sm:min-h-[290px] overflow-hidden"
+      >
+        <canvas
+          ref={canvasRef}
+          aria-label="Интерактивная анимация локальной сети NetGuard"
+          className="absolute inset-0 w-full h-full block"
+        />
+      </div>
     </div>
   );
 }

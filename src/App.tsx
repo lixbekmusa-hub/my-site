@@ -1,6 +1,7 @@
 import { usePortalRoute, type PortalRoute } from './navigation/portalRoute';
 import { PortalMotion, usePortalMotion } from './components/PortalMotion';
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { CodeDrawer } from './components/CodeDrawer';
 import { Sidebar, type NavSection } from './components/Sidebar';
 import { InterviewSection } from './components/InterviewSection';
@@ -21,6 +22,14 @@ import { FloatingNotes } from './features/notes/FloatingNotes';
 import { GENERAL_NOTE, type NoteIdentity } from './features/notes/notesStore';
 import { useNoteDraft } from './features/notes/useNoteDraft';
 import { downloadProjectZip } from './utils/zipExporter';
+import { ProfileSection } from './components/profile/ProfileSection';
+import {
+  loadProfileData,
+  recordDailyActivity,
+  saveProfileData,
+  type ProfileData,
+} from './components/profile/profileStorage';
+import { GoalsSection } from './components/goals/GoalsSection';
 
 const KnowledgeBase = lazy(() => import('./features/notes/KnowledgeBase'));
 
@@ -70,6 +79,7 @@ export default function App() {
   const [practiceTab, setPracticeTab] = useState<PracticeTabId>('packet-tracer');
   const [codeDrawerOpen, setCodeDrawerOpen] = useState(false);
   const [state, setState] = useState<SavedState>(loadInitialState);
+  const [profile, setProfile] = useState<ProfileData>(loadProfileData);
   const [zipBusy, setZipBusy] = useState(false);
   const [focusNotesSearch, setFocusNotesSearch] = useState(false);
 
@@ -112,6 +122,19 @@ export default function App() {
   }, [state]);
 
   const goTo = (destination: PortalRoute) => {
+    const switchingSection = destination.section !== route.section;
+    const vtDoc = document as Document & {
+      startViewTransition?: (callback: () => void) => { finished: Promise<void> };
+    };
+    if (switchingSection && !motion.stopped && typeof vtDoc.startViewTransition === 'function') {
+      vtDoc.startViewTransition(() => {
+        flushSync(() => {
+          navigate(destination);
+        });
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      });
+      return;
+    }
     navigate(destination);
     window.scrollTo({ top: 0, behavior: motion.stopped ? 'instant' : 'smooth' });
   };
@@ -150,7 +173,31 @@ export default function App() {
     document.title = activeLesson ? `${activeLesson.title} · NetGuard` : 'NetGuard Academy — Учебный портал и Python-монитор сети';
   }, [activeLesson, route]);
 
+  const handleUpdateProfile = (patch: Partial<ProfileData>) => {
+    setProfile((prev) => {
+      const next = { ...prev, ...patch };
+      saveProfileData(next);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (section === 'practice') {
+      setProfile((prev) => {
+        if (prev.simulatorRuns > 0) return prev;
+        const next = { ...prev, simulatorRuns: 1 };
+        saveProfileData(next);
+        return next;
+      });
+    }
+  }, [section]);
+
   const handleToggleMastered = (id: number) => {
+    const adding = !state.masteredIds.includes(id);
+    if (adding) {
+      const q = INTERVIEW_QUESTIONS.find((item) => item.id === id);
+      setProfile((prev) => recordDailyActivity(prev, 'interviews', q ? q.question.slice(0, 48) : undefined));
+    }
     setState((prev) => ({
       ...prev,
       masteredIds: prev.masteredIds.includes(id)
@@ -160,6 +207,10 @@ export default function App() {
   };
 
   const handleToggleCheck = (id: string) => {
+    const adding = !state.checkedIds.includes(id);
+    if (adding) {
+      setProfile((prev) => recordDailyActivity(prev, 'checks'));
+    }
     setState((prev) => ({
       ...prev,
       checkedIds: prev.checkedIds.includes(id)
@@ -169,6 +220,11 @@ export default function App() {
   };
 
   const handleToggleStudyDone = (id: string) => {
+    const adding = !state.studyDoneIds.includes(id);
+    if (adding) {
+      const lesson = READY_LESSONS.find((item) => item.id === id);
+      setProfile((prev) => recordDailyActivity(prev, 'lessons', lesson?.title));
+    }
     setState((prev) => ({
       ...prev,
       studyDoneIds: prev.studyDoneIds.includes(id)
@@ -242,8 +298,11 @@ export default function App() {
           <OverviewSection
             onNavigate={handleNavigate}
             onOpenStudyTab={handleOpenStudyTab}
+            onOpenLesson={(tab, lessonId) => goTo({ section: 'study', tab, lessonId })}
             onOpenPracticeTab={handleOpenPracticeTab}
             onOpenCode={() => setCodeDrawerOpen(true)}
+            studyDoneIds={state.studyDoneIds}
+            profile={profile}
             masteredCount={state.masteredIds.length}
             totalQuestions={INTERVIEW_QUESTIONS.length}
             checkedStepsCount={state.checkedIds.length}
@@ -280,10 +339,34 @@ export default function App() {
 
         {section === 'notes' && (
           <Suspense fallback={<p role="status">Загрузка заметок…</p>}>
-            <KnowledgeBase noteId={route.noteId} focusSearch={focusNotesSearch} onSearchFocused={() => setFocusNotesSearch(false)}
+            <KnowledgeBase
+              noteId={route.noteId}
+              completedLessonIds={state.studyDoneIds}
+              focusSearch={focusNotesSearch}
+              onSearchFocused={() => setFocusNotesSearch(false)}
               onOpen={(noteId) => goTo({ section: 'notes', noteId })}
-              onOpenLesson={(tab, lessonId) => goTo({ section: 'study', tab, lessonId })} />
+              onOpenLesson={(tab, lessonId) => goTo({ section: 'study', tab, lessonId })}
+            />
           </Suspense>
+        )}
+
+        {section === 'profile' && (
+          <ProfileSection
+            profile={profile}
+            onUpdateProfile={handleUpdateProfile}
+            studyDoneIds={state.studyDoneIds}
+            masteredIds={state.masteredIds}
+            checkedIds={state.checkedIds}
+            totalChecklistSteps={totalChecklistSteps}
+          />
+        )}
+
+        {section === 'goals' && (
+          <GoalsSection
+            onGoalCompleted={(title) =>
+              setProfile((prev) => recordDailyActivity(prev, 'checks', `Цель: ${title}`))
+            }
+          />
         )}
 
         {section === 'setup' && (

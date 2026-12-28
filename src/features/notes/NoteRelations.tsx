@@ -1,11 +1,13 @@
+import { Network } from 'lucide-react';
 import { noteMarkup, titleKey } from './wikiLinks';
 import type { NoteRecord } from './notesTypes';
 
-export function NoteRelations({ note, notes, open, findTag }: {
+export function NoteRelations({ note, notes, open, findTag, openLocalGraph }: {
   note?: NoteRecord;
   notes: NoteRecord[];
   open: (id: string) => void;
   findTag: (tag: string) => void;
+  openLocalGraph?: () => void;
 }) {
   if (!note) return <p className="ng-knowledge-muted">Выберите заметку, чтобы увидеть её связи.</p>;
   const { links, tags } = noteMarkup(note.body);
@@ -14,6 +16,14 @@ export function NoteRelations({ note, notes, open, findTag }: {
 
   return (
     <div className="space-y-5">
+      {openLocalGraph && (
+        <div>
+          <button type="button" className="ng-knowledge-button w-full" onClick={openLocalGraph}>
+            <Network size={15} aria-hidden="true" />
+            Локальный граф
+          </button>
+        </div>
+      )}
       <section>
         <h3>Ссылки из заметки</h3>
         {links.length ? <ul>{links.map((name) => {
