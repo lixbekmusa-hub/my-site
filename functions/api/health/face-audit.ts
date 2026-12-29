@@ -1,8 +1,18 @@
 /**
- * Cloudflare Pages Function: POST /api/health/face-audit
- * Uses @google/genai Interactions API with gemini-helium.
+ * Cloudflare Worker / Pages Function: POST /api/health/face-audit
+ * Supports 2-phase Deep Biometric Audit over SSE streaming with 4s keep-alive heartbeats
+ * to prevent Cloudflare 524 / idle timeouts during deep model reasoning.
  */
 import { GoogleGenAI } from '@google/genai';
+import {
+  DEEP_AUDIT_MODEL,
+  PHASE1_SCHEMA,
+  PHASE1_SYSTEM_INSTRUCTION,
+  PHASE2_SCHEMA,
+  PHASE2_SYSTEM_INSTRUCTION,
+  extractGeminiError,
+  repairAndParseJson,
+} from './auditSchemas.ts';
 
 interface Env {
   GEMINI_API_KEY?: string;
@@ -14,144 +24,258 @@ interface PagesContext {
 }
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const HEARTBEAT_MS = 4000;
 
-const AUDIT_SCHEMA = {
-  type: 'object',
-  properties: {
-    overallScore: { type: 'number', description: 'Текущий комплексный индекс от 0.0 до 10.0.' },
-    potentialScore: { type: 'number', description: 'Достижимый потенциал от 0.0 до 10.0 при сгоне отёков, коррекции осанки шеи, сна и кожи.' },
-    tier: {
-      type: 'string',
-      enum: ['Sub-5', 'LTN', 'MTN', 'HTN', 'Chadlite', 'Chad / Ascended'],
-    },
-    potentialTier: { type: 'string' },
-    summary: { type: 'string', description: 'Прямолинейное, предметное резюме по костному каркасу и главным лимитирующим факторам (2-4 предложения).' },
-    metrics: {
-      type: 'array',
-      description: 'Ровно 6 морфологических метрик: debloat, jawline, eyes, midface, posture, skin.',
-      items: {
-        type: 'object',
-        properties: {
-          id: { type: 'string', enum: ['debloat', 'jawline', 'eyes', 'midface', 'posture', 'skin'] },
-          name: { type: 'string' },
-          score: { type: 'number' },
-          status: { type: 'string', enum: ['good', 'warning', 'danger'] },
-          verdict: { type: 'string' },
-        },
-        required: ['id', 'name', 'score', 'status', 'verdict'],
-      },
-    },
-    ascendProtocol: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          area: { type: 'string' },
-          action: { type: 'string' },
-        },
-        required: ['area', 'action'],
-      },
-    },
-    photoLimitNote: { type: 'string' },
-  },
-  required: [
-    'overallScore',
-    'potentialScore',
-    'tier',
-    'potentialTier',
-    'summary',
-    'metrics',
-    'ascendProtocol',
-    'photoLimitNote',
-  ],
-} as const;
+interface AuditBody {
+  phase?: unknown;
+  imageBase64?: unknown;
+  mimeType?: unknown;
+  angle?: unknown;
+  strictness?: unknown;
+  saltyNight?: unknown;
+  preflight?: unknown;
+  phase1Context?: unknown;
+}
 
-const SYSTEM_INSTRUCTION = [
-  'Ты — высокоточный AI-эксперт по лицевой морфологии, биомеханике осанки, дерматологии и протоколам деблоата (De-bloat & Biohacking).',
-  'Отвечай исключительно на русском языке. Возвращай строго валидный JSON по заданной схеме.',
-  'Будь предельно объективным, сухим и предметным: без ложной лести, но и без оскорблений. Это эстетический и бытовой чек-ин, а не медицинский диагноз.',
-  'Оцени ровно 6 метрик по шкале 0.0–10.0 (выше — лучше; для debloat 10 = сухое лицо без отёков): debloat, jawline, eyes, midface, posture, skin.',
-  'Правила status: score >= 6.8 => "good", 4.8 <= score < 6.8 => "warning", score < 4.8 => "danger".',
-  'Классифицируй текущий tier (Sub-5 | LTN | MTN | HTN | Chadlite | Chad / Ascended) и реалистичный potentialScore / potentialTier.',
-  'Сформируй 4–6 конкретных шагов в ascendProtocol с измеримыми действиями.',
-  'Если ракурс, линза или освещение искажают оценку (или на кадре нет лица), честно зафиксируй это в photoLimitNote.',
-].join('\n');
-
-function json(payload: unknown, status = 200): Response {
+function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
     status,
     headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
   });
 }
 
+function formatSse(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function buildPhasePrompt(body: AuditBody, phase: 1 | 2): string {
+  const angle = typeof body.angle === 'string' ? body.angle : 'front';
+  const angleLabel = angle === 'left' ? 'профиль слева' : angle === 'right' ? 'профиль справа' : 'фас (анфас)';
+  const modeText = body.strictness === 'balanced'
+    ? 'Режим: сбалансированный экспертный разбор.'
+    : 'Режим: строгий честный аудит без лести.';
+  const saltContext = body.saltyNight
+    ? 'Пользователь отметил солёный приём пищи на ночь — обязательно учти это в оценке отёчности.'
+    : 'Флаг «солёное на ночь» не отмечен.';
+
+  if (phase === 1) {
+    const preflightText = body.preflight && typeof body.preflight === 'object'
+      ? `Данные Фазы 0 (качество кадра и логи за 7 дней): ${JSON.stringify(body.preflight)}`
+      : '';
+    return [
+      `Ракурс: ${angleLabel}.`,
+      modeText,
+      saltContext,
+      preflightText,
+      'Выполни Фазу 1: строгую биометрическую оценку по 6 шкалам и антропометрическим маркерам.',
+    ].filter(Boolean).join('\n');
+  }
+
+  const p1Text = body.phase1Context && typeof body.phase1Context === 'object'
+    ? `Готовые результаты Фазы 1: ${JSON.stringify(body.phase1Context)}`
+    : 'Результаты Фазы 1 не переданы — оцени проблемные зоны по фото.';
+  return [
+    `Ракурс: ${angleLabel}.`,
+    modeText,
+    saltContext,
+    p1Text,
+    'Выполни Фазу 2: глубокий физиологический разбор по 4 системам и 4 протокола коррекции со сроками.',
+  ].join('\n');
+}
+
 export async function onRequestPost(context: PagesContext): Promise<Response> {
   const apiKey = context.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
-    return json(
+    return jsonResponse(
       { error: 'API-ключ Gemini не настроен на сервере. Добавьте переменную GEMINI_API_KEY в настройки окружения.' },
       503,
     );
   }
 
-  let body: Record<string, unknown>;
+  let body: AuditBody;
   try {
-    body = (await context.request.json()) as Record<string, unknown>;
+    body = (await context.request.json()) as AuditBody;
   } catch {
-    return json({ error: 'Некорректное тело запроса JSON.' }, 400);
+    return jsonResponse({ error: 'Некорректное тело запроса JSON.' }, 400);
   }
 
+  const phase: 1 | 2 = body.phase === 2 ? 2 : 1;
   const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
   const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
-  const angle = typeof body.angle === 'string' ? body.angle : 'front';
-  const strictness = body.strictness === 'balanced' ? 'balanced' : 'strict';
-  const saltyNight = Boolean(body.saltyNight);
 
   if (!imageBase64) {
-    return json({ error: 'Фото не передано. Выберите снимок из еженедельного чек-ина.' }, 400);
+    return jsonResponse({ error: 'Фото не передано. Выберите снимок из еженедельного чек-ина.' }, 400);
   }
   if (!ALLOWED_MIME_TYPES.has(mimeType)) {
-    return json({ error: 'Поддерживаются только изображения JPEG, PNG или WebP.' }, 400);
+    return jsonResponse({ error: 'Поддерживаются только изображения JPEG, PNG или WebP.' }, 400);
   }
   if (imageBase64.length > 8_500_000) {
-    return json({ error: 'Фото слишком большое (лимит ~6 МБ).' }, 413);
+    return jsonResponse({ error: 'Фото слишком большое (лимит ~6 МБ).' }, 413);
   }
 
-  const angleLabel = angle === 'left' ? 'профиль слева' : angle === 'right' ? 'профиль справа' : 'фас (анфас)';
-  const modeText = strictness === 'strict' ? 'Режим: жёсткий аудит без сглаживания углов.' : 'Режим: сбалансированный профессиональный разбор.';
-  const saltContext = saltyNight
-    ? 'Пользователь отметил, что ел солёное на ночь — учти это при оценке отёков.'
-    : 'Флаг «солёное на ночь» не отмечен.';
+  const systemInstruction = phase === 1 ? PHASE1_SYSTEM_INSTRUCTION : PHASE2_SYSTEM_INSTRUCTION;
+  const schema = phase === 1 ? PHASE1_SCHEMA : PHASE2_SCHEMA;
+  const userPrompt = buildPhasePrompt(body, phase);
+  const maxOutputTokens = phase === 1 ? 2500 : 3000;
 
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 
-  try {
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction: SYSTEM_INSTRUCTION,
-      input: [
-        { type: 'image', mime_type: mimeType, data: imageBase64 },
-        { type: 'text', text: [`Ракурс снимка: ${angleLabel}.`, modeText, saltContext, 'Проведи честный аудит эстетики лица и сформируй план на 7 дней.'].join('\n') },
-      ],
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: AUDIT_SCHEMA,
-      },
-      store: false,
-    });
+  const encoder = new TextEncoder();
+  let cancelled = false;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
 
-    const rawText = interaction.output_text?.trim();
-    if (!rawText) {
-      return json({ error: 'Модель не вернула текст анализа. Попробуйте повторить запрос.' }, 502);
-    }
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const startedAt = Date.now();
+      let accumulated = '';
+      let thoughtTicks = 0;
+      let lastDeltaEmit = 0;
 
-    const parsed: unknown = JSON.parse(rawText);
-    return json({ audit: parsed, model: 'gemini-helium', analyzedAt: new Date().toISOString() }, 200);
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Ошибка Gemini API';
-    return json({ error: `Ошибка анализа изображения: ${message}` }, 502);
-  }
+      const safeEnqueue = (chunk: string) => {
+        if (cancelled) return;
+        try {
+          controller.enqueue(encoder.encode(chunk));
+        } catch {
+          cancelled = true;
+        }
+      };
+
+      const closeStream = () => {
+        if (heartbeat) {
+          clearInterval(heartbeat);
+          heartbeat = undefined;
+        }
+        if (cancelled) return;
+        cancelled = true;
+        try {
+          controller.close();
+        } catch {
+          // Ignore double-close
+        }
+      };
+
+      // Emit initial status immediately so client & Cloudflare see active stream
+      safeEnqueue(formatSse('status', {
+        phase,
+        stage: 'connecting',
+        elapsedMs: 0,
+        bytes: 0,
+        approxTokens: 0,
+        model: DEEP_AUDIT_MODEL,
+      }));
+
+      heartbeat = setInterval(() => {
+        safeEnqueue(': keepalive\n\n');
+        safeEnqueue(formatSse('status', {
+          phase,
+          stage: accumulated.length > 0 ? 'generating' : 'thinking',
+          elapsedMs: Date.now() - startedAt,
+          bytes: accumulated.length,
+          approxTokens: Math.ceil(accumulated.length / 4),
+          thoughtTicks,
+          model: DEEP_AUDIT_MODEL,
+        }));
+      }, HEARTBEAT_MS);
+
+      try {
+        const aiStream = await ai.interactions.create({
+          model: DEEP_AUDIT_MODEL,
+          system_instruction: systemInstruction,
+          input: [
+            { type: 'image', mime_type: mimeType, data: imageBase64 },
+            { type: 'text', text: userPrompt },
+          ],
+          generation_config: {
+            thinking_level: 'medium',
+            max_output_tokens: maxOutputTokens,
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema,
+          },
+          stream: true,
+          store: false,
+        });
+
+        for await (const event of aiStream) {
+          if (cancelled) break;
+          if (event.event_type === 'step.delta') {
+            if (event.delta.type === 'text' && event.delta.text) {
+              accumulated += event.delta.text;
+              const now = Date.now();
+              if (now - lastDeltaEmit >= 250) {
+                lastDeltaEmit = now;
+                safeEnqueue(formatSse('delta', {
+                  phase,
+                  stage: 'generating',
+                  elapsedMs: now - startedAt,
+                  bytes: accumulated.length,
+                  approxTokens: Math.ceil(accumulated.length / 4),
+                }));
+              }
+            } else if (event.delta.type === 'thought_summary') {
+              thoughtTicks += 1;
+            }
+          }
+        }
+
+        if (cancelled) return;
+        const parsed = repairAndParseJson(accumulated);
+        if (!parsed.ok) {
+          safeEnqueue(formatSse('error', {
+            phase,
+            status: 502,
+            code: 'JSON_PARSE_ERROR',
+            message: `Ошибка структуры JSON в Фазе ${phase}: ${parsed.error}`,
+            retryable: true,
+          }));
+          closeStream();
+          return;
+        }
+
+        safeEnqueue(formatSse('complete', {
+          phase,
+          data: parsed.value,
+          repaired: parsed.repaired,
+          model: DEEP_AUDIT_MODEL,
+          durationMs: Date.now() - startedAt,
+          bytes: accumulated.length,
+          approxTokens: Math.ceil(accumulated.length / 4),
+          analyzedAt: new Date().toISOString(),
+        }));
+      } catch (err: unknown) {
+        const info = extractGeminiError(err);
+        safeEnqueue(formatSse('error', {
+          phase,
+          status: info.status,
+          code: info.code,
+          message: info.message,
+          retryable: info.retryable,
+        }));
+      } finally {
+        closeStream();
+      }
+    },
+    cancel() {
+      cancelled = true;
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = undefined;
+      }
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store, no-cache, no-transform',
+      'connection': 'keep-alive',
+      'x-accel-buffering': 'no',
+    },
+  });
 }

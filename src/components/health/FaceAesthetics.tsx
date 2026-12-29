@@ -9,7 +9,15 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { formatAuditMarkdown, runFaceAudit } from '../../services/geminiHealthService';
+import {
+  AuditPhaseError,
+  analyzeImagePreflight,
+  formatAuditMarkdown,
+  runPhase1Audit,
+  runPhase2Audit,
+  type SseProgressEvent,
+} from '../../services/geminiHealthService';
+import { optimizeFaceImageDetailed } from '../../utils/imageOptimizer';
 import { todayIsoDate } from '../profile/profileStorage';
 import { ObsidianPanel } from '../ui/ObsidianUI';
 import { BiometricHudVerdict } from './BiometricHudVerdict';
@@ -24,6 +32,22 @@ import {
   type FacePhotoRecord,
 } from './healthPhotoDb';
 import { getTodayLog, type FaceAuditRecord, type HealthState } from './healthStorage';
+
+type PipelineStepState = 'idle' | 'active' | 'done' | 'error';
+
+interface PipelineTelemetry {
+  p0: { state: PipelineStepState; detail: string };
+  p1: { state: PipelineStepState; detail: string };
+  p2: { state: PipelineStepState; detail: string };
+  retryNote: string;
+}
+
+const INITIAL_TELEMETRY: PipelineTelemetry = {
+  p0: { state: 'idle', detail: 'Ожидание запуска' },
+  p1: { state: 'idle', detail: 'Биометрия & 6 шкал' },
+  p2: { state: 'idle', detail: 'Диагностика & протоколы' },
+  retryNote: '',
+};
 
 interface FaceAestheticsProps {
   state: HealthState;
@@ -53,6 +77,8 @@ export function FaceAesthetics({
   const [sliderPos, setSliderPos] = useState<number>(50);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [retryingPhase2, setRetryingPhase2] = useState(false);
+  const [telemetry, setTelemetry] = useState<PipelineTelemetry>(INITIAL_TELEMETRY);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState('');
   const [noteMessage, setNoteMessage] = useState('');
@@ -165,30 +191,119 @@ export function FaceAesthetics({
     }
   };
 
-  const prepareImageForAudit = async (blob: Blob, fallbackMime: string): Promise<{ base64: string; mimeType: string }> => {
+  const collectHealthContext7d = () => {
+    const keys: string[] = [];
+    for (let i = 0; i < 7; i += 1) {
+      const d = new Date();
+      d.setDate(d.getDate() - i);
+      keys.push(todayIsoDate(d));
+    }
+    const sleepVals = keys.map((k) => state.dailyLogs[k]?.sleepHours ?? 0).filter((h) => h > 0);
+    const avgSleep7d = sleepVals.length
+      ? Math.round((sleepVals.reduce((a, b) => a + b, 0) / sleepVals.length) * 10) / 10
+      : 0;
+    const workouts7d = keys.filter((k) => state.dailyLogs[k]?.workoutDone).length;
+    return {
+      saltyNight: today.saltyNight,
+      waterTodayMl: today.waterMl,
+      avgSleep7d,
+      workouts7d,
+    };
+  };
+
+  const formatStreamProgress = (ev: SseProgressEvent): string => {
+    const sec = (ev.elapsedMs / 1000).toFixed(1);
+    const stageText =
+      ev.stage === 'generating'
+        ? `поток активен · ${sec}s · ~${ev.approxTokens} tok`
+        : ev.stage === 'thinking'
+          ? `thinking/keep-alive · ${sec}s${ev.thoughtTicks ? ` · шагов мысли: ${ev.thoughtTicks}` : ''}`
+          : `подключение SSE… ${sec}s`;
+    return stageText;
+  };
+
+  const executePhase2 = async (
+    targetRecord: FaceAuditRecord,
+    imageBase64: string,
+    mimeType: string,
+    controller: AbortController,
+  ) => {
+    setTelemetry((prev) => ({
+      ...prev,
+      p2: { state: 'active', detail: 'Запуск SSE-потока…' },
+      retryNote: '',
+    }));
+
     try {
-      const bitmap = await createImageBitmap(blob);
-      const maxDim = 1024;
-      const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-      if (scale === 1 && blob.size <= 700 * 1024) {
-        bitmap.close();
-        return { base64: await blobToBase64(blob), mimeType: fallbackMime };
-      }
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        bitmap.close();
-        return { base64: await blobToBase64(blob), mimeType: fallbackMime };
-      }
-      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-      bitmap.close();
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
-      const comma = dataUrl.indexOf(',');
-      return { base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl, mimeType: 'image/jpeg' };
-    } catch {
-      return { base64: await blobToBase64(blob), mimeType: fallbackMime };
+      const p2 = await runPhase2Audit({
+        record: targetRecord,
+        imageBase64,
+        mimeType,
+        strictness: state.strictness,
+        saltyNight: today.saltyNight,
+        signal: controller.signal,
+        onProgress: (ev) => {
+          setTelemetry((prev) => ({
+            ...prev,
+            p2: { state: 'active', detail: formatStreamProgress(ev) },
+          }));
+        },
+        onRetry: (attempt, err) => {
+          setTelemetry((prev) => ({
+            ...prev,
+            retryNote: `Повтор Фазы 2 (${attempt}/2) после сбоя: ${err.message}`,
+          }));
+        },
+      });
+
+      onUpdateState((prev) => ({
+        ...prev,
+        audits: prev.audits.map((item) =>
+          item.id === targetRecord.id
+            ? {
+                ...item,
+                deepAnalysis: p2.deepAnalysis,
+                systemDiagnostics: p2.systemDiagnostics,
+                ascendProtocol: p2.ascendProtocol,
+                sevenDayPlan: p2.sevenDayPlan,
+                phase2Status: 'complete',
+                phase2Error: undefined,
+              }
+            : item,
+        ),
+      }));
+
+      setTelemetry((prev) => ({
+        ...prev,
+        p2: {
+          state: 'done',
+          detail: `${(p2.durationMs / 1000).toFixed(1)}s · ${(p2.bytes / 1024).toFixed(1)} KB · ~${p2.approxTokens} tok`,
+        },
+        retryNote: '',
+      }));
+      onLogHealthAction?.(`Протоколы Фазы 2 готовы: ${targetRecord.overallScore.toFixed(1)}/10`);
+    } catch (err: unknown) {
+      const msg = err instanceof AuditPhaseError
+        ? `${err.code}: ${err.message}`
+        : err instanceof Error
+          ? err.message
+          : 'Ошибка Фазы 2.';
+      onUpdateState((prev) => ({
+        ...prev,
+        audits: prev.audits.map((item) =>
+          item.id === targetRecord.id
+            ? {
+                ...item,
+                phase2Status: 'failed',
+                phase2Error: msg,
+              }
+            : item,
+        ),
+      }));
+      setTelemetry((prev) => ({
+        ...prev,
+        p2: { state: 'error', detail: msg },
+      }));
     }
   };
 
@@ -197,11 +312,60 @@ export function FaceAesthetics({
     setError('');
     setNoteMessage('');
     setAnalyzing(true);
+    setTelemetry({
+      p0: { state: 'active', detail: 'Сжатие кадра (≤1200px) и анализ яркости…' },
+      p1: { state: 'idle', detail: 'Ожидание Фазы 0' },
+      p2: { state: 'idle', detail: 'Ожидание Фазы 1' },
+      retryNote: '',
+    });
+
     const controller = new AbortController();
     auditAbortRef.current = controller;
+
     try {
-      const { base64, mimeType } = await prepareImageForAudit(selectedPhoto.blob, selectedPhoto.mimeType);
-      const audit = await runFaceAudit({
+      // Phase 0: client optimization + brightness/contrast preflight
+      let base64: string;
+      let mimeType: string;
+      let width = 0;
+      let height = 0;
+      let bytes = selectedPhoto.blob.size;
+      let dataUrl = '';
+
+      try {
+        const optimized = await optimizeFaceImageDetailed(selectedPhoto.blob, {
+          maxSize: 1200,
+          quality: 0.86,
+        });
+        base64 = optimized.base64;
+        mimeType = optimized.mimeType;
+        width = optimized.width;
+        height = optimized.height;
+        bytes = optimized.bytes;
+        dataUrl = optimized.dataUrl;
+      } catch {
+        base64 = await blobToBase64(selectedPhoto.blob);
+        mimeType = selectedPhoto.mimeType;
+      }
+
+      const preflight = await analyzeImagePreflight(
+        dataUrl,
+        width,
+        height,
+        bytes,
+        collectHealthContext7d(),
+      );
+
+      setTelemetry((prev) => ({
+        ...prev,
+        p0: {
+          state: 'done',
+          detail: `${(preflight.durationMs / 1000).toFixed(2)}s · ${preflight.width || '?'}×${preflight.height || '?'} · ${preflight.kb} КБ · свет ${preflight.brightness}/255`,
+        },
+        p1: { state: 'active', detail: 'Запуск SSE-потока Фазы 1…' },
+      }));
+
+      // Phase 1: Biometric Scoring & Landmarks (saved immediately upon completion!)
+      const p1 = await runPhase1Audit({
         photoId: selectedPhoto.id,
         weekKey: selectedPhoto.weekKey,
         angle: selectedPhoto.angle,
@@ -209,17 +373,77 @@ export function FaceAesthetics({
         mimeType,
         strictness: state.strictness,
         saltyNight: today.saltyNight,
+        preflight,
         signal: controller.signal,
+        onProgress: (ev) => {
+          setTelemetry((prev) => ({
+            ...prev,
+            p1: { state: 'active', detail: formatStreamProgress(ev) },
+          }));
+        },
       });
+
+      // Immediately persist Phase 1 checkpoint so user sees Radar & Scores right away!
       onUpdateState((prev) => ({
         ...prev,
-        audits: [audit, ...prev.audits.slice(0, 29)],
+        audits: [p1.record, ...prev.audits.slice(0, 29)],
       }));
-      onLogHealthAction?.(`AI-аудит лица: ${audit.overallScore.toFixed(1)}/10`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ошибка AI-аудита.');
+
+      setTelemetry((prev) => ({
+        ...prev,
+        p1: {
+          state: 'done',
+          detail: `${(p1.durationMs / 1000).toFixed(1)}s · ${(p1.bytes / 1024).toFixed(1)} KB · ~${p1.approxTokens} tok`,
+        },
+      }));
+      onLogHealthAction?.(`AI-аудит Фаза 1: ${p1.record.overallScore.toFixed(1)}/10 (${p1.record.tier})`);
+
+      // Phase 2: Deep Corrective Physiology & Protocols (failure won't erase Phase 1!)
+      await executePhase2(p1.record, base64, mimeType, controller);
+    } catch (err: unknown) {
+      const msg = err instanceof AuditPhaseError
+        ? `${err.code} (Фаза ${err.phase}): ${err.message}`
+        : err instanceof Error
+          ? err.message
+          : 'Ошибка AI-аудита.';
+      setError(msg);
+      setTelemetry((prev) => ({
+        ...prev,
+        p1: prev.p1.state === 'active' ? { state: 'error', detail: msg } : prev.p1,
+      }));
     } finally {
       auditAbortRef.current = null;
+      setAnalyzing(false);
+    }
+  };
+
+  const handleRetryPhase2 = async (audit: FaceAuditRecord) => {
+    if (analyzing || retryingPhase2) return;
+    const sourcePhoto = photos.find((p) => p.id === audit.photoId) ?? selectedPhoto;
+    if (!sourcePhoto) {
+      setError('Исходный снимок для повторного запуска Фазы 2 не найден в IndexedDB.');
+      return;
+    }
+    setError('');
+    setRetryingPhase2(true);
+    setAnalyzing(true);
+    const controller = new AbortController();
+    auditAbortRef.current = controller;
+    try {
+      let base64: string;
+      let mimeType: string;
+      try {
+        const optimized = await optimizeFaceImageDetailed(sourcePhoto.blob, { maxSize: 1200, quality: 0.86 });
+        base64 = optimized.base64;
+        mimeType = optimized.mimeType;
+      } catch {
+        base64 = await blobToBase64(sourcePhoto.blob);
+        mimeType = sourcePhoto.mimeType;
+      }
+      await executePhase2(audit, base64, mimeType, controller);
+    } finally {
+      auditAbortRef.current = null;
+      setRetryingPhase2(false);
       setAnalyzing(false);
     }
   };
@@ -436,27 +660,65 @@ export function FaceAesthetics({
           </div>
         </div>
 
-        {analyzing && (
-          <div role="status" className="rounded-xl border border-amber-500/40 bg-[#120E0A] p-3.5 flex flex-col sm:flex-row sm:items-center gap-4">
+        {(analyzing || telemetry.p0.state !== 'idle') && (
+          <div role="status" className="rounded-xl border border-amber-500/40 bg-[#120E0A] p-3.5 flex flex-col sm:flex-row sm:items-start gap-4">
             {selectedPhoto && urls[selectedPhoto.id] && (
               <div className="relative w-20 h-24 rounded-lg overflow-hidden border border-emerald-400/60 shrink-0 bg-black">
                 <img src={urls[selectedPhoto.id]} alt="Сканируемый снимок" className="w-full h-full object-cover opacity-80" />
-                <div className="ng-scan-laser" aria-hidden="true" />
+                {analyzing && <div className="ng-scan-laser" aria-hidden="true" />}
               </div>
             )}
-            <div className="space-y-1 flex-1 text-xs text-amber-100/90">
-              <div className="font-mono uppercase tracking-wider text-emerald-300 font-bold">
-                BIOMETRIC SCAN ACTIVE · {elapsedSec} / 45 с
+            <div className="space-y-2 flex-1 min-w-0 font-mono text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2 uppercase tracking-wider">
+                <span className="text-emerald-300 font-bold">
+                  {analyzing ? `SSE PIPELINE ACTIVE · ${elapsedSec}s (Idle timeout 45s)` : 'PIPELINE TELEMETRY'}
+                </span>
+                <span className="text-[10px] text-amber-300/75">gemini-helium · thinking: medium · keep-alive 4s</span>
               </div>
-              <p className="leading-relaxed">
-                Модель Gemini Vision рассчитывает 6 морфологических метрик (De-bloat, Jawline, Eyes, Midface, Posture, Skin), классификацию Tier и протокол апгрейда. Обычно занимает <strong>5–15 секунд</strong>.
-              </p>
+
+              <div className="space-y-1 text-amber-100/90">
+                {[
+                  { label: 'Фаза 0', info: telemetry.p0 },
+                  { label: 'Фаза 1', info: telemetry.p1 },
+                  { label: 'Фаза 2', info: telemetry.p2 },
+                ].map(({ label, info }) => {
+                  const icon =
+                    info.state === 'done'
+                      ? '✓'
+                      : info.state === 'active'
+                        ? '⟳'
+                        : info.state === 'error'
+                          ? '✕'
+                          : '·';
+                  const color =
+                    info.state === 'done'
+                      ? 'text-emerald-300'
+                      : info.state === 'active'
+                        ? 'text-[#FEF08A]'
+                        : info.state === 'error'
+                          ? 'text-rose-300'
+                          : 'text-amber-200/45';
+                  return (
+                    <div key={label} className={`flex items-start gap-2 ${color}`}>
+                      <span className="shrink-0 w-5">[{icon}]</span>
+                      <span className="font-bold shrink-0">{label}:</span>
+                      <span className="min-w-0 break-words">{info.detail}</span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {telemetry.retryNote && (
+                <div className="text-[10.5px] text-amber-300 pt-1 border-t border-white/10">
+                  {telemetry.retryNote}
+                </div>
+              )}
             </div>
           </div>
         )}
 
         {error && (
-          <div role="alert" className="rounded-xl border border-rose-500/45 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200">
+          <div role="alert" className="rounded-xl border border-rose-500/45 bg-rose-500/10 px-3.5 py-2.5 text-xs font-mono text-rose-800 dark:text-rose-200">
             {error}
           </div>
         )}
@@ -471,10 +733,12 @@ export function FaceAesthetics({
             audit={latestAudit}
             onSaveToNotes={onSaveAuditNote ? saveAuditToNotes : undefined}
             onToggleProtocolStep={togglePlanTask}
+            onRetryPhase2={(target) => void handleRetryPhase2(target)}
+            retryingPhase2={retryingPhase2}
           />
         ) : (
           <p className="text-xs text-warm-600 dark:text-amber-200/70">
-            Выберите загруженный снимок выше и запустите биометрический сканер. Прошлые аудиты сохраняются автоматически (история: {state.audits.length}).
+            Выберите загруженный снимок выше и запустите 2-фазный биометрический сканер. Прошлые аудиты сохраняются автоматически (история: {state.audits.length}).
           </p>
         )}
       </ObsidianPanel>

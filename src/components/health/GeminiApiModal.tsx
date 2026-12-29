@@ -44,7 +44,7 @@ export function GeminiApiModal({
               Настройки Cyber-Oracle
             </h2>
             <p className="text-xs text-warm-600 dark:text-amber-200/70 mt-0.5">
-              Параметры честного разбора лица через серверный Gemini Vision (`gemini-helium`).
+              Параметры 2-фазного краниофациального аудита через серверный SSE Gemini Vision (`gemini-helium`, `thinking_level: medium`).
             </p>
           </div>
           <button

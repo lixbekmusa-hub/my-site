@@ -1,0 +1,271 @@
+/**
+ * Shared schemas, system instructions, and resilient JSON parser for the
+ * 2-phase Cyber-Oracle Deep Biometric Audit (used by both Express server.ts
+ * and Cloudflare Worker functions/api/health/face-audit.ts).
+ */
+
+export const DEEP_AUDIT_MODEL = 'gemini-helium' as const;
+export const FAST_PING_MODEL = 'gemini-3.5-flash-lite' as const;
+
+export const PHASE1_SCHEMA = {
+  type: 'object',
+  properties: {
+    currentScore: { type: 'number', description: 'Честный текущий комплексный балл от 0.0 до 10.0.' },
+    potentialScore: { type: 'number', description: 'Реалистичный потенциал от 0.0 до 10.0.' },
+    currentTier: {
+      type: 'string',
+      enum: ['Sub-5', 'LTN', 'MTN', 'HTN', 'Chadlite', 'Chad / Ascended'],
+    },
+    potentialTier: { type: 'string' },
+    confidence: { type: 'number', description: 'Индекс уверенности оценки от 0 до 100 (%).' },
+    focalLengthWarning: {
+      type: 'string',
+      description: 'Помехи кадра: фокусное расстояние, свет, наушники, тени, наклон (или пустая строка).',
+    },
+    summary: {
+      type: 'string',
+      description: 'Краткий строгий вердикт (2–3 предложения): главные плюсы и лимитирующие факторы.',
+    },
+    morphologyBreakdown: {
+      type: 'object',
+      properties: {
+        facialThirds: { type: 'string' },
+        canthalTilt: { type: 'string' },
+        gonialAngleEst: { type: 'string' },
+        fwhrRatio: { type: 'string' },
+      },
+      required: ['facialThirds', 'canthalTilt', 'gonialAngleEst', 'fwhrRatio'],
+    },
+    metrics: {
+      type: 'array',
+      description: 'Ровно 6 числовых шкал: debloat, jawline_ramus, orbital_vector, midface, neck_cervical, dermal_matrix.',
+      items: {
+        type: 'object',
+        properties: {
+          id: {
+            type: 'string',
+            enum: ['debloat', 'jawline_ramus', 'orbital_vector', 'midface', 'neck_cervical', 'dermal_matrix'],
+          },
+          name: { type: 'string' },
+          score: { type: 'number' },
+          status: { type: 'string', enum: ['good', 'warning', 'danger'] },
+          findings: { type: 'string' },
+        },
+        required: ['id', 'name', 'score', 'status', 'findings'],
+      },
+    },
+  },
+  required: [
+    'currentScore',
+    'potentialScore',
+    'currentTier',
+    'potentialTier',
+    'confidence',
+    'focalLengthWarning',
+    'summary',
+    'morphologyBreakdown',
+    'metrics',
+  ],
+} as const;
+
+export const PHASE2_SCHEMA = {
+  type: 'object',
+  properties: {
+    deepAnalysis: {
+      type: 'object',
+      properties: {
+        boneVsFat: { type: 'string' },
+        fluidRetentionEtiology: { type: 'string' },
+        postureImpact: { type: 'string' },
+      },
+      required: ['boneVsFat', 'fluidRetentionEtiology', 'postureImpact'],
+    },
+    systemDiagnostics: {
+      type: 'array',
+      description: 'Ровно 4 системы: Лимфа / Отёки, Кость / Мышцы, Осанка / Шея, Кожа / Уход.',
+      items: {
+        type: 'object',
+        properties: {
+          system: { type: 'string' },
+          cause: { type: 'string' },
+          mechanism: { type: 'string' },
+          fix: { type: 'string' },
+        },
+        required: ['system', 'cause', 'mechanism', 'fix'],
+      },
+    },
+    ascendPrescription: {
+      type: 'array',
+      description: '4 протокола исправления со сроками: 24–72 ч (деблоут), 2–6 нед. (осанка/челюсть), 1–4 нед. (уход), калибровка фото.',
+      items: {
+        type: 'object',
+        properties: {
+          target: { type: 'string' },
+          timeframe: { type: 'string' },
+          protocol: { type: 'string' },
+          impact: { type: 'string' },
+        },
+        required: ['target', 'timeframe', 'protocol', 'impact'],
+      },
+    },
+  },
+  required: ['deepAnalysis', 'systemDiagnostics', 'ascendPrescription'],
+} as const;
+
+export const PHASE1_SYSTEM_INSTRUCTION = [
+  'Ты — челюстно-лицевой морфолог и биометрический аналитик (Фаза 1: Biometric Scoring Engine).',
+  'Отвечай исключительно на русском языке строго валидным JSON по схеме. Без Markdown и воды. Это эстетический и бытовой чек-ин, НЕ медицинский диагноз.',
+  'Вычисли реалистичные нешаблонные баллы по анатомическим ориентирам (Tr, G, Sn, Me, Zy, Go, En, Ex).',
+  'Оцени ровно 6 шкал (0.0–10.0, выше = лучше):',
+  '1) debloat — Отёки и водный баланс',
+  '2) jawline_ramus — Костный каркас и гониальный угол',
+  '3) orbital_vector — Периорбитальная зона и кантус',
+  '4) midface — Симметрия и пропорции средней трети',
+  '5) neck_cervical — Ось шеи (C1–C7) и осанка',
+  '6) dermal_matrix — Кожа и груминг',
+  'status: >=6.0 "good", 5.2..5.9 "warning", <5.2 "danger".',
+  'Шкала тиров: 0.0-4.4 Sub-5 | 4.5-5.3 LTN | 5.4-6.2 MTN | 6.3-7.1 HTN | 7.2-8.2 Chadlite | 8.3-10.0 Chad / Ascended.',
+  'Задай confidence (0–100) с учётом света, фокуса и видимости черт. Помехи (широкий угол, наушники, тени, отсутствие лица) укажи в focalLengthWarning.',
+].join('\n');
+
+export const PHASE2_SYSTEM_INSTRUCTION = [
+  'Ты — эксперт по физиологии осанки, лимфодренажу и эстетическому уходу (Фаза 2: Deep Corrective Protocol).',
+  'На входе фото и уже посчитанные оценки Фазы 1. Отвечай строго валидным JSON на русском языке без Markdown. Это эстетический и бытовой чек-ин, НЕ медицинский диагноз.',
+  'Заполни deepAnalysis (boneVsFat, fluidRetentionEtiology, postureImpact) — кратко, конкретно, без воды.',
+  'Заполни systemDiagnostics ровно 4 элементами: «Лимфа / Отёки», «Кость / Мышцы», «Осанка / Шея», «Кожа / Уход» по схеме Причина → Механизм → Фикс.',
+  'Заполни ascendPrescription ровно 4 безопасными бытовыми протоколами со сроками (timeframe):',
+  '1) 24–72 часа — сгон отёчности (продукты богатые калием вроде шпината/авокадо/банана без высокодозированных добавок, вода, меньше натрия вечером)',
+  '2) 2–6 недель — осанка и линия челюсти (Chin Tucks, расслабление ГКСМ, спокойная позиция языка на нёбе)',
+  '3) 1–4 недели — кожа и груминг (мягкое очищение, увлажнение, SPF, сон 7.5–8.5 ч)',
+  '4) Повторный замер — калибровка света, дистанции 1.5 м и угла камеры.',
+].join('\n');
+
+/**
+ * Resilient JSON parser: strips markdown fences, extracts outer JSON object,
+ * removes trailing commas, and attempts lightweight bracket closure if truncated.
+ */
+export function repairAndParseJson(raw: string): { ok: true; value: unknown; repaired: boolean } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Пустой ответ модели.' };
+  }
+
+  // Direct fast path
+  try {
+    return { ok: true, value: JSON.parse(trimmed) as unknown, repaired: false };
+  } catch {
+    // Continue to repair
+  }
+
+  let candidate = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const firstBrace = candidate.indexOf('{');
+  if (firstBrace > 0) {
+    candidate = candidate.slice(firstBrace);
+  }
+  const lastBrace = candidate.lastIndexOf('}');
+  if (lastBrace > 0 && lastBrace < candidate.length - 1) {
+    candidate = candidate.slice(0, lastBrace + 1);
+  }
+
+  // Remove trailing commas before } or ]
+  candidate = candidate.replace(/,\s*([}\]])/g, '$1');
+
+  try {
+    return { ok: true, value: JSON.parse(candidate) as unknown, repaired: true };
+  } catch {
+    // Attempt closing unclosed string / brackets for mildly truncated streams
+    let fixed = candidate;
+    let inString = false;
+    let escaped = false;
+    const stack: string[] = [];
+
+    for (let i = 0; i < fixed.length; i += 1) {
+      const ch = fixed[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = !inString;
+        continue;
+      }
+      if (inString) continue;
+      if (ch === '{') stack.push('}');
+      else if (ch === '[') stack.push(']');
+      else if (ch === '}' || ch === ']') {
+        if (stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
+      }
+    }
+
+    if (inString) fixed += '"';
+    fixed = fixed.replace(/,\s*$/, '');
+    while (stack.length > 0) {
+      fixed += stack.pop();
+    }
+    fixed = fixed.replace(/,\s*([}\]])/g, '$1');
+
+    try {
+      return { ok: true, value: JSON.parse(fixed) as unknown, repaired: true };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'SyntaxError';
+      return { ok: false, error: `Ошибка разбора JSON: ${msg}` };
+    }
+  }
+}
+
+export function extractGeminiError(err: unknown): { status: number; code: string; message: string; retryable: boolean } {
+  let status = 502;
+  let code = 'UPSTREAM_ERROR';
+  const rawMessage = err instanceof Error ? err.message : 'Неизвестная ошибка Gemini API';
+
+  if (err && typeof err === 'object') {
+    const rec = err as { status?: unknown; code?: unknown; response?: { status?: unknown } };
+    if (typeof rec.status === 'number') status = rec.status;
+    else if (typeof rec.response?.status === 'number') status = rec.response.status;
+    if (typeof rec.code === 'string') code = rec.code;
+  }
+
+  if (status === 429 || /RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(rawMessage)) {
+    return {
+      status: 429,
+      code: 'RESOURCE_EXHAUSTED',
+      message: `429 Rate Limit: превышен лимит запросов Gemini API. ${rawMessage}`,
+      retryable: true,
+    };
+  }
+  if (status === 404 || /NOT_FOUND|model.*not found|invalid model/i.test(rawMessage)) {
+    return {
+      status: 404,
+      code: 'NOT_FOUND',
+      message: `404 Invalid Model ID: модель не найдена в API (${DEEP_AUDIT_MODEL}). ${rawMessage}`,
+      retryable: false,
+    };
+  }
+  if (status === 400 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMessage)) {
+    return {
+      status: status === 403 ? 403 : 400,
+      code: status === 403 ? 'PERMISSION_DENIED' : 'API_KEY_INVALID',
+      message: `${status} Auth Error: проверьте GEMINI_API_KEY в Settings > Secrets. ${rawMessage}`,
+      retryable: false,
+    };
+  }
+  if (status === 504 || /timeout|ETIMEDOUT|DEADLINE_EXCEEDED/i.test(rawMessage)) {
+    return {
+      status: 504,
+      code: 'DEADLINE_EXCEEDED',
+      message: `504 Upstream Timeout: ${rawMessage}`,
+      retryable: true,
+    };
+  }
+
+  const retryable = status === 500 || status === 502 || status === 503 || status === 504;
+  return { status, code, message: `${status} ${code}: ${rawMessage}`, retryable };
+}

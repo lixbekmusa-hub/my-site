@@ -4,109 +4,442 @@ import type {
   BiometricMetricId,
   BiometricMetricItem,
   BiometricMetricStatus,
-  FaceAuditObservation,
+  DeepPhysiologicalAnalysis,
   FaceAuditPlanTask,
   FaceAuditRecord,
+  MorphologyBreakdown,
+  SystemDiagnosticItem,
 } from '../components/health/healthStorage';
 
-interface RawBiometricMetric {
+export interface PreflightReport {
+  durationMs: number;
+  width: number;
+  height: number;
+  kb: number;
+  brightness: number; // 0..255
+  contrast: number; // std dev approx
+  exposureNote: string;
+  healthContext7d: {
+    saltyNight: boolean;
+    waterTodayMl: number;
+    avgSleep7d: number;
+    workouts7d: number;
+  };
+}
+
+export interface SseProgressEvent {
+  phase: 1 | 2;
+  stage: 'connecting' | 'thinking' | 'generating';
+  elapsedMs: number;
+  bytes: number;
+  approxTokens: number;
+  thoughtTicks?: number;
+  model?: string;
+}
+
+export class AuditPhaseError extends Error {
+  phase: 1 | 2;
+  status: number;
+  code: string;
+  retryable: boolean;
+
+  constructor(phase: 1 | 2, status: number, code: string, message: string, retryable: boolean) {
+    super(message);
+    this.name = 'AuditPhaseError';
+    this.phase = phase;
+    this.status = status;
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+interface RawMetric {
   id?: string;
   name?: string;
   score?: number;
   status?: string;
+  findings?: string;
   verdict?: string;
+  physiologicalCause?: string;
 }
 
-interface RawAscendStep {
-  area?: string;
-  action?: string;
+interface Phase1RawPayload {
+  currentScore?: number;
+  overallScore?: number;
+  potentialScore?: number;
+  currentTier?: string;
+  tier?: string;
+  potentialTier?: string;
+  confidence?: number;
+  focalLengthWarning?: string;
+  summary?: string;
+  morphologyBreakdown?: Partial<MorphologyBreakdown>;
+  metrics?: RawMetric[];
 }
 
-interface ServerAuditPayload {
-  audit?: {
-    overallScore?: number;
-    potentialScore?: number;
-    tier?: string;
-    potentialTier?: string;
-    summary?: string;
-    metrics?: RawBiometricMetric[];
-    ascendProtocol?: RawAscendStep[];
-    // Legacy fallbacks if cached/older payload
-    edemaScore?: number;
-    jawlineScore?: number;
-    postureScore?: number;
-    skinScore?: number;
-    symmetryScore?: number;
-    observations?: Partial<FaceAuditObservation>;
-    sevenDayPlan?: Array<{
-      title?: string;
-      action?: string;
-      category?: string;
-    }>;
-    photoLimitNote?: string;
-  };
-  model?: string;
-  analyzedAt?: string;
-  error?: string;
+interface Phase2RawPayload {
+  deepAnalysis?: Partial<DeepPhysiologicalAnalysis>;
+  systemDiagnostics?: Array<{
+    system?: string;
+    cause?: string;
+    mechanism?: string;
+    fix?: string;
+  }>;
+  ascendPrescription?: Array<{
+    target?: string;
+    timeframe?: string;
+    protocol?: string;
+    impact?: string;
+  }>;
 }
 
 const VALID_METRIC_IDS = new Set<BiometricMetricId>([
   'debloat',
   'jawline',
+  'jawline_ramus',
   'eyes',
+  'orbital_vector',
   'midface',
   'posture',
+  'neck_cervical',
   'skin',
+  'dermal_matrix',
 ]);
 
 const DEFAULT_METRIC_NAMES: Record<BiometricMetricId, string> = {
-  debloat: 'Индекс отёчности (De-bloat)',
-  jawline: 'Линия челюсти и скулы',
+  debloat: 'Отёки и водный баланс',
+  jawline: 'Контур челюсти и скулы',
+  jawline_ramus: 'Костный каркас и гониальный угол',
   eyes: 'Периорбитальная зона',
-  midface: 'Пропорции средней трети',
-  posture: 'Ось шеи и плечевой пояс',
-  skin: 'Тонус кожи и текстура',
+  orbital_vector: 'Периорбитальная зона и кантус',
+  midface: 'Симметрия и пропорции средней трети',
+  posture: 'Ось шеи и трапеции',
+  neck_cervical: 'Ось шеи (C1–C7) и осанка',
+  skin: 'Качество кожи',
+  dermal_matrix: 'Кожа и груминг',
 };
 
-const VALID_CATEGORIES = new Set<FaceAuditPlanTask['category']>([
-  'вода',
-  'сон',
-  'лимфодренаж',
-  'осанка',
-  'питание',
-]);
+const IDLE_TIMEOUT_MS = 45_000;
+const MAX_TOTAL_TIMEOUT_MS = 240_000;
 
 function clampScore(value: unknown): number {
   const num = typeof value === 'number' && Number.isFinite(value) ? value : 0;
   return Math.max(0, Math.min(10, Math.round(num * 10) / 10));
 }
 
+function clampConfidence(value: unknown): number {
+  const num = typeof value === 'number' && Number.isFinite(value) ? value : 70;
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
 function statusForScore(score: number, raw?: string): BiometricMetricStatus {
   if (raw === 'good' || raw === 'warning' || raw === 'danger') return raw;
-  if (score >= 6.8) return 'good';
-  if (score >= 4.8) return 'warning';
+  if (score >= 6.0) return 'good';
+  if (score >= 5.2) return 'warning';
   return 'danger';
 }
 
-function deriveTier(score: number): string {
+export function deriveTier(score: number): string {
   if (score < 4.5) return 'Sub-5';
-  if (score < 5.7) return 'LTN';
-  if (score < 6.7) return 'MTN';
-  if (score < 7.6) return 'HTN';
-  if (score < 8.5) return 'Chadlite';
+  if (score < 5.4) return 'LTN';
+  if (score < 6.3) return 'MTN';
+  if (score < 7.2) return 'HTN';
+  if (score < 8.3) return 'Chadlite';
   return 'Chad / Ascended';
 }
 
 function mapCategoryFromArea(area: string): FaceAuditPlanTask['category'] {
   const lower = area.toLowerCase();
-  if (lower.includes('шея') || lower.includes('осанк') || lower.includes('neck') || lower.includes('posture')) return 'осанка';
+  if (lower.includes('шея') || lower.includes('осанк') || lower.includes('posture') || lower.includes('подбород')) return 'осанка';
   if (lower.includes('сон') || lower.includes('sleep') || lower.includes('глаз')) return 'сон';
-  if (lower.includes('вод') || lower.includes('de-bloat') || lower.includes('деблоат') || lower.includes('отёк')) return 'вода';
-  if (lower.includes('питан') || lower.includes('соль') || lower.includes('сахар')) return 'питание';
+  if (lower.includes('вод') || lower.includes('деблоат') || lower.includes('отёк') || lower.includes('24–72')) return 'вода';
+  if (lower.includes('питан') || lower.includes('соль') || lower.includes('натри')) return 'питание';
   return 'лимфодренаж';
 }
 
-export async function runFaceAudit(input: {
+/**
+ * Phase 0 (client-side, <1s): inspects real image brightness, contrast,
+ * dimensions, and pairs with 7-day health context.
+ */
+export async function analyzeImagePreflight(
+  dataUrl: string,
+  width: number,
+  height: number,
+  bytes: number,
+  healthContext7d: PreflightReport['healthContext7d'],
+): Promise<PreflightReport> {
+  const started = performance.now();
+  let brightness = 128;
+  let contrast = 48;
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image decode error'));
+      el.src = dataUrl;
+    });
+    const sampleSize = 64;
+    const canvas = document.createElement('canvas');
+    canvas.width = sampleSize;
+    canvas.height = sampleSize;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(img, 0, 0, sampleSize, sampleSize);
+      const data = ctx.getImageData(0, 0, sampleSize, sampleSize).data;
+      let sum = 0;
+      let sumSq = 0;
+      const count = sampleSize * sampleSize;
+      for (let i = 0; i < data.length; i += 4) {
+        const luma = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+        sum += luma;
+        sumSq += luma * luma;
+      }
+      brightness = Math.round(sum / count);
+      const variance = Math.max(0, sumSq / count - (sum / count) ** 2);
+      contrast = Math.round(Math.sqrt(variance));
+    }
+  } catch {
+    // Keep neutral baseline if canvas readback fails
+  }
+
+  const exposureNote =
+    brightness < 65
+      ? 'Кадр слишком тёмный (возможна потеря деталей кожи и подбородочной линии).'
+      : brightness > 215
+        ? 'Кадр пересвечен (контуры скул и текстура кожи могут сглаживаться).'
+        : contrast < 22
+          ? 'Низкий контраст изображения.'
+          : 'Экспозиция и контраст в норме.';
+
+  return {
+    durationMs: Math.round(performance.now() - started),
+    width,
+    height,
+    kb: Math.max(1, Math.round(bytes / 1024)),
+    brightness,
+    contrast,
+    exposureNote,
+    healthContext7d,
+  };
+}
+
+interface SseCompleteEvent<T> {
+  phase: 1 | 2;
+  data: T;
+  repaired?: boolean;
+  model: string;
+  durationMs: number;
+  bytes: number;
+  approxTokens: number;
+  analyzedAt: string;
+}
+
+/**
+ * Streams a single audit phase over SSE using Idle Timeout (45s without ANY chunk/keepalive)
+ * plus a 240s safety ceiling. Never aborts an active stream at 110s!
+ */
+async function streamAuditPhase<T>(
+  phase: 1 | 2,
+  payload: Record<string, unknown>,
+  options: {
+    signal?: AbortSignal;
+    onProgress?: (ev: SseProgressEvent) => void;
+  },
+): Promise<SseCompleteEvent<T>> {
+  const controller = new AbortController();
+  let abortReason: 'idle' | 'max' | 'user' | null = null;
+
+  let idleTimer: number | undefined;
+  const resetIdleTimer = () => {
+    if (idleTimer !== undefined) window.clearTimeout(idleTimer);
+    idleTimer = window.setTimeout(() => {
+      abortReason = 'idle';
+      controller.abort();
+    }, IDLE_TIMEOUT_MS);
+  };
+
+  const maxTimer = window.setTimeout(() => {
+    abortReason = 'max';
+    controller.abort();
+  }, MAX_TOTAL_TIMEOUT_MS);
+
+  const onUserAbort = () => {
+    abortReason = 'user';
+    controller.abort();
+  };
+  options.signal?.addEventListener('abort', onUserAbort);
+  resetIdleTimer();
+
+  try {
+    const response = await fetch('/api/health/face-audit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'text/event-stream',
+      },
+      signal: controller.signal,
+      body: JSON.stringify({ ...payload, phase }),
+    });
+
+    resetIdleTimer();
+
+    if (!response.ok) {
+      const errBody = (await response.json().catch(() => ({}))) as { error?: string };
+      if (response.status === 405) {
+        throw new AuditPhaseError(
+          phase,
+          405,
+          'METHOD_NOT_ALLOWED',
+          '405 Method Not Allowed: запрос попал на статический хостинг без Worker-обработчика (проверьте wrangler.jsonc run_worker_first: ["/api/*"]).',
+          false,
+        );
+      }
+      throw new AuditPhaseError(
+        phase,
+        response.status,
+        `HTTP_${response.status}`,
+        errBody.error ?? `${response.status} HTTP Error при запросе Фазы ${phase}.`,
+        response.status === 429 || response.status >= 500,
+      );
+    }
+
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!contentType.includes('text/event-stream') || !response.body) {
+      // Defensive fallback if an older proxy returns plain JSON
+      const plain = (await response.json().catch(() => ({}))) as { audit?: T; model?: string; analyzedAt?: string; error?: string };
+      if (!plain.audit) {
+        throw new AuditPhaseError(phase, 502, 'INVALID_RESPONSE', plain.error ?? 'Сервер не вернул SSE-поток.', true);
+      }
+      return {
+        phase,
+        data: plain.audit,
+        model: plain.model ?? 'gemini-helium',
+        durationMs: 0,
+        bytes: 0,
+        approxTokens: 0,
+        analyzedAt: plain.analyzedAt ?? new Date().toISOString(),
+      };
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let completed: SseCompleteEvent<T> | null = null;
+    let streamError: AuditPhaseError | null = null;
+
+    const processBlock = (block: string) => {
+      const lines = block.split('\n');
+      let eventName = 'message';
+      const dataLines: string[] = [];
+
+      for (const rawLine of lines) {
+        const line = rawLine.trimEnd();
+        if (!line || line.startsWith(':')) continue; // Keepalive comment already reset idleTimer!
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (dataLines.length === 0) return;
+
+      const jsonText = dataLines.join('\n');
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(jsonText) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (eventName === 'status' || eventName === 'delta') {
+        options.onProgress?.({
+          phase,
+          stage: (parsed.stage as SseProgressEvent['stage']) ?? (eventName === 'delta' ? 'generating' : 'thinking'),
+          elapsedMs: typeof parsed.elapsedMs === 'number' ? parsed.elapsedMs : 0,
+          bytes: typeof parsed.bytes === 'number' ? parsed.bytes : 0,
+          approxTokens: typeof parsed.approxTokens === 'number' ? parsed.approxTokens : 0,
+          thoughtTicks: typeof parsed.thoughtTicks === 'number' ? parsed.thoughtTicks : undefined,
+          model: typeof parsed.model === 'string' ? parsed.model : undefined,
+        });
+      } else if (eventName === 'complete') {
+        completed = parsed as unknown as SseCompleteEvent<T>;
+      } else if (eventName === 'error') {
+        streamError = new AuditPhaseError(
+          phase,
+          typeof parsed.status === 'number' ? parsed.status : 502,
+          typeof parsed.code === 'string' ? parsed.code : 'STREAM_ERROR',
+          typeof parsed.message === 'string' ? parsed.message : `Ошибка в потоке Фазы ${phase}.`,
+          Boolean(parsed.retryable),
+        );
+      }
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      resetIdleTimer();
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+      let sepIndex = buffer.indexOf('\n\n');
+      while (sepIndex !== -1) {
+        const block = buffer.slice(0, sepIndex);
+        buffer = buffer.slice(sepIndex + 2);
+        processBlock(block);
+        sepIndex = buffer.indexOf('\n\n');
+      }
+    }
+
+    if (buffer.trim()) {
+      processBlock(buffer);
+    }
+
+    if (streamError) {
+      throw streamError;
+    }
+    if (!completed) {
+      throw new AuditPhaseError(
+        phase,
+        502,
+        'STREAM_INCOMPLETE',
+        `502 Stream Closed: поток Фазы ${phase} завершился без финального события.`,
+        true,
+      );
+    }
+    return completed;
+  } catch (err: unknown) {
+    if (err instanceof AuditPhaseError) throw err;
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      if (abortReason === 'idle') {
+        throw new AuditPhaseError(
+          phase,
+          504,
+          'IDLE_TIMEOUT',
+          `504 Idle Timeout: от сервера не поступали данные или keep-alive 45 сек (Фаза ${phase}).`,
+          true,
+        );
+      }
+      if (abortReason === 'max') {
+        throw new AuditPhaseError(
+          phase,
+          504,
+          'MAX_TIMEOUT',
+          `504 Max Timeout: превышен защитный лимит 4 минуты (Фаза ${phase}).`,
+          true,
+        );
+      }
+      throw new AuditPhaseError(phase, 499, 'CANCELLED', 'Сканирование отменено пользователем.', false);
+    }
+    const msg = err instanceof Error ? err.message : 'Сетевая ошибка';
+    throw new AuditPhaseError(phase, 502, 'NETWORK_ERROR', `Сетевая ошибка в Фазе ${phase}: ${msg}`, true);
+  } finally {
+    if (idleTimer !== undefined) window.clearTimeout(idleTimer);
+    window.clearTimeout(maxTimer);
+    options.signal?.removeEventListener('abort', onUserAbort);
+  }
+}
+
+export async function runPhase1Audit(input: {
   photoId: string;
   weekKey: string;
   angle: FaceAngle;
@@ -114,128 +447,74 @@ export async function runFaceAudit(input: {
   mimeType: string;
   strictness: 'strict' | 'balanced';
   saltyNight: boolean;
+  preflight?: PreflightReport;
   signal?: AbortSignal;
-}): Promise<FaceAuditRecord> {
-  const controller = new AbortController();
-  let timedOut = false;
-  const timeout = window.setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, 45_000);
+  onProgress?: (ev: SseProgressEvent) => void;
+}): Promise<{ record: FaceAuditRecord; durationMs: number; bytes: number; approxTokens: number }> {
+  const result = await streamAuditPhase<Phase1RawPayload>(
+    1,
+    {
+      imageBase64: input.imageBase64,
+      mimeType: input.mimeType,
+      angle: input.angle,
+      strictness: input.strictness,
+      saltyNight: input.saltyNight,
+      preflight: input.preflight,
+    },
+    { signal: input.signal, onProgress: input.onProgress },
+  );
 
-  const forwardAbort = () => controller.abort();
-  input.signal?.addEventListener('abort', forwardAbort);
-
-  let response: Response;
-  try {
-    response = await fetch('/api/health/face-audit', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        imageBase64: input.imageBase64,
-        mimeType: input.mimeType,
-        angle: input.angle,
-        strictness: input.strictness,
-        saltyNight: input.saltyNight,
-      }),
-    });
-  } catch (err: unknown) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      if (timedOut) {
-        throw new Error('Анализ занял больше 45 секунд и был прерван. Попробуйте фото меньшего размера или повторите позже.');
-      }
-      throw new Error('Сканирование отменено.');
-    }
-    throw err;
-  } finally {
-    window.clearTimeout(timeout);
-    input.signal?.removeEventListener('abort', forwardAbort);
-  }
-
-  const payload = (await response.json().catch(() => ({}))) as ServerAuditPayload;
-  if (!response.ok || !payload.audit) {
-    if (response.status === 405) {
-      throw new Error(
-        'Ошибка 405: запрос POST /api/health/face-audit попал на статический хостинг без Worker-обработчика. Задеплойте проект на Cloudflare Workers с wrangler.jsonc (run_worker_first: ["/api/*"]) и добавьте GEMINI_API_KEY в Variables and secrets (Runtime).',
-      );
-    }
-    throw new Error(
-      payload.error ?? `Сервер вернул ошибку ${response.status}. Повторите попытку позже.`,
-    );
-  }
-
-  const raw = payload.audit;
-  const overallScore = clampScore(raw.overallScore);
+  const raw = result.data;
+  const overallScore = clampScore(raw.currentScore ?? raw.overallScore);
   const potentialScore = raw.potentialScore !== undefined
     ? Math.max(overallScore, clampScore(raw.potentialScore))
     : Math.min(10, Math.round((overallScore + 1.4) * 10) / 10);
 
-  // Normalize morphological metrics (6 items)
   const parsedMetrics: BiometricMetricItem[] = [];
   if (Array.isArray(raw.metrics)) {
     for (const item of raw.metrics) {
       const id = item?.id as BiometricMetricId;
-      if (!VALID_METRIC_IDS.has(id)) continue;
-      if (parsedMetrics.some((m) => m.id === id)) continue;
+      if (!VALID_METRIC_IDS.has(id) || parsedMetrics.some((m) => m.id === id)) continue;
       const score = clampScore(item?.score);
+      const findings = typeof item?.findings === 'string' && item.findings.trim() ? item.findings.trim() : undefined;
       parsedMetrics.push({
         id,
         name: typeof item?.name === 'string' && item.name.trim() ? item.name.trim() : DEFAULT_METRIC_NAMES[id],
         score,
         status: statusForScore(score, item?.status),
-        verdict: typeof item?.verdict === 'string' && item.verdict.trim() ? item.verdict.trim() : 'Нет данных для точной оценки.',
+        verdict: findings ?? (typeof item?.verdict === 'string' ? item.verdict.trim() : '—'),
+        findings,
       });
     }
   }
 
   const byId = new Map(parsedMetrics.map((m) => [m.id, m]));
-  const debloatScore = byId.get('debloat')?.score ?? (raw.edemaScore !== undefined ? clampScore(10 - clampScore(raw.edemaScore)) : overallScore);
-  const jawlineScore = byId.get('jawline')?.score ?? clampScore(raw.jawlineScore ?? overallScore);
-  const postureScore = byId.get('posture')?.score ?? clampScore(raw.postureScore ?? overallScore);
-  const skinScore = byId.get('skin')?.score ?? clampScore(raw.skinScore ?? overallScore);
-  const eyesScore = byId.get('eyes')?.score ?? overallScore;
-  const midfaceScore = byId.get('midface')?.score ?? overallScore;
-  const symmetryScore = Math.round(((eyesScore + midfaceScore) / 2) * 10) / 10;
+  const debloatScore = byId.get('debloat')?.score ?? overallScore;
+  const jawlineScore = (byId.get('jawline_ramus') ?? byId.get('jawline'))?.score ?? overallScore;
+  const postureScore = (byId.get('neck_cervical') ?? byId.get('posture'))?.score ?? overallScore;
+  const skinScore = (byId.get('dermal_matrix') ?? byId.get('skin'))?.score ?? overallScore;
+  const eyesScore = (byId.get('orbital_vector') ?? byId.get('eyes'))?.score ?? overallScore;
+  const midfaceScore = byId.get('midface')?.score;
+  const symmetryScore = midfaceScore !== undefined ? midfaceScore : eyesScore;
 
-  const ascendProtocol: AscendProtocolStep[] = Array.isArray(raw.ascendProtocol)
-    ? raw.ascendProtocol
-        .filter((s) => typeof s?.area === 'string' && typeof s?.action === 'string')
-        .map((s) => ({
-          area: s.area!.trim(),
-          action: s.action!.trim(),
-          done: false,
-        }))
-    : [];
+  const morphologyBreakdown: MorphologyBreakdown | undefined = raw.morphologyBreakdown
+    ? {
+        facialThirds: raw.morphologyBreakdown.facialThirds?.trim() || '—',
+        canthalTilt: raw.morphologyBreakdown.canthalTilt?.trim() || '—',
+        gonialAngleEst: raw.morphologyBreakdown.gonialAngleEst?.trim() || '—',
+        fwhrRatio: raw.morphologyBreakdown.fwhrRatio?.trim() || '—',
+      }
+    : undefined;
 
-  const legacyPlan: FaceAuditPlanTask[] = ascendProtocol.length > 0
-    ? ascendProtocol.map((step) => ({
-        title: step.area,
-        action: step.action,
-        category: mapCategoryFromArea(step.area),
-        done: false,
-      }))
-    : Array.isArray(raw.sevenDayPlan)
-      ? raw.sevenDayPlan
-          .filter((item) => typeof item?.title === 'string' && typeof item?.action === 'string')
-          .map((item) => {
-            const cat = item.category as FaceAuditPlanTask['category'];
-            return {
-              title: item.title!.trim(),
-              action: item.action!.trim(),
-              category: VALID_CATEGORIES.has(cat) ? cat : 'лимфодренаж',
-              done: false,
-            };
-          })
-      : [];
+  const focalLengthWarning = typeof raw.focalLengthWarning === 'string' ? raw.focalLengthWarning.trim() : '';
 
-  return {
+  const record: FaceAuditRecord = {
     id: crypto.randomUUID(),
     photoId: input.photoId,
     weekKey: input.weekKey,
     angle: input.angle,
-    analyzedAt: payload.analyzedAt ?? new Date().toISOString(),
-    model: payload.model ?? 'gemini-helium',
+    analyzedAt: result.analyzedAt,
+    model: result.model,
     edemaScore: clampScore(10 - debloatScore),
     jawlineScore,
     postureScore,
@@ -243,20 +522,151 @@ export async function runFaceAudit(input: {
     symmetryScore,
     overallScore,
     potentialScore,
-    tier: typeof raw.tier === 'string' && raw.tier.trim() ? raw.tier.trim() : deriveTier(overallScore),
-    potentialTier: typeof raw.potentialTier === 'string' && raw.potentialTier.trim() ? raw.potentialTier.trim() : `${deriveTier(potentialScore)}+`,
-    summary: typeof raw.summary === 'string' ? raw.summary.trim() : 'Нет текстового вердикта.',
+    confidence: clampConfidence(raw.confidence),
+    tier:
+      typeof raw.currentTier === 'string' && raw.currentTier.trim()
+        ? raw.currentTier.trim()
+        : typeof raw.tier === 'string' && raw.tier.trim()
+          ? raw.tier.trim()
+          : deriveTier(overallScore),
+    potentialTier:
+      typeof raw.potentialTier === 'string' && raw.potentialTier.trim()
+        ? raw.potentialTier.trim()
+        : `${deriveTier(potentialScore)}+`,
+    focalLengthWarning: focalLengthWarning || undefined,
+    morphologyBreakdown,
+    phase2Status: 'pending',
+    summary: typeof raw.summary === 'string' && raw.summary.trim() ? raw.summary.trim() : 'Биометрическая оценка Фазы 1 завершена.',
     metrics: parsedMetrics.length > 0 ? parsedMetrics : undefined,
-    ascendProtocol: ascendProtocol.length > 0 ? ascendProtocol : undefined,
     observations: {
-      edema: byId.get('debloat')?.verdict ?? raw.observations?.edema ?? '—',
-      jawline: byId.get('jawline')?.verdict ?? raw.observations?.jawline ?? '—',
-      posture: byId.get('posture')?.verdict ?? raw.observations?.posture ?? '—',
-      skinAndSymmetry: byId.get('skin')?.verdict ?? raw.observations?.skinAndSymmetry ?? '—',
+      edema: byId.get('debloat')?.verdict ?? '—',
+      jawline: (byId.get('jawline_ramus') ?? byId.get('jawline'))?.verdict ?? '—',
+      posture: (byId.get('neck_cervical') ?? byId.get('posture'))?.verdict ?? '—',
+      skinAndSymmetry: (byId.get('dermal_matrix') ?? byId.get('skin'))?.verdict ?? '—',
     },
-    sevenDayPlan: legacyPlan,
-    photoLimitNote: typeof raw.photoLimitNote === 'string' ? raw.photoLimitNote.trim() : '',
+    sevenDayPlan: [],
+    photoLimitNote: focalLengthWarning,
   };
+
+  return {
+    record,
+    durationMs: result.durationMs,
+    bytes: result.bytes,
+    approxTokens: result.approxTokens,
+  };
+}
+
+export async function runPhase2Audit(input: {
+  record: FaceAuditRecord;
+  imageBase64: string;
+  mimeType: string;
+  strictness: 'strict' | 'balanced';
+  saltyNight: boolean;
+  signal?: AbortSignal;
+  onProgress?: (ev: SseProgressEvent) => void;
+  onRetry?: (attempt: number, error: AuditPhaseError) => void;
+}): Promise<{
+  deepAnalysis?: DeepPhysiologicalAnalysis;
+  systemDiagnostics?: SystemDiagnosticItem[];
+  ascendProtocol?: AscendProtocolStep[];
+  sevenDayPlan: FaceAuditPlanTask[];
+  durationMs: number;
+  bytes: number;
+  approxTokens: number;
+}> {
+  const maxAttempts = 3; // initial + 2 silent retries
+  let lastError: AuditPhaseError | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const result = await streamAuditPhase<Phase2RawPayload>(
+        2,
+        {
+          imageBase64: input.imageBase64,
+          mimeType: input.mimeType,
+          angle: input.record.angle,
+          strictness: input.strictness,
+          saltyNight: input.saltyNight,
+          phase1Context: {
+            currentScore: input.record.overallScore,
+            potentialScore: input.record.potentialScore,
+            tier: input.record.tier,
+            summary: input.record.summary,
+            focalLengthWarning: input.record.focalLengthWarning,
+            metrics: input.record.metrics?.map((m) => ({
+              id: m.id,
+              score: m.score,
+              status: m.status,
+              findings: m.findings ?? m.verdict,
+            })),
+          },
+        },
+        { signal: input.signal, onProgress: input.onProgress },
+      );
+
+      const raw = result.data;
+      const deepAnalysis: DeepPhysiologicalAnalysis | undefined = raw.deepAnalysis
+        ? {
+            boneVsFat: raw.deepAnalysis.boneVsFat?.trim() || '—',
+            fluidRetentionEtiology: raw.deepAnalysis.fluidRetentionEtiology?.trim() || '—',
+            postureImpact: raw.deepAnalysis.postureImpact?.trim() || '—',
+          }
+        : undefined;
+
+      const systemDiagnostics: SystemDiagnosticItem[] = Array.isArray(raw.systemDiagnostics)
+        ? raw.systemDiagnostics
+            .filter((item) => typeof item?.system === 'string' && typeof item?.fix === 'string')
+            .map((item) => ({
+              system: item.system!.trim(),
+              cause: item.cause?.trim() || '—',
+              mechanism: item.mechanism?.trim() || '—',
+              fix: item.fix!.trim(),
+            }))
+        : [];
+
+      const ascendProtocol: AscendProtocolStep[] = Array.isArray(raw.ascendPrescription)
+        ? raw.ascendPrescription
+            .filter((s) => typeof s?.target === 'string' && typeof s?.protocol === 'string')
+            .map((s) => ({
+              area: s.target!.trim(),
+              timeframe: typeof s.timeframe === 'string' && s.timeframe.trim() ? s.timeframe.trim() : undefined,
+              action: s.protocol!.trim(),
+              impact: typeof s.impact === 'string' && s.impact.trim() ? s.impact.trim() : undefined,
+              done: false,
+            }))
+        : [];
+
+      const sevenDayPlan: FaceAuditPlanTask[] = ascendProtocol.map((step) => ({
+        title: step.timeframe ? `${step.area} (${step.timeframe})` : step.area,
+        action: step.impact ? `${step.action} (Эффект: ${step.impact})` : step.action,
+        category: mapCategoryFromArea(step.area),
+        done: false,
+      }));
+
+      return {
+        deepAnalysis,
+        systemDiagnostics: systemDiagnostics.length > 0 ? systemDiagnostics : undefined,
+        ascendProtocol: ascendProtocol.length > 0 ? ascendProtocol : undefined,
+        sevenDayPlan,
+        durationMs: result.durationMs,
+        bytes: result.bytes,
+        approxTokens: result.approxTokens,
+      };
+    } catch (err: unknown) {
+      const phaseErr = err instanceof AuditPhaseError
+        ? err
+        : new AuditPhaseError(2, 502, 'UNKNOWN', err instanceof Error ? err.message : 'Неизвестный сбой', true);
+      lastError = phaseErr;
+
+      if (!phaseErr.retryable || attempt === maxAttempts || input.signal?.aborted) {
+        throw phaseErr;
+      }
+      input.onRetry?.(attempt, phaseErr);
+      await new Promise((resolve) => window.setTimeout(resolve, 2000));
+    }
+  }
+
+  throw lastError ?? new AuditPhaseError(2, 502, 'RETRY_EXHAUSTED', 'Фаза 2 не завершилась после повторных попыток.', false);
 }
 
 export function getNormalizedMetrics(audit: FaceAuditRecord): BiometricMetricItem[] {
@@ -264,11 +674,11 @@ export function getNormalizedMetrics(audit: FaceAuditRecord): BiometricMetricIte
   const debloat = clampScore(10 - audit.edemaScore);
   const items: Array<{ id: BiometricMetricId; score: number; verdict: string }> = [
     { id: 'debloat', score: debloat, verdict: audit.observations.edema },
-    { id: 'jawline', score: audit.jawlineScore, verdict: audit.observations.jawline },
-    { id: 'eyes', score: audit.symmetryScore, verdict: audit.observations.skinAndSymmetry },
-    { id: 'midface', score: audit.symmetryScore, verdict: 'Оценено по сохранённой симметрии прежнего аудита.' },
-    { id: 'posture', score: audit.postureScore, verdict: audit.observations.posture },
-    { id: 'skin', score: audit.skinScore, verdict: audit.observations.skinAndSymmetry },
+    { id: 'jawline_ramus', score: audit.jawlineScore, verdict: audit.observations.jawline },
+    { id: 'orbital_vector', score: audit.symmetryScore, verdict: audit.observations.skinAndSymmetry },
+    { id: 'midface', score: audit.symmetryScore, verdict: 'Оценено по симметрии сохранённого аудита.' },
+    { id: 'neck_cervical', score: audit.postureScore, verdict: audit.observations.posture },
+    { id: 'dermal_matrix', score: audit.skinScore, verdict: audit.observations.skinAndSymmetry },
   ];
   return items.map((item) => ({
     id: item.id,
@@ -284,30 +694,75 @@ export function formatAuditMarkdown(audit: FaceAuditRecord): string {
     audit.angle === 'left' ? 'Профиль слева' : audit.angle === 'right' ? 'Профиль справа' : 'Фас';
   const dateLabel = audit.analyzedAt.slice(0, 10);
   const tier = audit.tier ?? deriveTier(audit.overallScore);
-  const potentialScore = audit.potentialScore ?? Math.min(10, Math.round((audit.overallScore + 1.2) * 10) / 10);
+  const potentialScore = audit.potentialScore ?? Math.min(10, Math.round((audit.overallScore + 1.4) * 10) / 10);
   const potentialTier = audit.potentialTier ?? `${deriveTier(potentialScore)}+`;
   const metrics = getNormalizedMetrics(audit);
 
   const lines = [
-    `# Биометрический скан · ${dateLabel} (${audit.weekKey})`,
+    `# Краниофациальный аудит · ${dateLabel} (${audit.weekKey})`,
     '',
-    `Ракурс: **${angleLabel}** · Модель: \`${audit.model}\``,
+    `Ракурс: **${angleLabel}** · Модель: \`${audit.model}\`${audit.confidence !== undefined ? ` · Уверенность: **${audit.confidence}%**` : ''}`,
     `Статус: **${audit.overallScore.toFixed(1)} (${tier})** ➔ Потенциал: **${potentialScore.toFixed(1)} (${potentialTier})**`,
-    '',
-    `## Вердикт`,
-    audit.summary,
-    '',
-    `## Морфологические метрики`,
-    ...metrics.map((m) => `- **${m.name}**: **${m.score.toFixed(1)} / 10** [${m.status}] — ${m.verdict}`),
-    '',
-    `## Протокол апгрейда (Ascend Protocol)`,
-    ...(audit.ascendProtocol && audit.ascendProtocol.length > 0
-      ? audit.ascendProtocol.map((step) => `- [${step.done ? 'x' : ' '}] **${step.area}**: ${step.action}`)
-      : audit.sevenDayPlan.map((task) => `- [${task.done ? 'x' : ' '}] **${task.title}** (${task.category}): ${task.action}`)),
   ];
-  if (audit.photoLimitNote) {
-    lines.push('', `> Ограничение снимка: ${audit.photoLimitNote}`);
+
+  if (audit.focalLengthWarning) {
+    lines.push('', `> ⚠️ Помехи кадра: ${audit.focalLengthWarning}`);
   }
-  lines.push('', 'Теги: #health #biometrics #face-audit #debloat');
+
+  lines.push('', '## Вердикт (Фаза 1)', audit.summary);
+
+  if (audit.morphologyBreakdown) {
+    lines.push(
+      '',
+      '## Антропометрические маркеры',
+      `- **Трети лица (Tr–G–Sn–Me):** ${audit.morphologyBreakdown.facialThirds}`,
+      `- **Кантус (En–Ex):** ${audit.morphologyBreakdown.canthalTilt}`,
+      `- **Гониальный угол:** ${audit.morphologyBreakdown.gonialAngleEst}`,
+      `- **FWHr:** ${audit.morphologyBreakdown.fwhrRatio}`,
+    );
+  }
+
+  lines.push(
+    '',
+    '## Биометрические шкалы',
+    ...metrics.map((m) => `- **${m.name}**: **${m.score.toFixed(1)} / 10** [${m.status}] — ${m.findings ?? m.verdict}`),
+  );
+
+  if (audit.deepAnalysis) {
+    lines.push(
+      '',
+      '## Глубокий физиологический разбор (Фаза 2)',
+      `- **Кость vs мягкие ткани:** ${audit.deepAnalysis.boneVsFat}`,
+      `- **Этиология отёчности:** ${audit.deepAnalysis.fluidRetentionEtiology}`,
+      `- **Влияние осанки (FHP):** ${audit.deepAnalysis.postureImpact}`,
+    );
+  }
+
+  if (audit.systemDiagnostics && audit.systemDiagnostics.length > 0) {
+    lines.push(
+      '',
+      '## Диагностика по 4 системам',
+      ...audit.systemDiagnostics.map(
+        (d) => `- **${d.system}**: *Причина:* ${d.cause} → *Механизм:* ${d.mechanism} → *Фикс:* ${d.fix}`,
+      ),
+    );
+  }
+
+  if (audit.ascendProtocol && audit.ascendProtocol.length > 0) {
+    lines.push(
+      '',
+      '## Протоколы исправления (Ascend Prescription)',
+      ...audit.ascendProtocol.map(
+        (step) => `- [${step.done ? 'x' : ' '}] **${step.area}**${step.timeframe ? ` [${step.timeframe}]` : ''}: ${step.action}${step.impact ? ` *(Эффект: ${step.impact})*` : ''}`,
+      ),
+    );
+  }
+
+  lines.push(
+    '',
+    '> Оценка носит эстетический и бытовой характер и не является медицинским диагнозом.',
+    '',
+    'Теги: #health #craniofacial #biometrics #face-audit #debloat',
+  );
   return lines.join('\n');
 }

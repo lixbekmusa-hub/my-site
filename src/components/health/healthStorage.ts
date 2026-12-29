@@ -72,9 +72,33 @@ export interface FaceAuditPlanTask {
   done?: boolean;
 }
 
-export type BiometricMetricId = 'debloat' | 'jawline' | 'eyes' | 'midface' | 'posture' | 'skin';
+export type BiometricMetricId =
+  | 'debloat'
+  | 'jawline'
+  | 'jawline_ramus'
+  | 'eyes'
+  | 'orbital_vector'
+  | 'midface'
+  | 'posture'
+  | 'neck_cervical'
+  | 'skin'
+  | 'dermal_matrix';
+
 export type BiometricMetricStatus = 'good' | 'warning' | 'danger';
-export type AestheticTier = 'Sub-5' | 'LTN' | 'MTN' | 'HTN' | 'Chadlite' | 'Chad / Ascended';
+export type AestheticTier = 'Sub-5' | 'LTN' | 'MTN' | 'HTN' | 'Chadlite' | 'Chad / Ascended' | 'Chad';
+
+export interface MorphologyBreakdown {
+  facialThirds: string;
+  canthalTilt: string;
+  gonialAngleEst: string;
+  fwhrRatio: string;
+}
+
+export interface DeepPhysiologicalAnalysis {
+  boneVsFat: string;
+  fluidRetentionEtiology: string;
+  postureImpact: string;
+}
 
 export interface BiometricMetricItem {
   id: BiometricMetricId;
@@ -82,11 +106,22 @@ export interface BiometricMetricItem {
   score: number; // 0..10
   status: BiometricMetricStatus;
   verdict: string;
+  findings?: string;
+  physiologicalCause?: string;
+}
+
+export interface SystemDiagnosticItem {
+  system: string;
+  cause: string;
+  mechanism: string;
+  fix: string;
 }
 
 export interface AscendProtocolStep {
   area: string;
+  timeframe?: string;
   action: string;
+  impact?: string;
   done?: boolean;
 }
 
@@ -104,8 +139,15 @@ export interface FaceAuditRecord {
   symmetryScore: number; // 0..10
   overallScore: number; // 0..10
   potentialScore?: number; // 0..10
+  confidence?: number; // 0..100
   tier?: AestheticTier | string;
   potentialTier?: string;
+  focalLengthWarning?: string;
+  morphologyBreakdown?: MorphologyBreakdown;
+  deepAnalysis?: DeepPhysiologicalAnalysis;
+  systemDiagnostics?: SystemDiagnosticItem[];
+  phase2Status?: 'pending' | 'complete' | 'failed';
+  phase2Error?: string;
   summary: string;
   metrics?: BiometricMetricItem[];
   ascendProtocol?: AscendProtocolStep[];

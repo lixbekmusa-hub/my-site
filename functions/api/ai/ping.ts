@@ -44,12 +44,13 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       }
       const ai = new GoogleGenAI({ apiKey, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } });
       const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
+        model: 'gemini-3.5-flash-lite',
         input: [{ type: 'text', text: 'Reply with exactly: OK' }],
+        generation_config: { thinking_level: 'minimal' },
         store: false,
       });
       const latencyMs = Date.now() - startedAt;
-      return json({ ok: Boolean(interaction.output_text?.trim()), provider, configured: true, latencyMs, model: 'gemini-helium' });
+      return json({ ok: Boolean(interaction.output_text?.trim()), provider, configured: true, latencyMs, model: 'gemini-3.5-flash-lite' });
     }
 
     const map = {

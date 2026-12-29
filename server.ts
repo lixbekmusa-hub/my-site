@@ -4,6 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
+import {
+  DEEP_AUDIT_MODEL,
+  PHASE1_SCHEMA,
+  PHASE1_SYSTEM_INSTRUCTION,
+  PHASE2_SCHEMA,
+  PHASE2_SYSTEM_INSTRUCTION,
+  extractGeminiError,
+  repairAndParseJson,
+} from './functions/api/health/auditSchemas.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
@@ -15,112 +24,17 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/webp',
 ]);
 
+const HEARTBEAT_MS = 4000;
+
 interface FaceAuditRequestBody {
+  phase?: unknown;
   imageBase64?: unknown;
   mimeType?: unknown;
   angle?: unknown;
   strictness?: unknown;
   saltyNight?: unknown;
-}
-
-const AUDIT_SCHEMA = {
-  type: 'object',
-  properties: {
-    overallScore: {
-      type: 'number',
-      description: 'Текущий комплексный индекс от 0.0 до 10.0.',
-    },
-    potentialScore: {
-      type: 'number',
-      description: 'Достижимый потенциал от 0.0 до 10.0 при сгоне отёков, коррекции осанки шеи, сна и кожи.',
-    },
-    tier: {
-      type: 'string',
-      enum: ['Sub-5', 'LTN', 'MTN', 'HTN', 'Chadlite', 'Chad / Ascended'],
-      description: 'Текущая категория морфологического статуса.',
-    },
-    potentialTier: {
-      type: 'string',
-      description: 'Прогнозируемый уровень потенциала (например, MTN+, HTN, HTN+, Chadlite, Chad / Ascended).',
-    },
-    summary: {
-      type: 'string',
-      description: 'Прямолинейное, предметное резюме по костному каркасу и главным лимитирующим факторам (2-4 предложения).',
-    },
-    metrics: {
-      type: 'array',
-      description: 'Ровно 6 морфологических метрик: debloat, jawline, eyes, midface, posture, skin.',
-      items: {
-        type: 'object',
-        properties: {
-          id: {
-            type: 'string',
-            enum: ['debloat', 'jawline', 'eyes', 'midface', 'posture', 'skin'],
-          },
-          name: { type: 'string', description: 'Короткое русское название метрики.' },
-          score: { type: 'number', description: 'Оценка от 0.0 до 10.0 (выше = лучше; для debloat 10 = идеально сухое лицо без отёков).' },
-          status: { type: 'string', enum: ['good', 'warning', 'danger'] },
-          verdict: { type: 'string', description: 'Краткий конкретный анатомический разбор без воды (1-2 предложения).' },
-        },
-        required: ['id', 'name', 'score', 'status', 'verdict'],
-      },
-    },
-    ascendProtocol: {
-      type: 'array',
-      description: 'Конкретный пошаговый протокол апгрейда на 7 дней (3-6 шагов: Fast De-Bloat, Neck Alignment, Eye Area, Lymph Drainage, Skin Glow).',
-      items: {
-        type: 'object',
-        properties: {
-          area: { type: 'string', description: 'Короткий заголовок зоны с эмодзи (например: «💧 Сгон отёков (Fast De-Bloat)»).' },
-          action: { type: 'string', description: 'Чёткое измеримое действие.' },
-        },
-        required: ['area', 'action'],
-      },
-    },
-    photoLimitNote: {
-      type: 'string',
-      description: 'Честное замечание, если ракурс, фокусное расстояние или свет ограничивают точность оценки (или пустая строка).',
-    },
-  },
-  required: [
-    'overallScore',
-    'potentialScore',
-    'tier',
-    'potentialTier',
-    'summary',
-    'metrics',
-    'ascendProtocol',
-    'photoLimitNote',
-  ],
-} as const;
-
-const SYSTEM_INSTRUCTION = [
-  'Ты — высокоточный AI-эксперт по лицевой морфологии, биомеханике осанки, дерматологии и протоколам деблоата (De-bloat & Biohacking).',
-  'Отвечай исключительно на русском языке. Возвращай строго валидный JSON по заданной схеме.',
-  'Будь предельно объективным, сухим и предметным: без ложной лести, но и без оскорблений или обесценивания. Это эстетический и бытовой чек-ин, а не медицинский диагноз.',
-  'Оцени ровно 6 метрик по шкале 0.0–10.0 (выше — лучше; для debloat 10 = сухое рельефное лицо без отёков, 0 = сильный отёк):',
-  '1) debloat — Индекс отёчности (пастозность щёк, чёткость поднижнечелюстной зоны, задержка воды/натрия, отёки век).',
-  '2) jawline — Линия челюсти и скулы (гониальный угол, ramus, проекция подбородка, скуловая дуга).',
-  '3) eyes — Периорбитальная зона (кантус, глубина посадки, поддержка подглазничной кости, тени/мешки).',
-  '4) midface — Пропорции и компактность средней трети (баланс третей, компактность FWHr).',
-  '5) posture — Ось шеи и плечевой пояс (forward head posture, гипертонус трапеций, симметрия плеч).',
-  '6) skin — Тонус кожи и текстура (рельеф, воспаления, равномерность тона, гидратация).',
-  'Правила status: score >= 6.8 => "good", 4.8 <= score < 6.8 => "warning", score < 4.8 => "danger".',
-  'Классифицируй текущий tier (Sub-5 | LTN | MTN | HTN | Chadlite | Chad / Ascended) и реалистичный potentialScore / potentialTier (выше текущего на величину, достижимую за счёт деблоата, осанки, сна и кожи).',
-  'Сформируй 4–6 конкретных шагов в ascendProtocol с измеримыми действиями.',
-  'Если ракурс, линза или освещение искажают оценку (или на кадре нет лица), честно зафиксируй это в photoLimitNote.',
-].join('\n');
-
-function extractStatusCode(err: unknown): number {
-  if (err && typeof err === 'object') {
-    const record = err as { status?: unknown; code?: unknown; response?: { status?: unknown } };
-    if (typeof record.status === 'number') return record.status;
-    if (typeof record.response?.status === 'number') return record.response.status;
-    if (record.code === 'API_KEY_INVALID') return 400;
-    if (record.code === 'PERMISSION_DENIED') return 403;
-    if (record.code === 'RESOURCE_EXHAUSTED') return 429;
-  }
-  return 502;
+  preflight?: unknown;
+  phase1Context?: unknown;
 }
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -130,6 +44,47 @@ function getGeminiClient(): GoogleGenAI | null {
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
+}
+
+function formatSse(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function buildPhasePrompt(body: FaceAuditRequestBody, phase: 1 | 2): string {
+  const angle = typeof body.angle === 'string' ? body.angle : 'front';
+  const angleLabel =
+    angle === 'left' ? 'профиль слева' : angle === 'right' ? 'профиль справа' : 'фас (анфас)';
+  const modeText =
+    body.strictness === 'balanced'
+      ? 'Режим: сбалансированный экспертный разбор.'
+      : 'Режим: строгий честный аудит без лести.';
+  const saltContext = body.saltyNight
+    ? 'Пользователь отметил солёный приём пищи на ночь — обязательно учти это в оценке отёчности.'
+    : 'Флаг «солёное на ночь» не отмечен.';
+
+  if (phase === 1) {
+    const preflightText = body.preflight && typeof body.preflight === 'object'
+      ? `Данные Фазы 0 (качество кадра и логи за 7 дней): ${JSON.stringify(body.preflight)}`
+      : '';
+    return [
+      `Ракурс: ${angleLabel}.`,
+      modeText,
+      saltContext,
+      preflightText,
+      'Выполни Фазу 1: строгую биометрическую оценку по 6 шкалам и антропометрическим маркерам.',
+    ].filter(Boolean).join('\n');
+  }
+
+  const p1Text = body.phase1Context && typeof body.phase1Context === 'object'
+    ? `Готовые результаты Фазы 1: ${JSON.stringify(body.phase1Context)}`
+    : 'Результаты Фазы 1 не переданы — оцени проблемные зоны по фото.';
+  return [
+    `Ракурс: ${angleLabel}.`,
+    modeText,
+    saltContext,
+    p1Text,
+    'Выполни Фазу 2: глубокий физиологический разбор по 4 системам и 4 протокола коррекции со сроками.',
+  ].join('\n');
 }
 
 async function handleFaceAudit(req: Request, res: Response): Promise<void> {
@@ -142,11 +97,9 @@ async function handleFaceAudit(req: Request, res: Response): Promise<void> {
   }
 
   const body = (req.body ?? {}) as FaceAuditRequestBody;
+  const phase: 1 | 2 = body.phase === 2 ? 2 : 1;
   const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
   const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
-  const angle = typeof body.angle === 'string' ? body.angle : 'front';
-  const strictness = body.strictness === 'balanced' ? 'balanced' : 'strict';
-  const saltyNight = Boolean(body.saltyNight);
 
   if (!imageBase64) {
     res.status(400).json({ error: 'Фото не передано. Выберите снимок из еженедельного чек-ина.' });
@@ -161,80 +114,138 @@ async function handleFaceAudit(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  const angleLabel =
-    angle === 'left' ? 'профиль слева' : angle === 'right' ? 'профиль справа' : 'фас (анфас)';
-  const modeText =
-    strictness === 'strict'
-      ? 'Режим: жёсткий аудит без сглаживания углов.'
-      : 'Режим: сбалансированный профессиональный разбор.';
-  const saltContext = saltyNight
-    ? 'Пользователь отметил, что ел солёное на ночь — обязательно учти это при оценке отёков и плане на неделю.'
-    : 'Флаг «солёное на ночь» не отмечен.';
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
 
-  const userPrompt = [
-    `Ракурс снимка: ${angleLabel}.`,
-    modeText,
-    saltContext,
-    'Проведи честный аудит эстетики лица и сформируй план на 7 дней.',
-  ].join('\n');
+  let closed = false;
+  const safeWrite = (chunk: string) => {
+    if (closed || res.writableEnded) return;
+    res.write(chunk);
+  };
+
+  const startedAt = Date.now();
+  let accumulated = '';
+  let thoughtTicks = 0;
+  let lastDeltaEmit = 0;
+
+  safeWrite(formatSse('status', {
+    phase,
+    stage: 'connecting',
+    elapsedMs: 0,
+    bytes: 0,
+    approxTokens: 0,
+    model: DEEP_AUDIT_MODEL,
+  }));
+
+  const heartbeat = setInterval(() => {
+    safeWrite(': keepalive\n\n');
+    safeWrite(formatSse('status', {
+      phase,
+      stage: accumulated.length > 0 ? 'generating' : 'thinking',
+      elapsedMs: Date.now() - startedAt,
+      bytes: accumulated.length,
+      approxTokens: Math.ceil(accumulated.length / 4),
+      thoughtTicks,
+      model: DEEP_AUDIT_MODEL,
+    }));
+  }, HEARTBEAT_MS);
+
+  const onClose = () => {
+    if (!res.writableEnded) {
+      closed = true;
+      clearInterval(heartbeat);
+    }
+  };
+  res.on('close', onClose);
+
+  const systemInstruction = phase === 1 ? PHASE1_SYSTEM_INSTRUCTION : PHASE2_SYSTEM_INSTRUCTION;
+  const schema = phase === 1 ? PHASE1_SCHEMA : PHASE2_SCHEMA;
+  const userPrompt = buildPhasePrompt(body, phase);
+  const maxOutputTokens = phase === 1 ? 2500 : 3000;
 
   try {
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction: SYSTEM_INSTRUCTION,
+    const aiStream = await ai.interactions.create({
+      model: DEEP_AUDIT_MODEL,
+      system_instruction: systemInstruction,
       input: [
-        {
-          type: 'image',
-          mime_type: mimeType,
-          data: imageBase64,
-        },
-        {
-          type: 'text',
-          text: userPrompt,
-        },
+        { type: 'image', mime_type: mimeType, data: imageBase64 },
+        { type: 'text', text: userPrompt },
       ],
+      generation_config: {
+        thinking_level: 'medium',
+        max_output_tokens: maxOutputTokens,
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
-        schema: AUDIT_SCHEMA,
+        schema,
       },
+      stream: true,
       store: false,
     });
 
-    const rawText = interaction.output_text?.trim();
-    if (!rawText) {
-      res.status(502).json({ error: 'Модель не вернула текст анализа. Попробуйте повторить запрос.' });
+    for await (const event of aiStream) {
+      if (closed) break;
+      if (event.event_type === 'step.delta') {
+        if (event.delta.type === 'text' && event.delta.text) {
+          accumulated += event.delta.text;
+          const now = Date.now();
+          if (now - lastDeltaEmit >= 250) {
+            lastDeltaEmit = now;
+            safeWrite(formatSse('delta', {
+              phase,
+              stage: 'generating',
+              elapsedMs: now - startedAt,
+              bytes: accumulated.length,
+              approxTokens: Math.ceil(accumulated.length / 4),
+            }));
+          }
+        } else if (event.delta.type === 'thought_summary') {
+          thoughtTicks += 1;
+        }
+      }
+    }
+
+    if (closed) return;
+    const parsed = repairAndParseJson(accumulated);
+    if (!parsed.ok) {
+      safeWrite(formatSse('error', {
+        phase,
+        status: 502,
+        code: 'JSON_PARSE_ERROR',
+        message: `Ошибка структуры JSON в Фазе ${phase}: ${parsed.error}`,
+        retryable: true,
+      }));
       return;
     }
 
-    const parsed: unknown = JSON.parse(rawText);
-    res.json({
-      audit: parsed,
-      model: 'gemini-helium',
+    safeWrite(formatSse('complete', {
+      phase,
+      data: parsed.value,
+      repaired: parsed.repaired,
+      model: DEEP_AUDIT_MODEL,
+      durationMs: Date.now() - startedAt,
+      bytes: accumulated.length,
+      approxTokens: Math.ceil(accumulated.length / 4),
       analyzedAt: new Date().toISOString(),
-    });
+    }));
   } catch (err: unknown) {
-    const status = extractStatusCode(err);
-    const message = err instanceof Error ? err.message : 'Неизвестная ошибка Gemini API';
-    if (status === 429 || /RESOURCE_EXHAUSTED|quota/i.test(message)) {
-      res.status(429).json({
-        error: 'Превышен лимит запросов Gemini API (429). Подождите минуту или проверьте квоту в Settings > Secrets.',
-      });
-      return;
-    }
-    if (status === 400 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(message)) {
-      res.status(status === 403 ? 403 : 400).json({
-        error: 'Ошибка авторизации Gemini API. Проверьте ключ в Settings > Secrets.',
-      });
-      return;
-    }
-    if (err instanceof SyntaxError) {
-      res.status(502).json({ error: 'Не удалось разобрать JSON-ответ от модели. Повторите попытку.' });
-      return;
-    }
-    res.status(502).json({
-      error: `Ошибка анализа изображения: ${message}`,
-    });
+    const info = extractGeminiError(err);
+    safeWrite(formatSse('error', {
+      phase,
+      status: info.status,
+      code: info.code,
+      message: info.message,
+      retryable: info.retryable,
+    }));
+  } finally {
+    clearInterval(heartbeat);
+    res.off('close', onClose);
+    if (!res.writableEnded) res.end();
   }
 }
 
@@ -276,13 +287,14 @@ async function startServer() {
           return;
         }
         const interaction = await ai.interactions.create({
-          model: 'gemini-helium',
+          model: 'gemini-3.5-flash-lite',
           input: [{ type: 'text', text: 'Reply with exactly: OK' }],
+          generation_config: { thinking_level: 'minimal' },
           store: false,
         });
         const latencyMs = Date.now() - startedAt;
         const ok = Boolean(interaction.output_text?.trim());
-        res.json({ ok, provider, configured: true, latencyMs, model: 'gemini-helium' });
+        res.json({ ok, provider, configured: true, latencyMs, model: 'gemini-3.5-flash-lite' });
         return;
       }
 
