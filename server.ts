@@ -26,88 +26,89 @@ interface FaceAuditRequestBody {
 const AUDIT_SCHEMA = {
   type: 'object',
   properties: {
-    edemaScore: {
-      type: 'number',
-      description: 'Уровень отёчности и задержки воды от 0 (полностью сухое, без отёков) до 10 (выраженные отёки).',
-    },
-    jawlineScore: {
-      type: 'number',
-      description: 'Чёткость угла челюсти, подбородка и скул от 0 до 10.',
-    },
-    postureScore: {
-      type: 'number',
-      description: 'Положение шеи и осанка (forward head posture) от 0 до 10.',
-    },
-    skinScore: {
-      type: 'number',
-      description: 'Качество кожи, тон, воспаления и поры от 0 до 10.',
-    },
-    symmetryScore: {
-      type: 'number',
-      description: 'Визуальная симметрия лица и плечевого пояса от 0 до 10.',
-    },
     overallScore: {
       type: 'number',
-      description: 'Общий индекс эстетики и тонуса лица от 0 до 10.',
+      description: 'Текущий комплексный индекс от 0.0 до 10.0.',
+    },
+    potentialScore: {
+      type: 'number',
+      description: 'Достижимый потенциал от 0.0 до 10.0 при сгоне отёков, коррекции осанки шеи, сна и кожи.',
+    },
+    tier: {
+      type: 'string',
+      enum: ['Sub-5', 'LTN', 'MTN', 'HTN', 'Chadlite', 'Chad / Ascended'],
+      description: 'Текущая категория морфологического статуса.',
+    },
+    potentialTier: {
+      type: 'string',
+      description: 'Прогнозируемый уровень потенциала (например, MTN+, HTN, HTN+, Chadlite, Chad / Ascended).',
     },
     summary: {
       type: 'string',
-      description: 'Краткий, прямолинейный и честный вердикт без лести (2-4 предложения).',
+      description: 'Прямолинейное, предметное резюме по костному каркасу и главным лимитирующим факторам (2-4 предложения).',
     },
-    observations: {
-      type: 'object',
-      properties: {
-        edema: { type: 'string', description: 'Разбор отёчности под глазами, щёк и задержки жидкости.' },
-        jawline: { type: 'string', description: 'Разбор линии челюсти, gonial angle и скул.' },
-        posture: { type: 'string', description: 'Разбор наклона шеи и зоны под подбородком.' },
-        skinAndSymmetry: { type: 'string', description: 'Разбор кожи, тона, асимметрии и освещения.' },
-      },
-      required: ['edema', 'jawline', 'posture', 'skinAndSymmetry'],
-    },
-    sevenDayPlan: {
+    metrics: {
       type: 'array',
-      description: 'Конкретный пошаговый план жёстких правок на 7 дней (сон, вода, лимфодренаж, осанка, отказ от соли и сахара).',
+      description: 'Ровно 6 морфологических метрик: debloat, jawline, eyes, midface, posture, skin.',
       items: {
         type: 'object',
         properties: {
-          title: { type: 'string' },
-          action: { type: 'string' },
-          category: { type: 'string', enum: ['вода', 'сон', 'лимфодренаж', 'осанка', 'питание'] },
+          id: {
+            type: 'string',
+            enum: ['debloat', 'jawline', 'eyes', 'midface', 'posture', 'skin'],
+          },
+          name: { type: 'string', description: 'Короткое русское название метрики.' },
+          score: { type: 'number', description: 'Оценка от 0.0 до 10.0 (выше = лучше; для debloat 10 = идеально сухое лицо без отёков).' },
+          status: { type: 'string', enum: ['good', 'warning', 'danger'] },
+          verdict: { type: 'string', description: 'Краткий конкретный анатомический разбор без воды (1-2 предложения).' },
         },
-        required: ['title', 'action', 'category'],
+        required: ['id', 'name', 'score', 'status', 'verdict'],
+      },
+    },
+    ascendProtocol: {
+      type: 'array',
+      description: 'Конкретный пошаговый протокол апгрейда на 7 дней (3-6 шагов: Fast De-Bloat, Neck Alignment, Eye Area, Lymph Drainage, Skin Glow).',
+      items: {
+        type: 'object',
+        properties: {
+          area: { type: 'string', description: 'Короткий заголовок зоны с эмодзи (например: «💧 Сгон отёков (Fast De-Bloat)»).' },
+          action: { type: 'string', description: 'Чёткое измеримое действие.' },
+        },
+        required: ['area', 'action'],
       },
     },
     photoLimitNote: {
       type: 'string',
-      description: 'Честное замечание, если ракурс/свет мешают точной оценке (или пустая строка).',
+      description: 'Честное замечание, если ракурс, фокусное расстояние или свет ограничивают точность оценки (или пустая строка).',
     },
   },
   required: [
-    'edemaScore',
-    'jawlineScore',
-    'postureScore',
-    'skinScore',
-    'symmetryScore',
     'overallScore',
+    'potentialScore',
+    'tier',
+    'potentialTier',
     'summary',
-    'observations',
-    'sevenDayPlan',
+    'metrics',
+    'ascendProtocol',
     'photoLimitNote',
   ],
 } as const;
 
 const SYSTEM_INSTRUCTION = [
-  'Ты — бескомпромиссный эксперт по мужской эстетике лица, кинезиологии, осанке и дерматологии.',
-  'Отвечай исключительно на русском языке. Оценивай фото абсолютно честно, сухо, предметно, без ложной вежливости и утешений, но и без оскорблений.',
-  'Это эстетический и бытовой чек-ин, а не медицинский диагноз; не ставь диагнозы.',
-  'Проанализируй:',
-  '1) Уровень задержки воды и отёчности (отёки под глазами, щёки, пастозность). Шкала edemaScore: 0 = сухое рельефное лицо без отёков, 10 = сильные отёки.',
-  '2) Чёткость угла челюсти и скул (gonial angle, jawline definition, второй подбородок).',
-  '3) Положение шеи (forward head posture, наклон головы, напряжение трапеций/подподбородочной зоны).',
-  '4) Симметрию, тон и качество кожи.',
-  'Учитывай, если угол/освещение ограничивают оценку — честно укажи это в photoLimitNote.',
-  'Составь 5–7 конкретных задач на 7 дней (сон, вода, лимфодренаж, осанка, отказ от соли и сахара).',
-  'Верни строго JSON по заданной схеме.',
+  'Ты — высокоточный AI-эксперт по лицевой морфологии, биомеханике осанки, дерматологии и протоколам деблоата (De-bloat & Biohacking).',
+  'Отвечай исключительно на русском языке. Возвращай строго валидный JSON по заданной схеме.',
+  'Будь предельно объективным, сухим и предметным: без ложной лести, но и без оскорблений или обесценивания. Это эстетический и бытовой чек-ин, а не медицинский диагноз.',
+  'Оцени ровно 6 метрик по шкале 0.0–10.0 (выше — лучше; для debloat 10 = сухое рельефное лицо без отёков, 0 = сильный отёк):',
+  '1) debloat — Индекс отёчности (пастозность щёк, чёткость поднижнечелюстной зоны, задержка воды/натрия, отёки век).',
+  '2) jawline — Линия челюсти и скулы (гониальный угол, ramus, проекция подбородка, скуловая дуга).',
+  '3) eyes — Периорбитальная зона (кантус, глубина посадки, поддержка подглазничной кости, тени/мешки).',
+  '4) midface — Пропорции и компактность средней трети (баланс третей, компактность FWHr).',
+  '5) posture — Ось шеи и плечевой пояс (forward head posture, гипертонус трапеций, симметрия плеч).',
+  '6) skin — Тонус кожи и текстура (рельеф, воспаления, равномерность тона, гидратация).',
+  'Правила status: score >= 6.8 => "good", 4.8 <= score < 6.8 => "warning", score < 4.8 => "danger".',
+  'Классифицируй текущий tier (Sub-5 | LTN | MTN | HTN | Chadlite | Chad / Ascended) и реалистичный potentialScore / potentialTier (выше текущего на величину, достижимую за счёт деблоата, осанки, сна и кожи).',
+  'Сформируй 4–6 конкретных шагов в ascendProtocol с измеримыми действиями.',
+  'Если ракурс, линза или освещение искажают оценку (или на кадре нет лица), честно зафиксируй это в photoLimitNote.',
 ].join('\n');
 
 function extractStatusCode(err: unknown): number {

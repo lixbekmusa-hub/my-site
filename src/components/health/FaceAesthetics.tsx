@@ -2,19 +2,17 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Camera,
-  CheckSquare,
-  FilePlus2,
   Loader2,
   ScanFace,
   SlidersHorizontal,
   Sparkles,
-  Square,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { formatAuditMarkdown, runFaceAudit } from '../../services/geminiHealthService';
 import { todayIsoDate } from '../profile/profileStorage';
 import { ObsidianPanel } from '../ui/ObsidianUI';
+import { BiometricHudVerdict } from './BiometricHudVerdict';
 import { GeminiApiModal } from './GeminiApiModal';
 import {
   blobToBase64,
@@ -39,37 +37,6 @@ const ANGLE_META: Record<FaceAngle, { label: string; hint: string }> = {
   left: { label: 'Профиль слева', hint: 'Угол челюсти, положение шеи' },
   right: { label: 'Профиль справа', hint: 'Симметрия овала и затылка' },
 };
-
-function ScoreBar({
-  label,
-  score,
-  invertColor = false,
-}: {
-  label: string;
-  score: number;
-  invertColor?: boolean;
-}) {
-  const pct = Math.max(0, Math.min(100, Math.round(score * 10)));
-  const good = invertColor ? score <= 3.5 : score >= 7;
-  const mid = invertColor ? score <= 6 : score >= 4.5;
-  const barColor = good ? '#10B981' : mid ? '#F59E0B' : '#FB7185';
-  return (
-    <div className="space-y-1">
-      <div className="flex items-center justify-between text-xs tabular-nums">
-        <span className="text-warm-800 dark:text-amber-100 font-medium">{label}</span>
-        <span className="font-mono font-bold" style={{ color: barColor }}>
-          {score.toFixed(1)} / 10
-        </span>
-      </div>
-      <div className="h-2 rounded-full bg-warm-200 dark:bg-white/[0.08] overflow-hidden">
-        <div
-          className="h-full rounded-full transition-all duration-300"
-          style={{ width: `${pct}%`, background: barColor }}
-        />
-      </div>
-    </div>
-  );
-}
 
 export function FaceAesthetics({
   state,
@@ -264,16 +231,26 @@ export function FaceAesthetics({
   const togglePlanTask = (auditId: string, taskIndex: number) => {
     onUpdateState((prev) => ({
       ...prev,
-      audits: prev.audits.map((item) =>
-        item.id !== auditId
-          ? item
-          : {
-              ...item,
-              sevenDayPlan: item.sevenDayPlan.map((task, i) =>
-                i === taskIndex ? { ...task, done: !task.done } : task,
-              ),
-            },
-      ),
+      audits: prev.audits.map((item) => {
+        if (item.id !== auditId) return item;
+        if (item.ascendProtocol && item.ascendProtocol.length > 0) {
+          return {
+            ...item,
+            ascendProtocol: item.ascendProtocol.map((step, i) =>
+              i === taskIndex ? { ...step, done: !step.done } : step,
+            ),
+            sevenDayPlan: item.sevenDayPlan.map((task, i) =>
+              i === taskIndex ? { ...task, done: !task.done } : task,
+            ),
+          };
+        }
+        return {
+          ...item,
+          sevenDayPlan: item.sevenDayPlan.map((task, i) =>
+            i === taskIndex ? { ...task, done: !task.done } : task,
+          ),
+        };
+      }),
     }));
   };
 
@@ -460,9 +437,21 @@ export function FaceAesthetics({
         </div>
 
         {analyzing && (
-          <div role="status" className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-2">
-            <span>Модель Gemini Vision анализирует снимок и собирает план на 7 дней. Обычно это занимает <strong>5–15 секунд</strong>.</span>
-            <span className="font-mono tabular-nums shrink-0">{elapsedSec} / 45 с</span>
+          <div role="status" className="rounded-xl border border-amber-500/40 bg-[#120E0A] p-3.5 flex flex-col sm:flex-row sm:items-center gap-4">
+            {selectedPhoto && urls[selectedPhoto.id] && (
+              <div className="relative w-20 h-24 rounded-lg overflow-hidden border border-emerald-400/60 shrink-0 bg-black">
+                <img src={urls[selectedPhoto.id]} alt="Сканируемый снимок" className="w-full h-full object-cover opacity-80" />
+                <div className="ng-scan-laser" aria-hidden="true" />
+              </div>
+            )}
+            <div className="space-y-1 flex-1 text-xs text-amber-100/90">
+              <div className="font-mono uppercase tracking-wider text-emerald-300 font-bold">
+                BIOMETRIC SCAN ACTIVE · {elapsedSec} / 45 с
+              </div>
+              <p className="leading-relaxed">
+                Модель Gemini Vision рассчитывает 6 морфологических метрик (De-bloat, Jawline, Eyes, Midface, Posture, Skin), классификацию Tier и протокол апгрейда. Обычно занимает <strong>5–15 секунд</strong>.
+              </p>
+            </div>
           </div>
         )}
 
@@ -478,81 +467,14 @@ export function FaceAesthetics({
         )}
 
         {latestAudit ? (
-          <div className="rounded-2xl border border-emerald-500/30 bg-[#0E110E] text-amber-50 p-4 sm:p-5 space-y-5 font-sans">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/20 pb-3">
-              <div className="space-y-0.5">
-                <div className="font-mono text-[11px] text-emerald-400">
-                  VERDICT · {latestAudit.analyzedAt.slice(0, 10)} · {latestAudit.weekKey} · {latestAudit.model}
-                </div>
-                <div className="font-display text-lg font-extrabold text-white">
-                  Общий индекс: {latestAudit.overallScore.toFixed(1)} / 10
-                </div>
-              </div>
-              {onSaveAuditNote && (
-                <button
-                  type="button"
-                  onClick={() => void saveAuditToNotes(latestAudit)}
-                  className="ng-bio-btn px-3 py-1.5 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
-                >
-                  <FilePlus2 size={14} aria-hidden="true" />
-                  Сохранить вердикт в Заметки
-                </button>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-2.5">
-                <ScoreBar label="💧 Индекс отёчности (меньше — лучше)" score={latestAudit.edemaScore} invertColor />
-                <ScoreBar label="📐 Очерченность скул и челюсти" score={latestAudit.jawlineScore} />
-                <ScoreBar label="🦒 Положение шеи и осанка" score={latestAudit.postureScore} />
-                <ScoreBar label="✨ Качество кожи" score={latestAudit.skinScore} />
-                <ScoreBar label="⚖️ Симметрия" score={latestAudit.symmetryScore} />
-              </div>
-              <div className="space-y-2.5 text-xs leading-relaxed text-amber-100/90">
-                <p className="text-sm font-medium text-white">{latestAudit.summary}</p>
-                <p><strong className="text-emerald-300">Отёки:</strong> {latestAudit.observations.edema}</p>
-                <p><strong className="text-emerald-300">Челюсть/скулы:</strong> {latestAudit.observations.jawline}</p>
-                <p><strong className="text-emerald-300">Шея/осанка:</strong> {latestAudit.observations.posture}</p>
-                <p><strong className="text-emerald-300">Кожа/симметрия:</strong> {latestAudit.observations.skinAndSymmetry}</p>
-                {latestAudit.photoLimitNote && (
-                  <p className="text-amber-300/90 font-mono text-[11px]">
-                    Примечание: {latestAudit.photoLimitNote}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            <div className="space-y-2 pt-3 border-t border-emerald-500/20">
-              <div className="font-display text-sm font-bold text-amber-200">
-                ⚔️ План жёстких правок на 7 дней
-              </div>
-              <ul className="space-y-1.5">
-                {latestAudit.sevenDayPlan.map((task, idx) => (
-                  <li key={`${latestAudit.id}-${idx}`}>
-                    <button
-                      type="button"
-                      onClick={() => togglePlanTask(latestAudit.id, idx)}
-                      className="w-full text-left flex items-start gap-2.5 rounded-xl px-2.5 py-2 hover:bg-white/[0.05] cursor-pointer text-xs"
-                    >
-                      {task.done ? (
-                        <CheckSquare size={16} className="text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
-                      ) : (
-                        <Square size={16} className="text-amber-300/70 shrink-0 mt-0.5" aria-hidden="true" />
-                      )}
-                      <span className={task.done ? 'line-through opacity-60' : ''}>
-                        <strong className="text-white">{task.title}</strong>{' '}
-                        <span className="font-mono text-[10px] text-emerald-300">[{task.category}]</span>{' '}
-                        — {task.action}
-                      </span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          </div>
+          <BiometricHudVerdict
+            audit={latestAudit}
+            onSaveToNotes={onSaveAuditNote ? saveAuditToNotes : undefined}
+            onToggleProtocolStep={togglePlanTask}
+          />
         ) : (
           <p className="text-xs text-warm-600 dark:text-amber-200/70">
-            Выберите загруженный снимок выше и запустите Cyber-Oracle. Прошлые аудиты сохраняются автоматически (история: {state.audits.length}).
+            Выберите загруженный снимок выше и запустите биометрический сканер. Прошлые аудиты сохраняются автоматически (история: {state.audits.length}).
           </p>
         )}
       </ObsidianPanel>

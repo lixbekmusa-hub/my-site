@@ -72,6 +72,24 @@ export interface FaceAuditPlanTask {
   done?: boolean;
 }
 
+export type BiometricMetricId = 'debloat' | 'jawline' | 'eyes' | 'midface' | 'posture' | 'skin';
+export type BiometricMetricStatus = 'good' | 'warning' | 'danger';
+export type AestheticTier = 'Sub-5' | 'LTN' | 'MTN' | 'HTN' | 'Chadlite' | 'Chad / Ascended';
+
+export interface BiometricMetricItem {
+  id: BiometricMetricId;
+  name: string;
+  score: number; // 0..10
+  status: BiometricMetricStatus;
+  verdict: string;
+}
+
+export interface AscendProtocolStep {
+  area: string;
+  action: string;
+  done?: boolean;
+}
+
 export interface FaceAuditRecord {
   id: string;
   photoId: string;
@@ -79,13 +97,18 @@ export interface FaceAuditRecord {
   angle: 'front' | 'left' | 'right';
   analyzedAt: string;
   model: string;
-  edemaScore: number; // 0..10 (lower = better)
+  edemaScore: number; // 0..10 (lower = better, derived as 10 - debloat for legacy achievements)
   jawlineScore: number; // 0..10
   postureScore: number; // 0..10
   skinScore: number; // 0..10
   symmetryScore: number; // 0..10
   overallScore: number; // 0..10
+  potentialScore?: number; // 0..10
+  tier?: AestheticTier | string;
+  potentialTier?: string;
   summary: string;
+  metrics?: BiometricMetricItem[];
+  ascendProtocol?: AscendProtocolStep[];
   observations: FaceAuditObservation;
   sevenDayPlan: FaceAuditPlanTask[];
   photoLimitNote: string;

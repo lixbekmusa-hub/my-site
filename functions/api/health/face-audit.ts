@@ -18,57 +18,63 @@ const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const AUDIT_SCHEMA = {
   type: 'object',
   properties: {
-    edemaScore: { type: 'number', description: 'Уровень отёчности от 0 (без отёков) до 10 (сильные отёки).' },
-    jawlineScore: { type: 'number', description: 'Чёткость угла челюсти и скул от 0 до 10.' },
-    postureScore: { type: 'number', description: 'Положение шеи и осанка от 0 до 10.' },
-    skinScore: { type: 'number', description: 'Качество кожи, тон и поры от 0 до 10.' },
-    symmetryScore: { type: 'number', description: 'Визуальная симметрия лица от 0 до 10.' },
-    overallScore: { type: 'number', description: 'Общий индекс эстетики лица от 0 до 10.' },
-    summary: { type: 'string', description: 'Краткий, прямолинейный и честный вердикт без лести (2-4 предложения).' },
-    observations: {
-      type: 'object',
-      properties: {
-        edema: { type: 'string' },
-        jawline: { type: 'string' },
-        posture: { type: 'string' },
-        skinAndSymmetry: { type: 'string' },
-      },
-      required: ['edema', 'jawline', 'posture', 'skinAndSymmetry'],
+    overallScore: { type: 'number', description: 'Текущий комплексный индекс от 0.0 до 10.0.' },
+    potentialScore: { type: 'number', description: 'Достижимый потенциал от 0.0 до 10.0 при сгоне отёков, коррекции осанки шеи, сна и кожи.' },
+    tier: {
+      type: 'string',
+      enum: ['Sub-5', 'LTN', 'MTN', 'HTN', 'Chadlite', 'Chad / Ascended'],
     },
-    sevenDayPlan: {
+    potentialTier: { type: 'string' },
+    summary: { type: 'string', description: 'Прямолинейное, предметное резюме по костному каркасу и главным лимитирующим факторам (2-4 предложения).' },
+    metrics: {
+      type: 'array',
+      description: 'Ровно 6 морфологических метрик: debloat, jawline, eyes, midface, posture, skin.',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', enum: ['debloat', 'jawline', 'eyes', 'midface', 'posture', 'skin'] },
+          name: { type: 'string' },
+          score: { type: 'number' },
+          status: { type: 'string', enum: ['good', 'warning', 'danger'] },
+          verdict: { type: 'string' },
+        },
+        required: ['id', 'name', 'score', 'status', 'verdict'],
+      },
+    },
+    ascendProtocol: {
       type: 'array',
       items: {
         type: 'object',
         properties: {
-          title: { type: 'string' },
+          area: { type: 'string' },
           action: { type: 'string' },
-          category: { type: 'string', enum: ['вода', 'сон', 'лимфодренаж', 'осанка', 'питание'] },
         },
-        required: ['title', 'action', 'category'],
+        required: ['area', 'action'],
       },
     },
     photoLimitNote: { type: 'string' },
   },
   required: [
-    'edemaScore',
-    'jawlineScore',
-    'postureScore',
-    'skinScore',
-    'symmetryScore',
     'overallScore',
+    'potentialScore',
+    'tier',
+    'potentialTier',
     'summary',
-    'observations',
-    'sevenDayPlan',
+    'metrics',
+    'ascendProtocol',
     'photoLimitNote',
   ],
 } as const;
 
 const SYSTEM_INSTRUCTION = [
-  'Ты — бескомпромиссный эксперт по мужской эстетике лица, кинезиологии, осанке и дерматологии.',
-  'Отвечай исключительно на русском языке. Оценивай фото абсолютно честно, сухо, предметно, без ложной вежливости и утешений, но и без оскорблений.',
-  'Это эстетический и бытовой чек-ин, а не медицинский диагноз; не ставь диагнозы.',
-  'Составь 5–7 конкретных задач на 7 дней (сон, вода, лимфодренаж, осанка, отказ от соли и сахара).',
-  'Верни строго JSON по заданной схеме.',
+  'Ты — высокоточный AI-эксперт по лицевой морфологии, биомеханике осанки, дерматологии и протоколам деблоата (De-bloat & Biohacking).',
+  'Отвечай исключительно на русском языке. Возвращай строго валидный JSON по заданной схеме.',
+  'Будь предельно объективным, сухим и предметным: без ложной лести, но и без оскорблений. Это эстетический и бытовой чек-ин, а не медицинский диагноз.',
+  'Оцени ровно 6 метрик по шкале 0.0–10.0 (выше — лучше; для debloat 10 = сухое лицо без отёков): debloat, jawline, eyes, midface, posture, skin.',
+  'Правила status: score >= 6.8 => "good", 4.8 <= score < 6.8 => "warning", score < 4.8 => "danger".',
+  'Классифицируй текущий tier (Sub-5 | LTN | MTN | HTN | Chadlite | Chad / Ascended) и реалистичный potentialScore / potentialTier.',
+  'Сформируй 4–6 конкретных шагов в ascendProtocol с измеримыми действиями.',
+  'Если ракурс, линза или освещение искажают оценку (или на кадре нет лица), честно зафиксируй это в photoLimitNote.',
 ].join('\n');
 
 function json(payload: unknown, status = 200): Response {
