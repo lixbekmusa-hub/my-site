@@ -253,8 +253,8 @@ async function startServer() {
       providers: {
         gemini: { configured: Boolean(process.env.GEMINI_API_KEY?.trim()), model: 'gemini-helium', envVar: 'GEMINI_API_KEY' },
         openai: { configured: Boolean(process.env.OPENAI_API_KEY?.trim()), model: 'gpt-4o-mini', envVar: 'OPENAI_API_KEY' },
-        deepseek: { configured: Boolean(process.env.DEEPSEEK_API_KEY?.trim()), model: 'deepseek-chat', envVar: 'DEEPSEEK_API_KEY' },
-        groq: { configured: Boolean(process.env.GROQ_API_KEY?.trim()), model: 'llama-3.1-8b-instant', envVar: 'GROQ_API_KEY' },
+        deepseek: { configured: Boolean(process.env.DEEPSEEK_API_KEY?.trim()), model: 'deepseek-flash', envVar: 'DEEPSEEK_API_KEY' },
+        groq: { configured: Boolean(process.env.GROQ_API_KEY?.trim()), model: 'openai/gpt-oss-20b', envVar: 'GROQ_API_KEY' },
       },
     });
   });
@@ -296,13 +296,13 @@ async function startServer() {
           key: process.env.DEEPSEEK_API_KEY?.trim(),
           envVar: 'DEEPSEEK_API_KEY',
           url: 'https://api.deepseek.com/v1/models',
-          model: 'deepseek-chat',
+          model: 'deepseek-flash',
         },
         groq: {
           key: process.env.GROQ_API_KEY?.trim(),
           envVar: 'GROQ_API_KEY',
           url: 'https://api.groq.com/openai/v1/models',
-          model: 'llama-3.1-8b-instant',
+          model: 'openai/gpt-oss-20b',
         },
       } as const;
 

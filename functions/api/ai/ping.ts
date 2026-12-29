@@ -54,8 +54,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
 
     const map = {
       openai: { key: context.env.OPENAI_API_KEY?.trim(), envVar: 'OPENAI_API_KEY', url: 'https://api.openai.com/v1/models', model: 'gpt-4o-mini' },
-      deepseek: { key: context.env.DEEPSEEK_API_KEY?.trim(), envVar: 'DEEPSEEK_API_KEY', url: 'https://api.deepseek.com/v1/models', model: 'deepseek-chat' },
-      groq: { key: context.env.GROQ_API_KEY?.trim(), envVar: 'GROQ_API_KEY', url: 'https://api.groq.com/openai/v1/models', model: 'llama-3.1-8b-instant' },
+      deepseek: { key: context.env.DEEPSEEK_API_KEY?.trim(), envVar: 'DEEPSEEK_API_KEY', url: 'https://api.deepseek.com/v1/models', model: 'deepseek-flash' },
+      groq: { key: context.env.GROQ_API_KEY?.trim(), envVar: 'GROQ_API_KEY', url: 'https://api.groq.com/openai/v1/models', model: 'openai/gpt-oss-20b' },
     } as const;
 
     const cfg = map[provider];

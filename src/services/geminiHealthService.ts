@@ -87,7 +87,7 @@ export async function runFaceAudit(input: {
   if (!response.ok || !payload.audit) {
     if (response.status === 405) {
       throw new Error(
-        'Ошибка 405: адрес запущен как статический сайт без серверного обработчика POST /api/health/face-audit. На Cloudflare Pages задеплойте обновлённый проект с папкой functions/api и добавьте GEMINI_API_KEY в переменные окружения Pages.',
+        'Ошибка 405: запрос POST /api/health/face-audit попал на статический хостинг без Worker-обработчика. Задеплойте проект на Cloudflare Workers с wrangler.jsonc (run_worker_first: ["/api/*"]) и добавьте GEMINI_API_KEY в Variables and secrets (Runtime).',
       );
     }
     throw new Error(

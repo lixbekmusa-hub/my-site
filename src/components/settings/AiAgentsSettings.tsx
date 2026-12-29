@@ -44,14 +44,14 @@ const PROVIDERS: Array<{
     name: 'DeepSeek',
     role: 'Экономичный разбор кода, маршрутизации и лабораторных.',
     envVar: 'DEEPSEEK_API_KEY',
-    defaultModel: 'deepseek-chat',
+    defaultModel: 'deepseek-flash',
   },
   {
     id: 'groq',
-    name: 'Groq (Llama-3)',
+    name: 'Groq (GPT-OSS)',
     role: 'Сверхбыстрые ответы с минимальной задержкой.',
     envVar: 'GROQ_API_KEY',
-    defaultModel: 'llama-3.1-8b-instant',
+    defaultModel: 'openai/gpt-oss-20b',
   },
 ];
 

@@ -19,8 +19,8 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
       providers: {
         gemini: { configured: Boolean(context.env.GEMINI_API_KEY?.trim()), model: 'gemini-helium', envVar: 'GEMINI_API_KEY' },
         openai: { configured: Boolean(context.env.OPENAI_API_KEY?.trim()), model: 'gpt-4o-mini', envVar: 'OPENAI_API_KEY' },
-        deepseek: { configured: Boolean(context.env.DEEPSEEK_API_KEY?.trim()), model: 'deepseek-chat', envVar: 'DEEPSEEK_API_KEY' },
-        groq: { configured: Boolean(context.env.GROQ_API_KEY?.trim()), model: 'llama-3.1-8b-instant', envVar: 'GROQ_API_KEY' },
+        deepseek: { configured: Boolean(context.env.DEEPSEEK_API_KEY?.trim()), model: 'deepseek-flash', envVar: 'DEEPSEEK_API_KEY' },
+        groq: { configured: Boolean(context.env.GROQ_API_KEY?.trim()), model: 'openai/gpt-oss-20b', envVar: 'GROQ_API_KEY' },
       },
     }),
     {
