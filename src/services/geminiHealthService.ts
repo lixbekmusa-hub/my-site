@@ -85,6 +85,11 @@ export async function runFaceAudit(input: {
 
   const payload = (await response.json().catch(() => ({}))) as ServerAuditPayload;
   if (!response.ok || !payload.audit) {
+    if (response.status === 405) {
+      throw new Error(
+        'Ошибка 405: адрес запущен как статический сайт без серверного обработчика POST /api/health/face-audit. На Cloudflare Pages задеплойте обновлённый проект с папкой functions/api и добавьте GEMINI_API_KEY в переменные окружения Pages.',
+      );
+    }
     throw new Error(
       payload.error ?? `Сервер вернул ошибку ${response.status}. Повторите попытку позже.`,
     );
