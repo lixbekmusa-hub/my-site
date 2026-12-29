@@ -1690,4 +1690,98 @@ html {
   to { opacity: 1; transform: translateY(0); }
 }
 
+/* Settings Hub: Theme Palettes */
+html[data-theme="cyber-obsidian"] {
+  --ng-night: #080B11;
+  --ng-console: #0B1220;
+  --ng-console-raised: #111B2E;
+  --ng-console-muted: #94B8CE;
+  --ng-accent: #06B6D4;
+  --ng-flame-light: #67E8F9;
+  --ng-flame-mid: #06B6D4;
+  --ng-flame-hot: #10B981;
+  --ng-flame: linear-gradient(120deg, #67E8F9, #06B6D4, #10B981);
+  --ng-accent-ink: #0E7490;
+  --ng-display-shadow: color-mix(in srgb, #06B6D4 24%, transparent);
+}
+html[data-theme="cyber-obsidian"].dark {
+  --ng-canvas: #080B11;
+  --ng-surface: #0F1724;
+  --ng-console-text: #E6F7FB;
+  --ng-text: #E6F7FB;
+  --ng-border: color-mix(in srgb, #67E8F9 24%, transparent);
+}
 
+html[data-theme="crimson-alert"] {
+  --ng-night: #14090A;
+  --ng-console: #1A0B0D;
+  --ng-console-raised: #291215;
+  --ng-console-muted: #E3A8AD;
+  --ng-accent: #EF4444;
+  --ng-flame-light: #FCA5A5;
+  --ng-flame-mid: #EF4444;
+  --ng-flame-hot: #F97316;
+  --ng-flame: linear-gradient(120deg, #FCA5A5, #EF4444, #DC2626);
+  --ng-accent-ink: #991B1B;
+  --ng-display-shadow: color-mix(in srgb, #EF4444 24%, transparent);
+}
+html[data-theme="crimson-alert"].dark {
+  --ng-canvas: #14090A;
+  --ng-surface: #1F0E10;
+  --ng-console-text: #FEECEC;
+  --ng-text: #FEECEC;
+  --ng-border: color-mix(in srgb, #FCA5A5 24%, transparent);
+}
+
+html[data-theme="oled-black"] {
+  --ng-night: #000000;
+  --ng-console: #000000;
+  --ng-console-raised: #0D0B08;
+  --ng-console-muted: #D7BA93;
+  --ng-accent: #F59E0B;
+  --ng-flame-light: #FEF08A;
+  --ng-flame-mid: #F59E0B;
+  --ng-flame-hot: #FF7A00;
+  --ng-flame: linear-gradient(120deg, #FEF08A, #F59E0B, #FF7A00);
+  --ng-display-shadow: color-mix(in srgb, #F59E0B 26%, transparent);
+}
+html[data-theme="oled-black"].dark {
+  --ng-canvas: #000000;
+  --ng-surface: #070605;
+  --ng-console-text: #FFFBEB;
+  --ng-text: #FFFBEB;
+  --ng-border: color-mix(in srgb, #F59E0B 34%, transparent);
+}
+
+/* Background cyber-grid & glow toggle */
+html[data-grid="off"] .cyber-canvas {
+  background: var(--ng-canvas);
+}
+html[data-grid="off"] .obsidian-grid {
+  background-image: none;
+}
+html[data-grid="off"] .ng-hero::before {
+  background: none;
+}
+
+/* Interface density toggle */
+html[data-density="compact"] #netguard-main {
+  padding-top: 1.25rem;
+  padding-bottom: 2.25rem;
+}
+html[data-density="compact"] .ng-hero {
+  padding: clamp(0.85rem, 2vw, 1.5rem);
+}
+html[data-density="compact"] .obsidian-panel {
+  box-shadow: 2px 3px 0 var(--ng-border);
+}
+
+/* Balanced animation mode: keep smooth transitions, suppress bursts/3D tilt/sparks */
+html[data-anim-level="balanced"] .ng-burst,
+html[data-anim-level="balanced"] .ng-note-orb-sparks,
+html[data-anim-level="balanced"] .ng-section-slash {
+  display: none;
+}
+html[data-anim-level="balanced"] .obsidian-card-interactive:hover {
+  transform: translateY(-1px) !important;
+}

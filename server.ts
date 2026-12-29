@@ -248,6 +248,101 @@ async function startServer() {
     });
   });
 
+  app.get('/api/ai/status', (_req, res) => {
+    res.json({
+      providers: {
+        gemini: { configured: Boolean(process.env.GEMINI_API_KEY?.trim()), model: 'gemini-helium', envVar: 'GEMINI_API_KEY' },
+        openai: { configured: Boolean(process.env.OPENAI_API_KEY?.trim()), model: 'gpt-4o-mini', envVar: 'OPENAI_API_KEY' },
+        deepseek: { configured: Boolean(process.env.DEEPSEEK_API_KEY?.trim()), model: 'deepseek-chat', envVar: 'DEEPSEEK_API_KEY' },
+        groq: { configured: Boolean(process.env.GROQ_API_KEY?.trim()), model: 'llama-3.1-8b-instant', envVar: 'GROQ_API_KEY' },
+      },
+    });
+  });
+
+  app.post('/api/ai/ping', async (req, res) => {
+    const provider = (req.body as { provider?: unknown } | undefined)?.provider;
+    if (provider !== 'gemini' && provider !== 'openai' && provider !== 'deepseek' && provider !== 'groq') {
+      res.status(400).json({ ok: false, error: 'Неизвестный провайдер ИИ.' });
+      return;
+    }
+
+    const startedAt = Date.now();
+    try {
+      if (provider === 'gemini') {
+        const ai = getGeminiClient();
+        if (!ai) {
+          res.json({ ok: false, provider, configured: false, latencyMs: null, error: 'Переменная GEMINI_API_KEY не задана на сервере.' });
+          return;
+        }
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          input: [{ type: 'text', text: 'Reply with exactly: OK' }],
+          store: false,
+        });
+        const latencyMs = Date.now() - startedAt;
+        const ok = Boolean(interaction.output_text?.trim());
+        res.json({ ok, provider, configured: true, latencyMs, model: 'gemini-helium' });
+        return;
+      }
+
+      const configMap = {
+        openai: {
+          key: process.env.OPENAI_API_KEY?.trim(),
+          envVar: 'OPENAI_API_KEY',
+          url: 'https://api.openai.com/v1/models',
+          model: 'gpt-4o-mini',
+        },
+        deepseek: {
+          key: process.env.DEEPSEEK_API_KEY?.trim(),
+          envVar: 'DEEPSEEK_API_KEY',
+          url: 'https://api.deepseek.com/v1/models',
+          model: 'deepseek-chat',
+        },
+        groq: {
+          key: process.env.GROQ_API_KEY?.trim(),
+          envVar: 'GROQ_API_KEY',
+          url: 'https://api.groq.com/openai/v1/models',
+          model: 'llama-3.1-8b-instant',
+        },
+      } as const;
+
+      const cfg = configMap[provider];
+      if (!cfg.key) {
+        res.json({ ok: false, provider, configured: false, latencyMs: null, error: `Переменная ${cfg.envVar} не задана на сервере.` });
+        return;
+      }
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      try {
+        const upstream = await fetch(cfg.url, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${cfg.key}` },
+          signal: controller.signal,
+        });
+        const latencyMs = Date.now() - startedAt;
+        if (!upstream.ok) {
+          res.json({
+            ok: false,
+            provider,
+            configured: true,
+            latencyMs,
+            model: cfg.model,
+            error: upstream.status === 401 ? 'Ошибка авторизации (401). Проверьте ключ на сервере.' : `HTTP ${upstream.status}`,
+          });
+          return;
+        }
+        res.json({ ok: true, provider, configured: true, latencyMs, model: cfg.model });
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch (err: unknown) {
+      const latencyMs = Date.now() - startedAt;
+      const msg = err instanceof Error ? err.message : 'Ошибка соединения';
+      res.json({ ok: false, provider, configured: true, latencyMs, error: msg });
+    }
+  });
+
   app.post('/api/health/face-audit', (req, res) => {
     void handleFaceAudit(req, res);
   });

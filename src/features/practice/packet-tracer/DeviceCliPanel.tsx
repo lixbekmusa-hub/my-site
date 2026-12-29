@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { CornerDownLeft, Terminal } from 'lucide-react';
+import { useSettings } from '../../../context/SettingsContext';
 import { getAutocompleteCandidates, getDevicePrompt } from './cliEngine';
 import type { RouterOsMode, SimDevice } from './types';
 
@@ -22,6 +23,7 @@ export function DeviceCliPanel({
   onRunCommand,
   onSwitchRouterOs,
 }: DeviceCliPanelProps) {
+  const { playSound } = useSettings();
   const [input, setInput] = useState('');
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyCursor, setHistoryCursor] = useState<number>(-1);
@@ -47,6 +49,7 @@ export function DeviceCliPanel({
   const submit = (cmd: string) => {
     const trimmed = cmd.trim();
     if (!trimmed) return;
+    playSound('terminal');
     setCmdHistory((prev) => [trimmed, ...prev.slice(0, 49)]);
     setHistoryCursor(-1);
     setTabHint('');
@@ -55,6 +58,9 @@ export function DeviceCliPanel({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      playSound('terminal');
+    }
     if (e.key === 'Enter') {
       e.preventDefault();
       submit(input);

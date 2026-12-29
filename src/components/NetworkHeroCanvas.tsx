@@ -1,4 +1,5 @@
 import { useMotionDisabled } from './PortalMotion';
+import { useSettings } from '../context/SettingsContext';
 import { useEffect, useRef, useState } from 'react';
 import { ScanLine } from 'lucide-react';
 
@@ -43,6 +44,7 @@ const EDGES: Array<[number, number]> = [
 
 export function NetworkHeroCanvas() {
   const motionDisabled = useMotionDisabled();
+  const { canvasFps, theme } = useSettings();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const scanPulseRef = useRef<number>(-1);
@@ -167,10 +169,17 @@ export function NetworkHeroCanvas() {
     canvas.addEventListener('click', handleClick);
 
     let autoPulseTimer = 0;
+    let lastDrawAt = 0;
+    const minFrameMs = canvasFps === 30 ? 32 : 0;
 
-    const draw = () => {
+    const draw = (timestamp = 0) => {
       frameId = 0;
       if (document.hidden || width <= 0 || height <= 0) return;
+      if (!motionDisabled && minFrameMs > 0 && timestamp > 0 && timestamp - lastDrawAt < minFrameMs) {
+        frameId = requestAnimationFrame(draw);
+        return;
+      }
+      lastDrawAt = timestamp;
       tick += 1;
       ctx.clearRect(0, 0, width, height);
 
@@ -374,7 +383,7 @@ export function NetworkHeroCanvas() {
       canvas.removeEventListener('pointerleave', handleLeave);
       canvas.removeEventListener('click', handleClick);
     };
-  }, [scanTick, motionDisabled]);
+  }, [scanTick, motionDisabled, canvasFps, theme]);
 
   return (
     <div className="relative h-full min-h-[340px] rounded-2xl border border-warm-200/80 dark:border-white/[0.1] bg-[color:var(--ng-console)] overflow-hidden flex flex-col shadow-[0_18px_48px_-16px_var(--ng-border)]">

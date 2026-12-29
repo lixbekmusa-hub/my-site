@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent } from 'react';
 import {
   Activity, BookOpen, Dna, Github, House, Menu, MessagesSquare, Moon, NotebookPen, PanelLeftClose,
-  PanelLeftOpen, Settings, Shield, Sun, Target, Terminal, User, X, Zap, ZapOff,
+  PanelLeftOpen, Rocket, Settings, Shield, Sun, Target, Terminal, User, X, Zap, ZapOff,
 } from 'lucide-react';
 
 const ITEMS = [
@@ -13,8 +13,9 @@ const ITEMS = [
   { id: 'notes', label: 'Заметки', icon: NotebookPen },
   { id: 'profile', label: 'Характеристика', icon: User },
   { id: 'goals', label: 'График и Цели', icon: Target },
+  { id: 'settings', label: 'Настройки', icon: Settings },
   { id: 'health', label: 'Здоровье', icon: Dna },
-  { id: 'setup', label: 'Установка', icon: Settings },
+  { id: 'setup', label: 'Установка', icon: Rocket },
   { id: 'interview', label: 'Собеседование', icon: MessagesSquare },
 ] as const;
 

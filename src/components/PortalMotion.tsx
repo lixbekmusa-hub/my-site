@@ -91,6 +91,12 @@ export function usePortalMotion(section: string) {
       setIntro(false);
       clearCard();
     },
+    setOff: (off: boolean) => {
+      savePreference('netguard_motion_off', off);
+      setDisabled(off);
+      setIntro(false);
+      if (off) clearCard();
+    },
     mainRef,
     clearCard,
     moveCard: (event: PointerEvent<HTMLElement>) => {

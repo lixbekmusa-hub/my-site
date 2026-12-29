@@ -38,6 +38,8 @@ import {
   type HealthState,
 } from './components/health/healthStorage';
 import { DailyMonitoringSection } from './components/daily/DailyMonitoringSection';
+import { SettingsSection } from './components/settings/SettingsSection';
+import { useSettings } from './context/SettingsContext';
 import { todayIsoDate } from './components/profile/profileStorage';
 import { logActivity } from './services/dailyTrackerService';
 
@@ -85,6 +87,7 @@ export default function App() {
   const { route, navigate } = usePortalRoute();
   const section = route.section;
   const motion = usePortalMotion(section);
+  const { showNoteBall, playSound, setAnimationsLevel } = useSettings();
   const [lastStudyTab, setLastStudyTab] = useState<StudyTabId>('networks');
   const [practiceTab, setPracticeTab] = useState<PracticeTabId>('packet-tracer');
   const [codeDrawerOpen, setCodeDrawerOpen] = useState(false);
@@ -236,6 +239,7 @@ export default function App() {
   }, [codeDrawerOpen, motion.intro, navigate, section]);
 
   const handleNavigate = (next: NavSection) => {
+    playSound('click');
     if (next === 'study' && route.section === 'study') return;
     goTo(next === 'study' ? { section: 'study', tab: lastStudyTab } : { section: next });
   };
@@ -308,6 +312,7 @@ export default function App() {
   const handleToggleStudyDone = (id: string) => {
     const adding = !state.studyDoneIds.includes(id);
     if (adding) {
+      playSound('success');
       const lesson = READY_LESSONS.find((item) => item.id === id);
       logActivity(
         'study',
@@ -374,7 +379,12 @@ export default function App() {
         onToggleTheme={toggleTheme}
         motionDisabled={motion.stopped}
         reducedMotion={motion.reduced}
-        onToggleMotion={motion.toggle}
+        onToggleMotion={() => {
+          const nextOff = !motion.disabled;
+          motion.setOff(nextOff);
+          setAnimationsLevel(nextOff ? 'performance' : 'max');
+          playSound('click');
+        }}
       />
       <div className="ng-portal-content">
 
@@ -477,9 +487,20 @@ export default function App() {
         {section === 'goals' && (
           <GoalsSection
             onGoalCompleted={(title) => {
+              playSound('success');
               logActivity('goals', `Выполнена цель: ${title}`, 'График и Цели', 75);
               setProfile((prev) => recordDailyActivity(prev, 'checks', `Цель: ${title}`));
             }}
+          />
+        )}
+
+        {section === 'settings' && (
+          <SettingsSection
+            reducedMotion={motion.reduced}
+            onSyncMotionOff={motion.setOff}
+            totalLessonsCount={totalLessonsCount}
+            doneLessonsCount={doneLessonsCount}
+            onDataRestored={() => window.location.reload()}
           />
         )}
 
@@ -525,7 +546,7 @@ export default function App() {
       <footer className="border-t border-warm-200/80 dark:border-white/[0.07] bg-white/70 dark:bg-[color:var(--ng-console)]/70 backdrop-blur-lg">
         <div className="max-w-[1280px] mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-warm-500 dark:text-warm-400">
           <div>
-            NetGuard Academy · 150 уроков и Python-монитор сети · Готово для GitHub и Cloudflare Pages
+            NetGuard Academy · {totalLessonsCount} уроков и Python-монитор сети · Готово для GitHub и Cloudflare Pages
           </div>
           <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2">
             <button
@@ -560,12 +581,14 @@ export default function App() {
         </div>
       </footer>
       </div>
-      <FloatingNotes
-        draft={lessonIdentity ? lessonDraft : generalDraft}
-        title={lessonIdentity?.title ?? GENERAL_NOTE.title}
-        lessonId={lessonIdentity?.lessonId}
-        blocked={codeDrawerOpen || motion.intro}
-      />
+      {showNoteBall && (
+        <FloatingNotes
+          draft={lessonIdentity ? lessonDraft : generalDraft}
+          title={lessonIdentity?.title ?? GENERAL_NOTE.title}
+          lessonId={lessonIdentity?.lessonId}
+          blocked={codeDrawerOpen || motion.intro}
+        />
+      )}
       <CodeDrawer
         open={codeDrawerOpen}
         onClose={() => setCodeDrawerOpen(false)}

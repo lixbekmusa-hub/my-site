@@ -86,9 +86,23 @@ export function FaceAesthetics({
   const [sliderPos, setSliderPos] = useState<number>(50);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState('');
   const [noteMessage, setNoteMessage] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
+  const auditAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!analyzing) {
+      setElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - start) / 1000));
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [analyzing]);
 
   const today = getTodayLog(state, todayIsoDate());
   const latestAudit = state.audits[0];
@@ -184,21 +198,51 @@ export function FaceAesthetics({
     }
   };
 
+  const prepareImageForAudit = async (blob: Blob, fallbackMime: string): Promise<{ base64: string; mimeType: string }> => {
+    try {
+      const bitmap = await createImageBitmap(blob);
+      const maxDim = 1024;
+      const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+      if (scale === 1 && blob.size <= 700 * 1024) {
+        bitmap.close();
+        return { base64: await blobToBase64(blob), mimeType: fallbackMime };
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        bitmap.close();
+        return { base64: await blobToBase64(blob), mimeType: fallbackMime };
+      }
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      bitmap.close();
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
+      const comma = dataUrl.indexOf(',');
+      return { base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl, mimeType: 'image/jpeg' };
+    } catch {
+      return { base64: await blobToBase64(blob), mimeType: fallbackMime };
+    }
+  };
+
   const launchAudit = async () => {
     if (!selectedPhoto || analyzing) return;
     setError('');
     setNoteMessage('');
     setAnalyzing(true);
+    const controller = new AbortController();
+    auditAbortRef.current = controller;
     try {
-      const imageBase64 = await blobToBase64(selectedPhoto.blob);
+      const { base64, mimeType } = await prepareImageForAudit(selectedPhoto.blob, selectedPhoto.mimeType);
       const audit = await runFaceAudit({
         photoId: selectedPhoto.id,
         weekKey: selectedPhoto.weekKey,
         angle: selectedPhoto.angle,
-        imageBase64,
-        mimeType: selectedPhoto.mimeType,
+        imageBase64: base64,
+        mimeType,
         strictness: state.strictness,
         saltyNight: today.saltyNight,
+        signal: controller.signal,
       });
       onUpdateState((prev) => ({
         ...prev,
@@ -208,8 +252,13 @@ export function FaceAesthetics({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка AI-аудита.');
     } finally {
+      auditAbortRef.current = null;
       setAnalyzing(false);
     }
+  };
+
+  const cancelAudit = () => {
+    auditAbortRef.current?.abort();
   };
 
   const togglePlanTask = (auditId: string, taskIndex: number) => {
@@ -380,20 +429,42 @@ export function FaceAesthetics({
               </strong>.
             </p>
           </div>
-          <button
-            type="button"
-            disabled={!selectedPhoto || analyzing}
-            onClick={() => void launchAudit()}
-            className="ng-bio-btn px-4 py-2.5 text-xs font-bold cursor-pointer inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            {analyzing ? (
-              <Loader2 size={15} className="animate-spin" aria-hidden="true" />
-            ) : (
-              <Sparkles size={15} aria-hidden="true" />
+          <div className="flex flex-wrap items-center gap-2">
+            {analyzing && (
+              <button
+                type="button"
+                onClick={cancelAudit}
+                className="ng-knowledge-button px-3 py-2 text-xs font-semibold cursor-pointer"
+              >
+                Отмена
+              </button>
             )}
-            <span>{analyzing ? 'Сканирование…' : 'Запустить глубокий AI-анализ фото'}</span>
-          </button>
+            <button
+              type="button"
+              disabled={!selectedPhoto || analyzing}
+              onClick={() => void launchAudit()}
+              className="ng-bio-btn px-4 py-2.5 text-xs font-bold cursor-pointer inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {analyzing ? (
+                <Loader2 size={15} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <Sparkles size={15} aria-hidden="true" />
+              )}
+              <span>
+                {analyzing
+                  ? `Сканирование… ${elapsedSec} с`
+                  : 'Запустить глубокий AI-анализ фото'}
+              </span>
+            </button>
+          </div>
         </div>
+
+        {analyzing && (
+          <div role="status" className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-2">
+            <span>Модель Gemini Vision анализирует снимок и собирает план на 7 дней. Обычно это занимает <strong>5–15 секунд</strong>.</span>
+            <span className="font-mono tabular-nums shrink-0">{elapsedSec} / 45 с</span>
+          </div>
+        )}
 
         {error && (
           <div role="alert" className="rounded-xl border border-rose-500/45 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200">

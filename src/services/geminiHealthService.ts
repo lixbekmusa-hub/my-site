@@ -44,18 +44,44 @@ export async function runFaceAudit(input: {
   mimeType: string;
   strictness: 'strict' | 'balanced';
   saltyNight: boolean;
+  signal?: AbortSignal;
 }): Promise<FaceAuditRecord> {
-  const response = await fetch('/api/health/face-audit', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      imageBase64: input.imageBase64,
-      mimeType: input.mimeType,
-      angle: input.angle,
-      strictness: input.strictness,
-      saltyNight: input.saltyNight,
-    }),
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeout = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 45_000);
+
+  const forwardAbort = () => controller.abort();
+  input.signal?.addEventListener('abort', forwardAbort);
+
+  let response: Response;
+  try {
+    response = await fetch('/api/health/face-audit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        imageBase64: input.imageBase64,
+        mimeType: input.mimeType,
+        angle: input.angle,
+        strictness: input.strictness,
+        saltyNight: input.saltyNight,
+      }),
+    });
+  } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      if (timedOut) {
+        throw new Error('Анализ занял больше 45 секунд и был прерван. Попробуйте фото меньшего размера или повторите позже.');
+      }
+      throw new Error('Сканирование отменено.');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timeout);
+    input.signal?.removeEventListener('abort', forwardAbort);
+  }
 
   const payload = (await response.json().catch(() => ({}))) as ServerAuditPayload;
   if (!response.ok || !payload.audit) {
