@@ -1,13 +1,10 @@
-import { clampAnimeTuner, DEFAULT_ANIME_TUNER, type AnimeTunerConfig } from './audioDsp';
-
 export const AGENT_CONFIG_STORAGE_KEY = 'netguard_agent_config_v1';
 
 export type AgentDisplayMode = 'off' | 'minimal' | 'chibi' | 'full' | 'waifu';
 export type AgentPresetId = 'bro' | 'waifu' | 'chibi' | 'mentor';
 export type AgentCommStyle = 'friendly' | 'caring' | 'business' | 'humorous' | 'custom';
 export type AgentVoiceGender = 'female' | 'male';
-export type AgentTtsEngine = 'auto' | 'browser' | 'server' | 'edge_neural' | 'zip_onnx' | 'zip_audiopack' | 'external_tts';
-export type AgentAudioPackMode = 'combo' | 'pack_only';
+export type AgentVoiceProvider = 'hybrid' | 'web_speech' | 'fish_audio' | 'elevenlabs';
 export type AgentSpeedMode = 'auto' | 'fast' | 'accurate';
 export type AgentPermissionPolicy = 'allow' | 'ask' | 'deny';
 export type AgentProactiveFrequency = 'rare' | 'moderate' | 'frequent';
@@ -33,19 +30,15 @@ export interface AgentConfig {
   accentColor: string;
   commStyle: AgentCommStyle;
   customPrompt: string;
+  voiceProvider: AgentVoiceProvider;
   voiceGender: AgentVoiceGender;
   voiceUri: string; // '' = auto
-  voicePitch: number; // 0.6..1.5
-  voiceRate: number; // 0.7..1.4
-  voiceVolume: number; // 0.1..1
-  ttsEngine: AgentTtsEngine;
-  activeVoicePackId: string; // '' = none
-  presetVoicePacks: Partial<Record<AgentPresetId, string>>;
-  audioPackMode: AgentAudioPackMode;
-  externalTtsUrl: string;
-  onnxSpeakerIds: Record<string, number>;
-  animeTuner: AnimeTunerConfig;
-  alyaMode: boolean; // RU + optional [jp: ...] interjections for Waifu preset
+  voicePitch: number; // 0.70..1.30 (allows Billy 0.78 & Pick-Me 1.12)
+  voiceRate: number; // 0.80..1.30
+  voiceVolume: number; // 0.1..1.0
+  reactionClipsEnabled: boolean;
+  billyVoiceId: string; // public cloud Voice ID (Fish Audio / ElevenLabs)
+  pickmeVoiceId: string; // public cloud Voice ID (Fish Audio / ElevenLabs)
   speedMode: AgentSpeedMode;
   autoSpeak: boolean;
   ttsMuted: boolean;
@@ -61,8 +54,10 @@ export interface AgentConfig {
 
 export interface AgentPresetMeta {
   id: AgentPresetId;
+  badge: string;
   title: string;
   subtitle: string;
+  sampleLine: string;
   defaultName: string;
   defaultGender: AgentVoiceGender;
   defaultStyle: AgentCommStyle;
@@ -75,44 +70,52 @@ export interface AgentPresetMeta {
 export const AGENT_PRESETS: Record<AgentPresetId, AgentPresetMeta> = {
   bro: {
     id: 'bro',
-    title: 'Кибер-Бро',
-    subtitle: 'Дружелюбный напарник с лёгким юмором, без токсичности',
-    defaultName: 'Кай',
+    badge: '💪',
+    title: 'Билли Херрингтон',
+    subtitle: 'Добрый старший бро из зала: белок, вода, осанка Chin Tucks и позитив без токсичности',
+    sampleLine: 'Здорово, чемпион! Отличный настрой. Выпей стакан воды, расправь плечи и погнали делать результат!',
+    defaultName: 'Билли',
     defaultGender: 'male',
     defaultStyle: 'friendly',
     defaultAccent: '#F59E0B',
-    defaultPitch: 0.92,
-    defaultRate: 1.02,
+    defaultPitch: 0.78,
+    defaultRate: 0.96,
     defaultMode: 'full',
   },
   waifu: {
     id: 'waifu',
-    title: 'Вайфу / Кибер-тян',
-    subtitle: 'Тёплая, заботливая и слегка игривая аниме-компаньонка',
-    defaultName: 'Мира',
+    badge: '🎀',
+    title: 'Пикми-няшка',
+    subtitle: 'Милая, заботливая и игривая помощница на чистом живом русском языке',
+    sampleLine: 'Приветик, солнышко! Ты сегодня такой молодец! Не забудь попить водички и не ешь солёное на ночь, ладно?',
+    defaultName: 'Пикми-няшка',
     defaultGender: 'female',
     defaultStyle: 'caring',
-    defaultAccent: '#10B981',
+    defaultAccent: '#F472B6',
     defaultPitch: 1.12,
-    defaultRate: 1.02,
+    defaultRate: 1.04,
     defaultMode: 'waifu',
   },
   chibi: {
     id: 'chibi',
+    badge: '✨',
     title: 'Чиби-страж',
     subtitle: 'Компактный кибер-маскот в углу экрана в стиле HUD',
+    sampleLine: 'Привет! Я Пикси, слежу за твоим фокусом и балансом воды.',
     defaultName: 'Пикси',
     defaultGender: 'female',
     defaultStyle: 'humorous',
     defaultAccent: '#FBBF24',
-    defaultPitch: 1.22,
-    defaultRate: 1.06,
+    defaultPitch: 1.1,
+    defaultRate: 1.05,
     defaultMode: 'chibi',
   },
   mentor: {
     id: 'mentor',
+    badge: '🧠',
     title: 'Спокойный Ментор',
     subtitle: 'Собранный и деликатный коуч по здоровью и дисциплине',
+    sampleLine: 'Добрый день. Проверяем показатели воды, питания и план на сегодня.',
     defaultName: 'Орион',
     defaultGender: 'male',
     defaultStyle: 'business',
@@ -138,24 +141,20 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   autoListenOnHold: false,
   displayMode: 'chibi',
   preset: 'waifu',
-  agentName: 'Мира',
+  agentName: 'Пикми-няшка',
   userName: '',
-  accentColor: '#10B981',
+  accentColor: '#F472B6',
   commStyle: 'caring',
   customPrompt: '',
+  voiceProvider: 'hybrid',
   voiceGender: 'female',
   voiceUri: '',
   voicePitch: 1.12,
-  voiceRate: 1.02,
-  voiceVolume: 1,
-  ttsEngine: 'auto',
-  activeVoicePackId: '',
-  presetVoicePacks: {},
-  audioPackMode: 'combo',
-  externalTtsUrl: '',
-  onnxSpeakerIds: {},
-  animeTuner: DEFAULT_ANIME_TUNER,
-  alyaMode: false,
+  voiceRate: 1.04,
+  voiceVolume: 1.0,
+  reactionClipsEnabled: true,
+  billyVoiceId: '',
+  pickmeVoiceId: '',
   speedMode: 'auto',
   autoSpeak: true,
   ttsMuted: false,
@@ -181,59 +180,172 @@ const VALID_PRESETS = new Set<AgentPresetId>(['bro', 'waifu', 'chibi', 'mentor']
 const VALID_STYLES = new Set<AgentCommStyle>(['friendly', 'caring', 'business', 'humorous', 'custom']);
 const VALID_POLICIES = new Set<AgentPermissionPolicy>(['allow', 'ask', 'deny']);
 const VALID_FREQS = new Set<AgentProactiveFrequency>(['rare', 'moderate', 'frequent']);
-const VALID_TTS_ENGINES = new Set<AgentTtsEngine>(['auto', 'browser', 'server', 'edge_neural', 'zip_onnx', 'zip_audiopack', 'external_tts']);
+const VALID_PROVIDERS = new Set<AgentVoiceProvider>(['hybrid', 'web_speech', 'fish_audio', 'elevenlabs']);
 const VALID_SPEED_MODES = new Set<AgentSpeedMode>(['auto', 'fast', 'accurate']);
+
+const LEGACY_KEYS = [
+  'ttsEngine',
+  'audioPackMode',
+  'activeVoicePackId',
+  'presetVoicePacks',
+  'externalTtsUrl',
+  'externalTtsMode',
+  'externalTtsStreaming',
+  'externalTtsUseProxy',
+  'externalTtsRefText',
+  'externalTtsHfFnIndex',
+  'onnxSpeakerIds',
+  'animeTuner',
+  'alyaMode',
+  'ttsEnabled',
+  'voiceId',
+] as const;
+
+let lastMigrationReport = {
+  migrated: false,
+  fixes: [] as string[],
+  summary: 'OK',
+};
+
+export function getLastMigrationReport(): { migrated: boolean; fixes: string[]; summary: string } {
+  return lastMigrationReport;
+}
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {
   if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
   return Math.max(min, Math.min(max, v));
 }
 
+function sanitizeVoiceId(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().slice(0, 80);
+  return /^[a-zA-Z0-9_-]{0,80}$/.test(trimmed) ? trimmed : '';
+}
+
 export function loadAgentConfig(): AgentConfig {
   if (typeof window === 'undefined') return DEFAULT_AGENT_CONFIG;
+  const fixes: string[] = [];
   try {
     const raw = window.localStorage.getItem(AGENT_CONFIG_STORAGE_KEY);
-    if (!raw) return DEFAULT_AGENT_CONFIG;
-    const p = JSON.parse(raw) as Partial<AgentConfig>;
+    if (!raw) {
+      lastMigrationReport = { migrated: false, fixes: [], summary: 'OK (чистые настройки)' };
+      return DEFAULT_AGENT_CONFIG;
+    }
+
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const p = parsed as Partial<AgentConfig>;
+    let needsSave = false;
+
+    // 1. Detect & migrate removed legacy voice providers
+    const rawLegacyEngine = typeof parsed.ttsEngine === 'string' ? parsed.ttsEngine : undefined;
+    const rawProvider = typeof parsed.voiceProvider === 'string' ? parsed.voiceProvider : undefined;
+    let voiceProvider: AgentVoiceProvider = 'hybrid';
+    if (rawProvider && VALID_PROVIDERS.has(rawProvider as AgentVoiceProvider)) {
+      voiceProvider = rawProvider as AgentVoiceProvider;
+    } else if (rawProvider) {
+      voiceProvider = 'hybrid';
+      fixes.push(`провайдер ${rawProvider} → hybrid`);
+      needsSave = true;
+    } else if (rawLegacyEngine) {
+      voiceProvider = 'hybrid';
+      fixes.push(`старый движок ${rawLegacyEngine} → hybrid`);
+      needsSave = true;
+    }
+
+    // 2. Check legacy keys cleanup
+    const foundLegacyKeys = LEGACY_KEYS.filter((k) => k in parsed);
+    if (foundLegacyKeys.length > 0) {
+      needsSave = true;
+      fixes.push(`очищены старые поля (${foundLegacyKeys.length})`);
+    }
+
+    // 3. Normalize broken volume (e.g. 0 or NaN)
+    const rawVol = parsed.voiceVolume;
+    let voiceVolume = DEFAULT_AGENT_CONFIG.voiceVolume;
+    if (typeof rawVol !== 'number' || !Number.isFinite(rawVol) || rawVol <= 0.05) {
+      voiceVolume = 1.0;
+      if (rawVol !== undefined) {
+        fixes.push(`громкость ${String(rawVol)} → 100%`);
+        needsSave = true;
+      }
+    } else {
+      voiceVolume = clampNum(rawVol, 0.1, 1.0, 1.0);
+    }
+
+    // 4. Normalize rate & pitch
+    const rawRate = parsed.voiceRate;
+    const preset: AgentPresetId =
+      p.preset && VALID_PRESETS.has(p.preset) ? p.preset : DEFAULT_AGENT_CONFIG.preset;
+    const presetMeta = AGENT_PRESETS[preset];
+    let voiceRate = presetMeta.defaultRate;
+    if (typeof rawRate !== 'number' || !Number.isFinite(rawRate) || rawRate < 0.5 || rawRate > 1.8) {
+      voiceRate = 1.0;
+      if (rawRate !== undefined) {
+        fixes.push(`скорость ${String(rawRate)} → 1.0`);
+        needsSave = true;
+      }
+    } else {
+      voiceRate = clampNum(rawRate, 0.8, 1.3, 1.0);
+    }
+
+    const voicePitch = clampNum(p.voicePitch, 0.7, 1.3, presetMeta.defaultPitch);
+
+    // 5. Repair silence caused by legacy broken engines + muted/disabled state
+    let autoSpeak = typeof p.autoSpeak === 'boolean' ? p.autoSpeak : DEFAULT_AGENT_CONFIG.autoSpeak;
+    let ttsMuted = typeof p.ttsMuted === 'boolean' ? p.ttsMuted : DEFAULT_AGENT_CONFIG.ttsMuted;
+    if (parsed.ttsEnabled === false && !rawLegacyEngine) {
+      autoSpeak = true;
+      ttsMuted = false;
+      fixes.push('старый ttsEnabled:false → ВКЛ');
+      needsSave = true;
+    } else if (rawLegacyEngine && rawLegacyEngine !== 'browser' && rawLegacyEngine !== 'auto') {
+      // Unmute if a dead engine previously forced silence
+      if (ttsMuted || !autoSpeak) {
+        autoSpeak = true;
+        ttsMuted = false;
+        fixes.push('снята тишина после старого движка');
+        needsSave = true;
+      }
+    }
+
     const rawPerms = (p.permissions ?? {}) as Partial<Record<AgentPermissionCategory, AgentPermissionPolicy>>;
     const safePolicy = (cat: AgentPermissionCategory, fallback: AgentPermissionPolicy): AgentPermissionPolicy => {
       const val = rawPerms[cat];
       if (!val || !VALID_POLICIES.has(val)) return fallback;
-      // Destructive actions can NEVER be auto-allowed
       if (cat === 'destructive' && val === 'allow') return 'ask';
       return val;
     };
 
     const pos = p.chibiPosition;
-    return {
+    const config: AgentConfig = {
       holdToAiEnabled: typeof p.holdToAiEnabled === 'boolean' ? p.holdToAiEnabled : DEFAULT_AGENT_CONFIG.holdToAiEnabled,
       holdDurationMs: Math.round(clampNum(p.holdDurationMs, 350, 900, DEFAULT_AGENT_CONFIG.holdDurationMs)),
       autoListenOnHold: typeof p.autoListenOnHold === 'boolean' ? p.autoListenOnHold : DEFAULT_AGENT_CONFIG.autoListenOnHold,
       displayMode: p.displayMode && VALID_MODES.has(p.displayMode) ? p.displayMode : DEFAULT_AGENT_CONFIG.displayMode,
-      preset: p.preset && VALID_PRESETS.has(p.preset) ? p.preset : DEFAULT_AGENT_CONFIG.preset,
-      agentName: typeof p.agentName === 'string' && p.agentName.trim() ? p.agentName.trim().slice(0, 40) : DEFAULT_AGENT_CONFIG.agentName,
+      preset,
+      agentName:
+        typeof p.agentName === 'string' && p.agentName.trim()
+          ? p.agentName.trim().slice(0, 40)
+          : presetMeta.defaultName,
       userName: typeof p.userName === 'string' ? p.userName.trim().slice(0, 40) : '',
-      accentColor: typeof p.accentColor === 'string' && /^#[0-9a-f]{6}$/i.test(p.accentColor)
-        ? p.accentColor
-        : DEFAULT_AGENT_CONFIG.accentColor,
+      accentColor:
+        typeof p.accentColor === 'string' && /^#[0-9a-f]{6}$/i.test(p.accentColor)
+          ? p.accentColor
+          : presetMeta.defaultAccent,
       commStyle: p.commStyle && VALID_STYLES.has(p.commStyle) ? p.commStyle : DEFAULT_AGENT_CONFIG.commStyle,
       customPrompt: typeof p.customPrompt === 'string' ? p.customPrompt.slice(0, 600) : '',
-      voiceGender: p.voiceGender === 'male' ? 'male' : 'female',
+      voiceProvider,
+      voiceGender: p.voiceGender === 'male' ? 'male' : presetMeta.defaultGender,
       voiceUri: typeof p.voiceUri === 'string' ? p.voiceUri : '',
-      voicePitch: clampNum(p.voicePitch, 0.6, 1.5, DEFAULT_AGENT_CONFIG.voicePitch),
-      voiceRate: clampNum(p.voiceRate, 0.7, 1.4, DEFAULT_AGENT_CONFIG.voiceRate),
-      voiceVolume: clampNum(p.voiceVolume, 0.1, 1, DEFAULT_AGENT_CONFIG.voiceVolume),
-      ttsEngine: p.ttsEngine && VALID_TTS_ENGINES.has(p.ttsEngine) ? p.ttsEngine : DEFAULT_AGENT_CONFIG.ttsEngine,
-      activeVoicePackId: typeof p.activeVoicePackId === 'string' ? p.activeVoicePackId : '',
-      presetVoicePacks: p.presetVoicePacks && typeof p.presetVoicePacks === 'object' ? p.presetVoicePacks : {},
-      audioPackMode: p.audioPackMode === 'pack_only' ? 'pack_only' : 'combo',
-      externalTtsUrl: typeof p.externalTtsUrl === 'string' ? p.externalTtsUrl.slice(0, 300) : '',
-      onnxSpeakerIds: p.onnxSpeakerIds && typeof p.onnxSpeakerIds === 'object' ? p.onnxSpeakerIds : {},
-      animeTuner: clampAnimeTuner(p.animeTuner),
-      alyaMode: typeof p.alyaMode === 'boolean' ? p.alyaMode : DEFAULT_AGENT_CONFIG.alyaMode,
+      voicePitch,
+      voiceRate,
+      voiceVolume,
+      reactionClipsEnabled: typeof p.reactionClipsEnabled === 'boolean' ? p.reactionClipsEnabled : true,
+      billyVoiceId: sanitizeVoiceId(p.billyVoiceId),
+      pickmeVoiceId: sanitizeVoiceId(p.pickmeVoiceId),
       speedMode: p.speedMode && VALID_SPEED_MODES.has(p.speedMode) ? p.speedMode : DEFAULT_AGENT_CONFIG.speedMode,
-      autoSpeak: typeof p.autoSpeak === 'boolean' ? p.autoSpeak : DEFAULT_AGENT_CONFIG.autoSpeak,
-      ttsMuted: typeof p.ttsMuted === 'boolean' ? p.ttsMuted : DEFAULT_AGENT_CONFIG.ttsMuted,
+      autoSpeak,
+      ttsMuted,
       permissions: {
         navigation: safePolicy('navigation', DEFAULT_AGENT_CONFIG.permissions.navigation),
         read_data: safePolicy('read_data', DEFAULT_AGENT_CONFIG.permissions.read_data),
@@ -243,9 +355,10 @@ export function loadAgentConfig(): AgentConfig {
         destructive: safePolicy('destructive', 'ask'),
       },
       proactiveEnabled: typeof p.proactiveEnabled === 'boolean' ? p.proactiveEnabled : DEFAULT_AGENT_CONFIG.proactiveEnabled,
-      proactiveFrequency: p.proactiveFrequency && VALID_FREQS.has(p.proactiveFrequency)
-        ? p.proactiveFrequency
-        : DEFAULT_AGENT_CONFIG.proactiveFrequency,
+      proactiveFrequency:
+        p.proactiveFrequency && VALID_FREQS.has(p.proactiveFrequency)
+          ? p.proactiveFrequency
+          : DEFAULT_AGENT_CONFIG.proactiveFrequency,
       proactiveSpeak: typeof p.proactiveSpeak === 'boolean' ? p.proactiveSpeak : false,
       quietHoursStart: Math.round(clampNum(p.quietHoursStart, 0, 23, 23)),
       quietHoursEnd: Math.round(clampNum(p.quietHoursEnd, 0, 23, 8)),
@@ -255,7 +368,25 @@ export function loadAgentConfig(): AgentConfig {
         yRatio: clampNum(pos?.yRatio, 0.08, 0.92, DEFAULT_AGENT_CONFIG.chibiPosition.yRatio),
       },
     };
+
+    if (needsSave) {
+      saveAgentConfig(config);
+      lastMigrationReport = {
+        migrated: true,
+        fixes,
+        summary: `исправлено (${fixes.join(', ')})`,
+      };
+    } else {
+      lastMigrationReport = { migrated: false, fixes: [], summary: 'OK' };
+    }
+    return config;
   } catch {
+    saveAgentConfig(DEFAULT_AGENT_CONFIG);
+    lastMigrationReport = {
+      migrated: true,
+      fixes: ['сброшен битый JSON localStorage'],
+      summary: 'сброшен битый JSON настроек → default',
+    };
     return DEFAULT_AGENT_CONFIG;
   }
 }
@@ -286,15 +417,4 @@ export function getProactiveRangeMs(freq: AgentProactiveFrequency): [number, num
     default:
       return [15 * 60_000, 32 * 60_000];
   }
-}
-
-/**
- * Resolves the voice pack bound to a specific character preset (waifu / bro / chibi / mentor),
- * falling back to the globally selected `activeVoicePackId`.
- */
-export function resolveVoicePackIdForPreset(config: AgentConfig, preset?: AgentPresetId): string {
-  const key = preset ?? config.preset;
-  const bound = config.presetVoicePacks?.[key];
-  if (typeof bound === 'string' && bound.trim()) return bound;
-  return config.activeVoicePackId || '';
 }

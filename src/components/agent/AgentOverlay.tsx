@@ -20,7 +20,6 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { parseAlyaSegments } from '../../agent/audioDsp';
 import {
   PERMISSION_LABELS,
   type AgentConfig,
@@ -54,18 +53,15 @@ import {
   feedStreamingSpeechDelta,
   finishStreamingSpeech,
   isSttSupported,
-  playVoicePackReaction,
+  playReactionClip,
   resetStreamingSpeech,
   speakText,
   startSpeechRecognition,
   stopSpeaking,
-  unlockSpeechSynthesis,
+  unlockAudioAndSpeech,
   type SpeakOptions,
   type SttController,
 } from '../../agent/speechService';
-import { resolveVoicePackIdForPreset } from '../../agent/agentConfig';
-import { warmupOnnxPack } from '../../agent/onnxTtsEngine';
-import { getVoicePackById, hydrateVoicePacks } from '../../agent/voicePackDb';
 import type { NavSection } from '../Sidebar';
 import type { ThemeId } from '../../context/SettingsContext';
 import { CompanionAvatar } from './CompanionAvatar';
@@ -201,6 +197,7 @@ export function AgentOverlay({
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [speaking, setSpeaking] = useState(false);
   const [mood, setMood] = useState<AgentMood>('idle');
+  const [blockedReplays, setBlockedReplays] = useState<Record<string, () => void>>({});
   const [correctingMsgId, setCorrectingMsgId] = useState<string | null>(null);
   const [correctionText, setCorrectionText] = useState('');
   const [promoteAlias, setPromoteAlias] = useState(true);
@@ -242,33 +239,11 @@ export function AgentOverlay({
       return;
     }
     const id = window.setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 80);
-    // Warm up active ONNX model lazily off the main thread when chat opens
-    if (config.ttsEngine === 'zip_onnx') {
-      const pid = resolveVoicePackIdForPreset(config, config.preset);
-      if (pid) {
-        void hydrateVoicePacks().then(() => {
-          const pack = getVoicePackById(pid);
-          if (pack && pack.type === 'onnx') {
-            void warmupOnnxPack(pack).catch(() => {});
-          }
-        });
-      }
-    }
-    // Play subtle greeting reaction clip if user has a ZIP audio-pack active
-    if (config.autoSpeak && !config.ttsMuted && config.ttsEngine === 'zip_audiopack') {
-      const pid = resolveVoicePackIdForPreset(config, config.preset);
-      if (pid) {
-        void playVoicePackReaction('greeting', {
-          voicePackId: pid,
-          volume: config.voiceVolume,
-          rate: config.voiceRate,
-          onStart: () => setSpeaking(true),
-          onEnd: () => setSpeaking(false),
-        });
-      }
+    if (config.autoSpeak && !config.ttsMuted && config.reactionClipsEnabled && config.voiceProvider === 'hybrid') {
+      void playReactionClip(config.preset, 'greeting', config.voiceVolume);
     }
     return () => window.clearTimeout(id);
-  }, [open, config]);
+  }, [open, config.autoSpeak, config.ttsMuted, config.reactionClipsEnabled, config.voiceProvider, config.preset, config.voiceVolume]);
 
   const stopListening = useCallback(() => {
     sttRef.current?.stop();
@@ -276,38 +251,52 @@ export function AgentOverlay({
     setListening(false);
   }, []);
 
-  const buildSpeakOptions = useCallback((reactionCategory?: SpeakOptions['reactionCategory']): SpeakOptions => {
-    const resolvedPackId = resolveVoicePackIdForPreset(config, config.preset);
+  const buildSpeakOptions = useCallback((targetMsgId?: string): SpeakOptions => {
+    const cloudVoiceId =
+      config.preset === 'bro'
+        ? config.billyVoiceId
+        : config.preset === 'waifu'
+          ? config.pickmeVoiceId
+          : '';
     return {
       gender: config.voiceGender,
-      preset: config.preset,
+      provider: config.voiceProvider,
+      cloudVoiceId: cloudVoiceId || undefined,
       voiceUri: config.voiceUri,
       pitch: config.voicePitch,
       rate: config.voiceRate,
       volume: config.voiceVolume,
-      engine: config.ttsEngine,
-      voicePackId: resolvedPackId || undefined,
-      audioPackMode: config.audioPackMode,
-      externalTtsUrl: config.externalTtsUrl,
-      onnxSpeakerId: resolvedPackId ? (config.onnxSpeakerIds?.[resolvedPackId] ?? 0) : 0,
-      animeTuner: config.animeTuner,
-      alyaMode: config.preset === 'waifu' && config.alyaMode,
-      reactionCategory,
-      onStart: () => setSpeaking(true),
+      onStart: () => {
+        setSpeaking(true);
+        if (targetMsgId) {
+          setBlockedReplays((prev) => {
+            if (!(targetMsgId in prev)) return prev;
+            const next = { ...prev };
+            delete next[targetMsgId];
+            return next;
+          });
+        }
+      },
       onEnd: () => setSpeaking(false),
       onError: (msg) => {
         setSpeaking(false);
         setVoiceError(msg);
       },
+      onBlocked: (replay) => {
+        setSpeaking(false);
+        if (targetMsgId) {
+          setBlockedReplays((prev) => ({ ...prev, [targetMsgId]: replay }));
+        }
+      },
     };
   }, [config]);
 
   const speakReply = useCallback(
-    (text: string, force = false, reactionCategory?: SpeakOptions['reactionCategory']) => {
+    (text: string, force = false, targetMsgId?: string) => {
       if (!force && (!config.autoSpeak || config.ttsMuted)) return;
       setVoiceError(null);
       resetStreamingSpeech();
-      speakText(text, buildSpeakOptions(reactionCategory));
+      speakText(text, buildSpeakOptions(targetMsgId));
     },
     [buildSpeakOptions, config.autoSpeak, config.ttsMuted],
   );
@@ -365,7 +354,7 @@ export function AgentOverlay({
       const text = (rawText ?? input).trim();
       if (!text || sending) return;
       // CRITICAL: unlock TTS/HTMLAudio synchronously inside the user gesture before any await!
-      unlockSpeechSynthesis();
+      unlockAudioAndSpeech();
       resetStreamingSpeech();
       if (!rawText) setInput('');
       setVoiceError(null);
@@ -427,12 +416,10 @@ export function AgentOverlay({
 
         setMessages((prev) => [...prev, assistantMsg]);
         setMood(decision.instantMood ?? 'happy');
-        // Play instant "confirm" clip for Tier 0 when using a ZIP audio-pack
-        speakReply(
-          decision.instantReply,
-          false,
-          config.ttsEngine === 'zip_audiopack' ? 'confirm' : undefined,
-        );
+        if (config.autoSpeak && !config.ttsMuted && config.reactionClipsEnabled && config.voiceProvider === 'hybrid') {
+          void playReactionClip(config.preset, 'success', config.voiceVolume);
+        }
+        speakReply(decision.instantReply, false, assistantMsg.id);
         return;
       }
 
@@ -445,26 +432,13 @@ export function AgentOverlay({
           : 'Быстрый ответ…',
       );
 
-      // Short "thinking" reaction clip during Tier 2 deep calculation if audio-pack has one
-      if (decision.tier === 2 && config.autoSpeak && !config.ttsMuted && config.ttsEngine === 'zip_audiopack') {
-        const pid = resolveVoicePackIdForPreset(config, config.preset);
-        if (pid) {
-          void playVoicePackReaction('thinking', {
-            voicePackId: pid,
-            volume: config.voiceVolume,
-            rate: config.voiceRate,
-          });
-        }
-      }
-
       const controller = new AbortController();
       abortRef.current = controller;
       const callStart = performance.now();
       const canStreamTts =
         config.autoSpeak &&
         !config.ttsMuted &&
-        decision.tier === 1 &&
-        (config.ttsEngine === 'auto' || config.ttsEngine === 'browser' || config.ttsEngine === 'edge_neural');
+        decision.tier === 1;
       const speakOpts = buildSpeakOptions();
 
       try {
@@ -539,9 +513,9 @@ export function AgentOverlay({
         // Voice output: Streaming TTS finishes remaining tail for Tier 1; Tier 2 speaks concise spokenSummary!
         if (config.autoSpeak && !config.ttsMuted) {
           if (canStreamTts) {
-            finishStreamingSpeech(res.reply, speakOpts);
+            finishStreamingSpeech(res.reply, buildSpeakOptions(assistantMsgId));
           } else {
-            speakReply(res.spokenSummary || res.reply);
+            speakReply(res.spokenSummary || res.reply, false, assistantMsgId);
           }
         }
 
@@ -591,7 +565,7 @@ export function AgentOverlay({
 
   const startListening = useCallback(() => {
     setVoiceError(null);
-    unlockSpeechSynthesis();
+    unlockAudioAndSpeech();
     resetStreamingSpeech();
     stopSpeaking();
     setSpeaking(false);
@@ -663,6 +637,9 @@ export function AgentOverlay({
 
   const handleThumbsUp = (msgId: string) => {
     recordPositiveFeedback();
+    if (config.autoSpeak && !config.ttsMuted && config.reactionClipsEnabled && config.voiceProvider === 'hybrid') {
+      void playReactionClip(config.preset, 'praise', config.voiceVolume);
+    }
     setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, feedback: 'up' } : m)));
   };
 
@@ -806,7 +783,7 @@ export function AgentOverlay({
                     resetStreamingSpeech();
                     stopSpeaking();
                   } else {
-                    unlockSpeechSynthesis();
+                    unlockAudioAndSpeech();
                   }
                   onUpdateConfig((prev) => ({ ...prev, ttsMuted: next }));
                 }}
@@ -869,20 +846,7 @@ export function AgentOverlay({
                         : 'bg-white/[0.05] border border-white/10 text-amber-50/95 rounded-bl-sm'
                     }`}
                   >
-                    <div>
-                      {parseAlyaSegments(msg.text).map((seg, idx) =>
-                        seg.kind === 'jp' ? (
-                          <span
-                            key={`jp-${idx}`}
-                            className="inline-flex items-center px-1.5 py-0.5 mx-0.5 rounded-md bg-rose-500/15 border border-rose-400/35 text-rose-700 dark:text-rose-200 font-semibold text-[11px] align-baseline"
-                          >
-                            {seg.text}
-                          </span>
-                        ) : (
-                          <span key={`ru-${idx}`}>{seg.text}</span>
-                        ),
-                      )}
-                    </div>
+                    <div>{msg.text.replace(/\[jp:\s*[^\]]+\]\s*/gi, '')}</div>
 
                     {msg.detailMarkdown && (
                       <DetailCalculationCard text={msg.detailMarkdown} />
@@ -901,14 +865,23 @@ export function AgentOverlay({
                         <button
                           type="button"
                           onClick={() => {
-                            unlockSpeechSynthesis();
-                            speakReply(msg.spokenSummary || msg.text, true);
+                            unlockAudioAndSpeech();
+                            const replay = blockedReplays[msg.id];
+                            if (replay) {
+                              replay();
+                            } else {
+                              speakReply(msg.spokenSummary || msg.text, true, msg.id);
+                            }
                           }}
                           title="Озвучить этот ответ"
-                          className="text-amber-200/65 hover:text-emerald-300 inline-flex items-center gap-1 cursor-pointer"
+                          className={`inline-flex items-center gap-1 cursor-pointer ${
+                            blockedReplays[msg.id]
+                              ? 'px-2 py-0.5 rounded-md border border-amber-400/60 bg-amber-500/20 text-amber-200 font-semibold'
+                              : 'text-amber-200/65 hover:text-emerald-300'
+                          }`}
                         >
                           <Volume2 size={11} aria-hidden="true" />
-                          Озвучить
+                          {blockedReplays[msg.id] ? 'Нажмите, чтобы воспроизвести ответ' : 'Озвучить'}
                         </button>
 
                         {showFeedback && (

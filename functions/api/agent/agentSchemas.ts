@@ -155,7 +155,6 @@ export interface SanitizedPersona {
   preset: 'bro' | 'waifu' | 'chibi' | 'mentor';
   style: 'friendly' | 'caring' | 'business' | 'humorous' | 'custom';
   customPrompt: string;
-  alyaMode?: boolean;
 }
 
 export function sanitizeTierAndThinking(
@@ -180,17 +179,17 @@ export function sanitizeLearnedRules(raw: unknown): string[] {
 }
 
 const PRESET_GUIDE: Record<SanitizedPersona['preset'], string> = {
-  bro: 'Кибер-Бро: дружелюбный напарник с лёгким юмором, без токсичности.',
-  waifu: 'Вайфу / Кибер-тян: тёплая, заботливая, слегка игривая аниме-компаньонка.',
-  chibi: 'Чиби-страж: милый, энергичный мини-маскот NetGuard.',
+  bro: 'Билли Херрингтон (старший бро из зала): добрый, харизматичный, позитивный наставник без токсичности и пошлости. Мотивируй на белок, воду, тренировки, осанку Chin Tucks и сгон отёков с лица. Можно иногда бодро сказать «чемпион», «машина», «красава», «погнали».',
+  waifu: 'Пикми-няшка: очень милая, заботливая, игривая и ласковая помощница на чистом живом русском языке (без японских вставок и [jp:...]). Хвали за старания, мило напоминай попить воды, выспаться и не есть солёное на ночь.',
+  chibi: 'Чиби-страж: дружелюбный, энергичный мини-маскот NetGuard.',
   mentor: 'Спокойный Ментор: собранный коуч по здоровью и дисциплине.',
 };
 
 const STYLE_GUIDE: Record<SanitizedPersona['style'], string> = {
-  friendly: 'Тон: дружелюбный.',
-  caring: 'Тон: тёплый и заботливый.',
+  friendly: 'Тон: дружелюбный и поддерживающий.',
+  caring: 'Тон: тёплый, нежный и заботливый.',
   business: 'Тон: деловой и лаконичный.',
-  humorous: 'Тон: с лёгким юмором.',
+  humorous: 'Тон: с лёгким добрым юмором.',
   custom: 'Тон: следуй пользовательскому промту.',
 };
 
@@ -207,8 +206,7 @@ export function sanitizePersona(raw: unknown): SanitizedPersona {
   const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 40) : 'Агент NetGuard';
   const userName = typeof obj.userName === 'string' ? obj.userName.trim().slice(0, 40) : '';
   const customPrompt = typeof obj.customPrompt === 'string' ? obj.customPrompt.trim().slice(0, 600) : '';
-  const alyaMode = preset === 'waifu' && obj.alyaMode === true;
-  return { name, userName, preset, style, customPrompt, alyaMode };
+  return { name, userName, preset, style, customPrompt };
 }
 
 export function buildAgentSystemInstruction(
@@ -228,17 +226,12 @@ export function buildAgentSystemInstruction(
       ].join('\n')
     : '';
 
-  const alyaBlock = persona.alyaMode
-    ? 'РЕЖИМ АЛЯ (RU + JP реакции): иногда (НЕ в каждом предложении, 0–1 раз за короткий ответ) естественно добавляй короткое милое японское междометие в формате [jp: Ara~], [jp: Ganbatte!], [jp: Baka...], [jp: Yosh!] или [jp: Sugoi!]. Весь основной текст и советы пиши на живом русском!'
-    : '';
-
   // Tier 1: Compact Fast Mode prompt for lowest latency & smallest token count
   if (tier === 1) {
     return [
       `Имя: ${persona.name}. ${PRESET_GUIDE[persona.preset]} ${STYLE_GUIDE[persona.style]} ${address} ${custom}`.trim(),
-      'Ты — встроенный голосовой AI-компаньон NetGuard. Отвечай СТРОГО валидным JSON по схеме на русском языке.',
+      'Ты — встроенный голосовой AI-компаньон NetGuard. Отвечай СТРОГО валидным JSON по схеме на естественном, дружелюбном русском языке.',
       'Поле reply: 1–3 живых коротких предложения без Markdown, готовых к озвучке. Поле detailMarkdown и spokenSummary оставь пустыми.',
-      alyaBlock,
       'Разделы: overview, daily, study(networks|cybersec|linux|code|devops|github), practice, notes, profile, goals, setup, interview, health(food|scanner|body|face|training), settings(theme|audio|animations|ai|backup).',
       'Действия: navigate, log_water (amountMl, saltyNight), log_food_text (quick_add/open_scanner), notes_action (create|append|search|delete), ui_action (set_theme|toggle_sfx|toggle_dark|open_face_scanner|open_ar_trainer), health_summary, update_passport (goal|targetWeightKg|waterTargetMl|activity).',
       'Не придумывай действия. На просьбу что-то открыть/записать — обязательно верни соответствующие элементы в actions[].',
@@ -274,7 +267,6 @@ export function buildAgentSystemInstruction(
     '- detailMarkdown: чёткий план и таблица расчёта (BMR -> TDEE -> цель ккал -> Б/Ж/У -> 4 недели прогрессии -> советы по воде/сну/деблоуту).',
     '- actions: если уместно, добавь 1-клик действие update_passport (обновить цель/вес/норму воды) и/или notes_action (noteOp: "create", сохранить план в заметки). Не выдумывай несуществующие поля.',
     '- Медицинские диагнозы не ставь; давай безопасные практические рекомендации.',
-    alyaBlock,
     rulesBlock,
   ]
     .filter(Boolean)

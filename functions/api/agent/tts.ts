@@ -1,78 +1,39 @@
 /**
- * Cloudflare Worker endpoint: POST /api/agent/tts
- * Real server-side Text-to-Speech fallback using Gemini 3.8 Flash Lite TTS (v1beta).
- * Returns a complete WAV clip (audio/wav, 24kHz mono 16-bit) as base64.
+ * Server-side cloud Voice API proxy (Fish Audio & ElevenLabs).
+ * - API keys stay exclusively in server env vars (FISH_AUDIO_API_KEY, ELEVENLABS_API_KEY).
+ * - Strict allowlisted HTTPS endpoints (no arbitrary user-supplied URLs).
+ * - Strict 2.5s AbortController timeout so the UI never hangs.
  */
-import { GoogleGenAI } from '@google/genai';
-import { extractGeminiError } from '../health/auditSchemas.ts';
-import { synthesizeEdgeNeural } from './edgeTts.ts';
 
-export const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
-export const MAX_TTS_CHARS = 500;
-
-interface WorkerEnv {
-  GEMINI_API_KEY?: string;
+export interface CloudTtsEnv {
+  FISH_AUDIO_API_KEY?: string;
+  ELEVENLABS_API_KEY?: string;
 }
 
-export interface AgentTtsRequestPayload {
+export type CloudTtsProvider = 'fish_audio' | 'elevenlabs';
+
+export interface CloudTtsPayload {
   text?: unknown;
-  gender?: unknown;
-  preset?: unknown;
-  provider?: unknown; // 'auto' | 'edge_neural' | 'gemini_tts'
-  pitchPct?: unknown;
-  ratePct?: unknown;
-  lang?: unknown; // 'ru-RU' | 'ja-JP'
+  provider?: unknown;
+  voiceId?: unknown;
 }
 
-export function sanitizeTtsText(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  return raw
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`([^`]*)`/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/https?:\/\/\S+/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/[*_#~>|\\]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, MAX_TTS_CHARS);
-}
+const CLOUD_TIMEOUT_MS = 2500;
+const MAX_TTS_TEXT_LEN = 480;
+const VOICE_ID_RE = /^[a-zA-Z0-9_-]{6,80}$/;
 
-export function pickGeminiTtsVoice(gender: unknown, preset: unknown): {
-  voice: 'Puck' | 'Charon' | 'Kore' | 'Zephyr' | 'Fenrir';
-  style: string;
-} {
-  const isMale = gender === 'male';
-  if (isMale) {
-    if (preset === 'mentor') {
-      return { voice: 'Charon', style: 'Calm, confident, clear Russian male coach voice' };
-    }
-    return { voice: 'Puck', style: 'Friendly, natural, warm Russian male companion voice' };
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
-  if (preset === 'chibi') {
-    return { voice: 'Zephyr', style: 'Bright, cheerful, friendly Russian female voice' };
-  }
-  return { voice: 'Kore', style: 'Warm, caring, natural Russian female companion voice' };
+  return btoa(binary);
 }
 
-let cachedKey = '';
-let cachedAudioAi: GoogleGenAI | null = null;
-
-function getWorkerAudioAi(apiKey: string): GoogleGenAI {
-  if (cachedAudioAi && cachedKey === apiKey) return cachedAudioAi;
-  cachedKey = apiKey;
-  cachedAudioAi = new GoogleGenAI({
-    apiKey,
-    apiVersion: 'v1beta',
-    httpOptions: {
-      headers: { 'User-Agent': 'aistudio-build' },
-    },
-  });
-  return cachedAudioAi;
-}
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
+function jsonResponse(body: Record<string, unknown>, status: number): Response {
+  return new Response(JSON.stringify(body), {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
@@ -81,127 +42,138 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
-export async function onRequestPost(context: {
-  request: Request;
-  env: WorkerEnv;
-}): Promise<Response> {
-  let body: AgentTtsRequestPayload = {};
-  try {
-    body = (await context.request.json()) as AgentTtsRequestPayload;
-  } catch {
-    return jsonResponse({ error: 'Некорректное JSON-тело запроса.' }, 400);
-  }
+export function getCloudTtsStatus(env: CloudTtsEnv): {
+  fishAudioConfigured: boolean;
+  elevenlabsConfigured: boolean;
+} {
+  return {
+    fishAudioConfigured: Boolean(env.FISH_AUDIO_API_KEY?.trim()),
+    elevenlabsConfigured: Boolean(env.ELEVENLABS_API_KEY?.trim()),
+  };
+}
 
-  const text = sanitizeTtsText(body.text);
+export async function handleCloudTtsStatusRequest(env: CloudTtsEnv): Promise<Response> {
+  return jsonResponse(getCloudTtsStatus(env), 200);
+}
+
+export async function handleCloudTtsSynthesize(
+  rawBody: unknown,
+  env: CloudTtsEnv,
+): Promise<Response> {
+  const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as CloudTtsPayload;
+  const text = typeof body.text === 'string' ? body.text.replace(/\s+/g, ' ').trim().slice(0, MAX_TTS_TEXT_LEN) : '';
   if (!text) {
-    return jsonResponse({ error: 'Передайте непустой текст для озвучки.' }, 400);
+    return jsonResponse({ error: 'Передайте непустой текст для озвучки.', code: 'EMPTY_TEXT' }, 400);
   }
 
-  const provider =
-    body.provider === 'edge_neural' || body.provider === 'gemini_tts' ? body.provider : 'auto';
-  const lang: 'ru-RU' | 'ja-JP' = body.lang === 'ja-JP' ? 'ja-JP' : 'ru-RU';
-
-  // Fast optional Microsoft Edge Neural (`ru-RU-SvetlanaNeural` / `ja-JP-NanamiNeural`) attempt
-  let edgeErrorMsg: string | null = null;
-  if (provider === 'edge_neural') {
-    try {
-      const edgeRes = await synthesizeEdgeNeural({
-        text,
-        gender: body.gender,
-        pitchPct: body.pitchPct,
-        ratePct: body.ratePct,
-        lang,
-      });
-      return jsonResponse({
-        audioBase64: edgeRes.audioBase64,
-        mimeType: edgeRes.mimeType,
-        model: 'edge-neural',
-        provider: 'edge_neural',
-        voice: edgeRes.voice,
-        durationMs: edgeRes.durationMs,
-      });
-    } catch (err: unknown) {
-      edgeErrorMsg = err instanceof Error ? err.message : 'Edge Neural недоступен.';
-      return jsonResponse(
-        {
-          error: edgeErrorMsg,
-          code: 'EDGE_UNAVAILABLE',
-          edgeFailed: true,
-        },
-        503,
-      );
-    }
+  const provider: CloudTtsProvider | null =
+    body.provider === 'fish_audio' || body.provider === 'elevenlabs' ? body.provider : null;
+  if (!provider) {
+    return jsonResponse({ error: 'Неподдерживаемый облачный провайдер озвучки.', code: 'INVALID_PROVIDER' }, 400);
   }
 
-  const apiKey = context.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  const voiceId = typeof body.voiceId === 'string' ? body.voiceId.trim() : '';
+  if (!VOICE_ID_RE.test(voiceId)) {
     return jsonResponse(
-      {
-        error: edgeErrorMsg || 'Серверный TTS недоступен: переменная GEMINI_API_KEY не задана на сервере.',
-        code: 'NO_API_KEY',
-      },
-      503,
+      { error: 'Не указан или некорректен Voice ID персонажа (6–80 символов: буквы, цифры, - и _).', code: 'INVALID_VOICE_ID' },
+      400,
     );
   }
 
-  const { voice, style } = pickGeminiTtsVoice(body.gender, body.preset);
   const startedAt = Date.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), CLOUD_TIMEOUT_MS);
 
   try {
-    const audioAi = getWorkerAudioAi(apiKey);
-    const interaction = await audioAi.interactions.create({
-      model: TTS_MODEL,
-      input: [
-        {
-          type: 'text',
-          text,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style,
-            },
-          ],
+    let upstream: Response;
+    if (provider === 'fish_audio') {
+      const apiKey = env.FISH_AUDIO_API_KEY?.trim();
+      if (!apiKey) {
+        return jsonResponse(
+          { error: 'На сервере не задан FISH_AUDIO_API_KEY.', code: 'NO_API_KEY' },
+          503,
+        );
+      }
+      upstream = await fetch('https://api.fish.audio/v1/tts', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
         },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [
-          {
-            language: lang,
-            voice,
-          },
-        ],
-      },
-      store: false,
-    });
+        body: JSON.stringify({
+          text,
+          reference_id: voiceId,
+          format: 'mp3',
+        }),
+        redirect: 'error',
+        signal: ctrl.signal,
+      });
+    } else {
+      const apiKey = env.ELEVENLABS_API_KEY?.trim();
+      if (!apiKey) {
+        return jsonResponse(
+          { error: 'На сервере не задан ELEVENLABS_API_KEY.', code: 'NO_API_KEY' },
+          503,
+        );
+      }
+      upstream = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
+        method: 'POST',
+        headers: {
+          'xi-api-key': apiKey,
+          'Content-Type': 'application/json',
+          Accept: 'audio/mpeg',
+        },
+        body: JSON.stringify({
+          text,
+          model_id: 'eleven_multilingual_v2',
+        }),
+        redirect: 'error',
+        signal: ctrl.signal,
+      });
+    }
 
-    const audio = interaction.output_audio;
-    if (!audio?.data) {
+    if (!upstream.ok) {
+      const errDetail = (await upstream.text().catch(() => '')).slice(0, 180);
       return jsonResponse(
         {
-          error: 'Модель озвучки не вернула аудиоданные.',
-          code: 'EMPTY_AUDIO',
+          error: `Облачный TTS (${provider}) вернул HTTP ${upstream.status}${errDetail ? `: ${errDetail}` : ''}`,
+          code: 'UPSTREAM_ERROR',
         },
         502,
       );
     }
 
-    return jsonResponse({
-      audioBase64: audio.data,
-      mimeType: audio.mime_type || 'audio/wav',
-      model: TTS_MODEL,
-      provider: 'gemini_tts',
-      voice,
-      durationMs: Date.now() - startedAt,
-    });
-  } catch (err: unknown) {
-    const info = extractGeminiError(err);
+    const buf = await upstream.arrayBuffer();
+    if (buf.byteLength === 0) {
+      return jsonResponse({ error: 'Облачный TTS вернул пустой аудиофайл.', code: 'EMPTY_AUDIO' }, 502);
+    }
+    if (buf.byteLength > 4 * 1024 * 1024) {
+      return jsonResponse({ error: 'Аудиоответ слишком большой.', code: 'AUDIO_TOO_LARGE' }, 502);
+    }
+
     return jsonResponse(
       {
-        error: info.message,
-        code: info.code || 'TTS_ERROR',
+        audioBase64: arrayBufferToBase64(buf),
+        mimeType: 'audio/mpeg',
+        provider,
+        durationMs: Date.now() - startedAt,
       },
-      info.status,
+      200,
     );
+  } catch (err: unknown) {
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    return jsonResponse(
+      {
+        error: isTimeout
+          ? `Облачный TTS (${provider}) не ответил за 2.5 с.`
+          : err instanceof Error
+            ? err.message
+            : 'Ошибка связи с облачным TTS.',
+        code: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+      },
+      isTimeout ? 504 : 502,
+    );
+  } finally {
+    clearTimeout(timer);
   }
 }

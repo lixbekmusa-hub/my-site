@@ -56,8 +56,12 @@ import {
   executeAgentAction,
   type AgentActionHandlers,
 } from './agent/siteActions';
-import { speakText, unlockSpeechSynthesis } from './agent/speechService';
-import { resolveVoicePackIdForPreset } from './agent/agentConfig';
+import {
+  cleanupLegacyVoiceCaches,
+  playReactionClip,
+  speakText,
+  unlockAudioAndSpeech,
+} from './agent/speechService';
 import { AgentOverlay } from './components/agent/AgentOverlay';
 import { ChibiCompanion } from './components/agent/ChibiCompanion';
 
@@ -141,6 +145,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    cleanupLegacyVoiceCaches();
     void ensureHealthFolders().catch(() => {
       // IndexedDB may be unavailable in restricted contexts.
     });
@@ -151,22 +156,23 @@ export default function App() {
     setProactiveTip(tip);
     setAgentMood(tip.mood);
     if (agentConfig.proactiveSpeak && !agentConfig.ttsMuted) {
-      const pid = resolveVoicePackIdForPreset(agentConfig, agentConfig.preset);
+      if (agentConfig.reactionClipsEnabled && agentConfig.voiceProvider === 'hybrid') {
+        void playReactionClip(agentConfig.preset, 'tip', agentConfig.voiceVolume);
+      }
+      const cloudVoiceId =
+        agentConfig.preset === 'bro'
+          ? agentConfig.billyVoiceId
+          : agentConfig.preset === 'waifu'
+            ? agentConfig.pickmeVoiceId
+            : '';
       speakText(tip.text, {
         gender: agentConfig.voiceGender,
-        preset: agentConfig.preset,
+        provider: agentConfig.voiceProvider,
+        cloudVoiceId: cloudVoiceId || undefined,
         voiceUri: agentConfig.voiceUri,
         pitch: agentConfig.voicePitch,
         rate: agentConfig.voiceRate,
         volume: agentConfig.voiceVolume,
-        engine: agentConfig.ttsEngine,
-        voicePackId: pid || undefined,
-        audioPackMode: agentConfig.audioPackMode,
-        externalTtsUrl: agentConfig.externalTtsUrl,
-        onnxSpeakerId: pid ? (agentConfig.onnxSpeakerIds?.[pid] ?? 0) : 0,
-        animeTuner: agentConfig.animeTuner,
-        alyaMode: agentConfig.preset === 'waifu' && agentConfig.alyaMode,
-        reactionCategory: agentConfig.ttsEngine === 'zip_audiopack' ? 'proactive' : undefined,
       });
     }
   }, [agentConfig]);
@@ -757,8 +763,9 @@ export default function App() {
           holdToAiEnabled={agentConfig.holdToAiEnabled}
           holdDurationMs={agentConfig.holdDurationMs}
           onHoldStartSfx={() => playSound('click')}
+          onUserGestureUnlock={unlockAudioAndSpeech}
           onHoldToAi={() => {
-            unlockSpeechSynthesis();
+            unlockAudioAndSpeech();
             setProactiveTip(null);
             setAgentOpen(true);
             if (agentConfig.autoListenOnHold) {
@@ -774,6 +781,7 @@ export default function App() {
           proactiveTip={proactiveTip}
           agentOpen={agentOpen}
           onOpenAgent={() => {
+            unlockAudioAndSpeech();
             setProactiveTip(null);
             setAgentOpen(true);
           }}

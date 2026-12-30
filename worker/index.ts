@@ -8,7 +8,10 @@ import { onRequestGet as handleHealthStatus } from '../functions/api/health/stat
 import { onRequestPost as handleFaceAudit } from '../functions/api/health/face-audit.ts';
 import { onRequestPost as handleFoodScan } from '../functions/api/health/food-scan.ts';
 import { onRequestPost as handleAgentChat } from '../functions/api/agent/chat.ts';
-import { onRequestPost as handleAgentTts } from '../functions/api/agent/tts.ts';
+import {
+  handleCloudTtsStatusRequest,
+  handleCloudTtsSynthesize,
+} from '../functions/api/agent/tts.ts';
 import { onRequestGet as handleAiStatus } from '../functions/api/ai/status.ts';
 import { onRequestPost as handleAiPing } from '../functions/api/ai/ping.ts';
 
@@ -22,6 +25,8 @@ export interface WorkerEnv {
   OPENAI_API_KEY?: string;
   DEEPSEEK_API_KEY?: string;
   GROQ_API_KEY?: string;
+  FISH_AUDIO_API_KEY?: string;
+  ELEVENLABS_API_KEY?: string;
 }
 
 function jsonError(error: string, status: number, allow?: string): Response {
@@ -64,9 +69,15 @@ export default {
       return handleAgentChat({ request, env });
     }
 
+    if (pathname === '/api/agent/tts/status') {
+      if (method !== 'GET') return jsonError('Method Not Allowed', 405, 'GET');
+      return handleCloudTtsStatusRequest(env);
+    }
+
     if (pathname === '/api/agent/tts') {
       if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
-      return handleAgentTts({ request, env });
+      const body = await request.json().catch(() => null);
+      return handleCloudTtsSynthesize(body, env);
     }
 
     if (pathname === '/api/ai/status') {

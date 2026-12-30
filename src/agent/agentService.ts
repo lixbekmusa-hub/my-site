@@ -134,7 +134,6 @@ export async function sendAgentMessage(input: {
           preset: input.config.preset,
           style: input.config.commStyle,
           customPrompt: input.config.customPrompt,
-          alyaMode: input.config.preset === 'waifu' && input.config.alyaMode,
         },
         siteContext: input.siteContext,
       }),
