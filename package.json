@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "packageManager": "<npm@12.2.3>",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "tsx server.ts",
@@ -41,5 +42,6 @@
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "wrangler": "^4.177.0"
-  }
+  },
+  "packageManager": "npm@12.2.3"
 }
