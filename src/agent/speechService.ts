@@ -3,7 +3,7 @@
  * - Singleton AudioContext with synchronous gesture unlock (no silent-space utterance stalls)
  * - Hardened window.speechSynthesis: queue reset, GC guard Set, 1500ms watchdog + 1 auto-retry
  * - Instant reaction clip playback (<10ms from decoded AudioBuffer cache)
- * - Optional cloud Voice API proxy (Fish Audio / ElevenLabs) with 2.5s timeout + 2-min circuit breaker
+ * - Cloud Voice API proxy (Gemini HD TTS 20s / Fish Audio & ElevenLabs 4s) with AudioContext-first playback, LRU cache, and per-provider circuit breaker
  * - Full STT release (recognition.abort + MediaStream track stop + 150ms cooldown)
  * - Step-by-step Russian diagnostic trace for self-testing
  */
@@ -55,8 +55,6 @@ export interface RecognitionHandle {
 
 const MAX_CHUNK_CHARS = 160;
 const WATCHDOG_TIMEOUT_MS = 1500;
-const CLOUD_TIMEOUT_MS = 2500;
-const CLOUD_COOLDOWN_MS = 2 * 60_000;
 const STT_RELEASE_COOLDOWN_MS = 150;
 
 const activeUtterances = new Set<SpeechSynthesisUtterance>();
@@ -76,8 +74,36 @@ let activeRecognition: { abort?: () => void; stop?: () => void } | null = null;
 let activeMediaStream: MediaStream | null = null;
 let lastSttStoppedAt = 0;
 
-let cloudCircuitOpenUntil = 0;
-let lastCloudError: string | null = null;
+type CloudProvider = 'gemini_tts' | 'fish_audio' | 'elevenlabs';
+
+const CLOUD_CACHE_LIMIT = 20;
+const GEMINI_TIMEOUT_MS = 20_000;
+const EXTERNAL_CLOUD_TIMEOUT_MS = 4_000;
+const CLOUD_ERROR_COOLDOWN_MS = 30_000;
+
+const cloudBreakers = new Map<CloudProvider, { openUntil: number; lastError: string }>();
+const cloudAudioCache = new Map<string, ArrayBuffer>();
+
+function getCloudCacheKey(provider: CloudProvider, voiceId: string, preset: string, gender: string, text: string): string {
+  return `${provider}|${voiceId}|${preset}|${gender}|${text}`;
+}
+
+function setCloudCache(key: string, buf: ArrayBuffer): void {
+  if (buf.byteLength > 1024 * 1024) return;
+  if (cloudAudioCache.size >= CLOUD_CACHE_LIMIT) {
+    const oldest = cloudAudioCache.keys().next().value;
+    if (oldest !== undefined) cloudAudioCache.delete(oldest);
+  }
+  cloudAudioCache.set(key, buf.slice(0));
+}
+
+function recordCloudFailure(provider: CloudProvider, error: string, cooldownMs = CLOUD_ERROR_COOLDOWN_MS): void {
+  cloudBreakers.set(provider, { openUntil: Date.now() + cooldownMs, lastError: error });
+}
+
+function clearCloudFailure(provider: CloudProvider): void {
+  cloudBreakers.delete(provider);
+}
 
 let currentStatus: VoiceStatus = {
   speaking: false,
@@ -486,21 +512,168 @@ export async function fetchCloudTtsStatus(): Promise<CloudTtsStatus> {
   }
 }
 
+async function playAudioBufferViaContext(
+  rawBytes: ArrayBuffer,
+  provider: CloudProvider,
+  volume: number,
+  token: number,
+  opts: SpeakOptions,
+): Promise<boolean> {
+  const ctx = getSharedAudioContext();
+  if (!ctx) return false;
+  try {
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    const decoded = await ctx.decodeAudioData(rawBytes.slice(0));
+    if (token !== currentSpeakToken) return true;
+    if (currentAudioSource) {
+      try {
+        currentAudioSource.onended = null;
+        currentAudioSource.stop();
+        currentAudioSource.disconnect();
+      } catch {
+        // Ignore
+      }
+      currentAudioSource = null;
+    }
+    const src = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    gain.gain.value = Math.max(0.05, Math.min(1, volume));
+    src.buffer = decoded;
+    src.connect(gain);
+    gain.connect(ctx.destination);
+    currentAudioSource = src;
+    src.onended = () => {
+      if (currentAudioSource === src) currentAudioSource = null;
+      if (token !== currentSpeakToken) return;
+      updateStatus({ speaking: false, engine: 'none', phase: 'done' }, `onend (${provider})`);
+      opts.onEnd?.();
+    };
+    autoplayUnlocked = true;
+    updateStatus(
+      {
+        speaking: true,
+        engine: 'cloud',
+        phase: 'playing',
+        lastError: null,
+        lastErrorCode: null,
+        selectedVoiceName: provider === 'gemini_tts' ? 'Gemini HD TTS' : provider,
+      },
+      `onstart (${provider}, AudioContext)`,
+    );
+    src.start(0);
+    opts.onStart?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function playAudioBytes(
+  rawBytes: ArrayBuffer,
+  mimeType: string,
+  provider: CloudProvider,
+  volume: number,
+  token: number,
+  opts: SpeakOptions,
+  replay: () => void,
+): Promise<{ played: boolean; blocked: boolean; error: string | null }> {
+  // Primary path: unlocked singleton AudioContext (reliable in Firefox/Zen/Safari/mobile after async fetch!)
+  const playedViaCtx = await playAudioBufferViaContext(rawBytes, provider, volume, token, opts);
+  if (playedViaCtx) {
+    return { played: true, blocked: false, error: null };
+  }
+  if (token !== currentSpeakToken) return { played: true, blocked: false, error: null };
+
+  // Fallback path: HTMLAudioElement
+  const blob = new Blob([rawBytes], { type: mimeType.startsWith('audio/') ? mimeType : 'audio/wav' });
+  const url = URL.createObjectURL(blob);
+  currentCloudObjectUrl = url;
+  const audio = new Audio(url);
+  audio.volume = Math.max(0.05, Math.min(1, volume));
+  currentCloudAudio = audio;
+
+  audio.onplay = () => {
+    if (token !== currentSpeakToken) return;
+    autoplayUnlocked = true;
+    updateStatus(
+      { speaking: true, engine: 'cloud', phase: 'playing', lastError: null, lastErrorCode: null, selectedVoiceName: provider },
+      `onstart (${provider})`,
+    );
+    opts.onStart?.();
+  };
+  audio.onended = () => {
+    if (currentCloudObjectUrl === url) {
+      URL.revokeObjectURL(url);
+      currentCloudObjectUrl = null;
+    }
+    if (currentCloudAudio === audio) currentCloudAudio = null;
+    if (token !== currentSpeakToken) return;
+    updateStatus({ speaking: false, engine: 'none', phase: 'done' }, `onend (${provider})`);
+    opts.onEnd?.();
+  };
+  audio.onerror = () => {
+    if (currentCloudObjectUrl === url) {
+      URL.revokeObjectURL(url);
+      currentCloudObjectUrl = null;
+    }
+    if (currentCloudAudio === audio) currentCloudAudio = null;
+  };
+
+  try {
+    await audio.play();
+    return { played: true, blocked: false, error: null };
+  } catch (playErr: unknown) {
+    const isBlocked = playErr instanceof Error && playErr.name === 'NotAllowedError';
+    if (currentCloudObjectUrl === url) {
+      URL.revokeObjectURL(url);
+      currentCloudObjectUrl = null;
+    }
+    currentCloudAudio = null;
+    if (isBlocked) {
+      const msg = 'Браузер заблокировал автовоспроизведение (NotAllowedError). Нажмите кнопку воспроизведения.';
+      updateStatus({ speaking: false, engine: 'none', phase: 'blocked', lastError: msg, lastErrorCode: 'NotAllowedError' }, msg);
+      opts.onBlocked?.(replay, msg);
+      return { played: false, blocked: true, error: msg };
+    }
+    return { played: false, blocked: false, error: playErr instanceof Error ? playErr.message : 'ошибка play()' };
+  }
+}
+
 async function tryCloudTts(
-  provider: 'gemini_tts' | 'fish_audio' | 'elevenlabs',
+  provider: CloudProvider,
   voiceId: string,
   text: string,
   volume: number,
   token: number,
   opts: SpeakOptions,
   replay: () => void,
+  bypassBreaker = false,
 ): Promise<{ played: boolean; blocked: boolean; error: string | null }> {
-  if (Date.now() < cloudCircuitOpenUntil) {
-    return { played: false, blocked: false, error: lastCloudError || 'облачный голос на паузе (circuit breaker)' };
+  const cacheKey = getCloudCacheKey(provider, voiceId, opts.preset ?? '', opts.gender ?? '', text);
+  const cachedBytes = cloudAudioCache.get(cacheKey);
+  if (cachedBytes) {
+    const res = await playAudioBytes(
+      cachedBytes,
+      provider === 'gemini_tts' ? 'audio/wav' : 'audio/mpeg',
+      provider,
+      volume,
+      token,
+      opts,
+      replay,
+    );
+    if (res.played || res.blocked) return res;
+  }
+
+  const breaker = cloudBreakers.get(provider);
+  if (!bypassBreaker && breaker && Date.now() < breaker.openUntil) {
+    return { played: false, blocked: false, error: breaker.lastError || `${provider} временно на паузе` };
   }
 
   const controller = new AbortController();
-  const timeoutMs = provider === 'gemini_tts' ? 10000 : CLOUD_TIMEOUT_MS;
+  const timeoutMs = provider === 'gemini_tts' ? GEMINI_TIMEOUT_MS : EXTERNAL_CLOUD_TIMEOUT_MS;
+  const timeoutSec = Math.round(timeoutMs / 1000);
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
   updateStatus(
@@ -535,75 +708,27 @@ async function tryCloudTts(
       } catch {
         // Ignore non-JSON error
       }
-      cloudCircuitOpenUntil = Date.now() + CLOUD_COOLDOWN_MS;
-      lastCloudError = msg;
+      recordCloudFailure(provider, msg, res.status === 503 ? 15_000 : CLOUD_ERROR_COOLDOWN_MS);
       return { played: false, blocked: false, error: msg };
     }
 
-    const blob = await res.blob();
+    const mimeType = res.headers.get('content-type') || (provider === 'gemini_tts' ? 'audio/wav' : 'audio/mpeg');
+    const rawBytes = await res.arrayBuffer();
     if (token !== currentSpeakToken) return { played: true, blocked: false, error: null };
-    if (blob.size === 0) {
-      cloudCircuitOpenUntil = Date.now() + CLOUD_COOLDOWN_MS;
+    if (rawBytes.byteLength === 0) {
+      recordCloudFailure(provider, 'пустое аудио');
       return { played: false, blocked: false, error: 'пустое аудио' };
     }
 
-    const url = URL.createObjectURL(blob);
-    currentCloudObjectUrl = url;
-    const audio = new Audio(url);
-    audio.volume = Math.max(0.05, Math.min(1, volume));
-    currentCloudAudio = audio;
-
-    audio.onplay = () => {
-      if (token !== currentSpeakToken) return;
-      autoplayUnlocked = true;
-      updateStatus(
-        { speaking: true, engine: 'cloud', phase: 'playing', lastError: null, lastErrorCode: null, selectedVoiceName: provider },
-        `onstart (${provider})`,
-      );
-      opts.onStart?.();
-    };
-    audio.onended = () => {
-      if (currentCloudObjectUrl === url) {
-        URL.revokeObjectURL(url);
-        currentCloudObjectUrl = null;
-      }
-      if (currentCloudAudio === audio) currentCloudAudio = null;
-      if (token !== currentSpeakToken) return;
-      updateStatus({ speaking: false, engine: 'none', phase: 'done' }, `onend (${provider})`);
-      opts.onEnd?.();
-    };
-    audio.onerror = () => {
-      if (currentCloudObjectUrl === url) {
-        URL.revokeObjectURL(url);
-        currentCloudObjectUrl = null;
-      }
-      if (currentCloudAudio === audio) currentCloudAudio = null;
-    };
-
-    try {
-      await audio.play();
-      lastCloudError = null;
-      return { played: true, blocked: false, error: null };
-    } catch (playErr: unknown) {
-      const isBlocked = playErr instanceof Error && playErr.name === 'NotAllowedError';
-      if (currentCloudObjectUrl === url) {
-        URL.revokeObjectURL(url);
-        currentCloudObjectUrl = null;
-      }
-      currentCloudAudio = null;
-      if (isBlocked) {
-        const msg = 'Браузер заблокировал автовоспроизведение (NotAllowedError).';
-        updateStatus({ speaking: false, engine: 'none', phase: 'blocked', lastError: msg, lastErrorCode: 'NotAllowedError' }, msg);
-        opts.onBlocked?.(replay, msg);
-        return { played: false, blocked: true, error: msg };
-      }
-      return { played: false, blocked: false, error: playErr instanceof Error ? playErr.message : 'ошибка play()' };
-    }
+    clearCloudFailure(provider);
+    setCloudCache(cacheKey, rawBytes);
+    return playAudioBytes(rawBytes, mimeType, provider, volume, token, opts, replay);
   } catch (err: unknown) {
     const isAbort = err instanceof Error && err.name === 'AbortError';
-    const msg = isAbort ? 'таймаут облачного голоса (2.5с)' : 'сетевая ошибка облачного голоса';
-    cloudCircuitOpenUntil = Date.now() + CLOUD_COOLDOWN_MS;
-    lastCloudError = msg;
+    const msg = isAbort
+      ? `Таймаут облачного голоса (${timeoutSec}с)`
+      : `Сетевая ошибка облачного голоса (${provider})`;
+    recordCloudFailure(provider, msg, isAbort ? 10_000 : CLOUD_ERROR_COOLDOWN_MS);
     return { played: false, blocked: false, error: msg };
   } finally {
     window.clearTimeout(timer);
@@ -792,7 +917,7 @@ export async function speakText(opts: SpeakOptions): Promise<void> {
   const volume = opts.volume ?? 1;
 
   if (provider === 'gemini_tts') {
-    const geminiRes = await tryCloudTts('gemini_tts', '', cleanText, volume, token, opts, replay);
+    const geminiRes = await tryCloudTts('gemini_tts', '', cleanText, volume, token, opts, replay, true);
     if (geminiRes.played || geminiRes.blocked || token !== currentSpeakToken) return;
     if (getRussianVoices().length === 0) {
       const msg = geminiRes.error || 'Gemini HD TTS недоступен, а RU-голосов в браузере нет.';
@@ -805,7 +930,16 @@ export async function speakText(opts: SpeakOptions): Promise<void> {
   } else if (cloudVoiceId && (provider === 'fish_audio' || provider === 'elevenlabs' || provider === 'hybrid')) {
     const cloudProvider: 'fish_audio' | 'elevenlabs' =
       provider === 'elevenlabs' ? 'elevenlabs' : 'fish_audio';
-    const cloudRes = await tryCloudTts(cloudProvider, cloudVoiceId, cleanText, volume, token, opts, replay);
+    const cloudRes = await tryCloudTts(
+      cloudProvider,
+      cloudVoiceId,
+      cleanText,
+      volume,
+      token,
+      opts,
+      replay,
+      provider !== 'hybrid',
+    );
     if (cloudRes.played || cloudRes.blocked || token !== currentSpeakToken) return;
     if (provider !== 'hybrid' && cloudRes.error) {
       updateStatus({ lastError: `${cloudRes.error} → переключение на браузерный голос` }, 'fallback → Web Speech');
@@ -814,6 +948,20 @@ export async function speakText(opts: SpeakOptions): Promise<void> {
     // No OS RU voices (e.g. Firefox in preview iframe or Linux without speech-dispatcher) -> auto Gemini HD TTS
     const geminiRes = await tryCloudTts('gemini_tts', '', cleanText, volume, token, opts, replay);
     if (geminiRes.played || geminiRes.blocked || token !== currentSpeakToken) return;
+    const inIframe = (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+    const msg = inIframe
+      ? `${geminiRes.error || 'Серверный голос недоступен'}. Встроенный предпросмотр (iframe) ограничивает голоса Firefox — откройте сайт в отдельной вкладке или подключите GEMINI_API_KEY.`
+      : `${geminiRes.error || 'Серверный голос недоступен'}. RU-голосов в браузере нет — проверьте GEMINI_API_KEY или установите speech-dispatcher.`;
+    updateStatus({ speaking: false, engine: 'none', phase: 'error', lastError: msg, lastErrorCode: 'NO_VOICE_AVAILABLE' }, msg);
+    opts.onError?.(msg);
+    opts.onEnd?.();
+    return;
   }
 
   speakWithWebSpeech(cleanText, opts, token, replay, 1);
