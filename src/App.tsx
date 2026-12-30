@@ -56,8 +56,13 @@ import {
   executeAgentAction,
   type AgentActionHandlers,
 } from './agent/siteActions';
-import { speakText, unlockSpeechSynthesis } from './agent/speechService';
-import { resolveVoicePackIdForPreset } from './agent/agentConfig';
+import {
+  cleanupLegacyVoiceCaches,
+  playReactionClip,
+  speakText,
+  unlockAudioAndSpeech,
+} from './agent/speechService';
+import { resolveCloudVoiceIdForPreset } from './agent/agentConfig';
 import { AgentOverlay } from './components/agent/AgentOverlay';
 import { ChibiCompanion } from './components/agent/ChibiCompanion';
 
@@ -141,6 +146,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    cleanupLegacyVoiceCaches();
     void ensureHealthFolders().catch(() => {
       // IndexedDB may be unavailable in restricted contexts.
     });
@@ -151,20 +157,19 @@ export default function App() {
     setProactiveTip(tip);
     setAgentMood(tip.mood);
     if (agentConfig.proactiveSpeak && !agentConfig.ttsMuted) {
-      const pid = resolveVoicePackIdForPreset(agentConfig, agentConfig.preset);
-      speakText(tip.text, {
+      if (agentConfig.reactionClipsEnabled) {
+        void playReactionClip(agentConfig.preset, 'tip', agentConfig.voiceVolume);
+      }
+      void speakText({
+        text: tip.text,
         gender: agentConfig.voiceGender,
         preset: agentConfig.preset,
         voiceUri: agentConfig.voiceUri,
         pitch: agentConfig.voicePitch,
         rate: agentConfig.voiceRate,
         volume: agentConfig.voiceVolume,
-        engine: agentConfig.ttsEngine,
-        voicePackId: pid || undefined,
-        audioPackMode: agentConfig.audioPackMode,
-        externalTtsUrl: agentConfig.externalTtsUrl,
-        onnxSpeakerId: pid ? (agentConfig.onnxSpeakerIds?.[pid] ?? 0) : 0,
-        reactionCategory: agentConfig.ttsEngine === 'zip_audiopack' ? 'proactive' : undefined,
+        provider: agentConfig.voiceProvider,
+        cloudVoiceId: resolveCloudVoiceIdForPreset(agentConfig, agentConfig.preset),
       });
     }
   }, [agentConfig]);
@@ -662,6 +667,7 @@ export default function App() {
             agentConfig={agentConfig}
             onUpdateAgentConfig={handleUpdateAgentConfig}
             onOpenAgent={() => {
+              unlockAudioAndSpeech();
               setProactiveTip(null);
               setAgentOpen(true);
             }}
@@ -755,8 +761,9 @@ export default function App() {
           holdToAiEnabled={agentConfig.holdToAiEnabled}
           holdDurationMs={agentConfig.holdDurationMs}
           onHoldStartSfx={() => playSound('click')}
+          onUserGestureUnlock={unlockAudioAndSpeech}
           onHoldToAi={() => {
-            unlockSpeechSynthesis();
+            unlockAudioAndSpeech();
             setProactiveTip(null);
             setAgentOpen(true);
             if (agentConfig.autoListenOnHold) {
@@ -772,6 +779,7 @@ export default function App() {
           proactiveTip={proactiveTip}
           agentOpen={agentOpen}
           onOpenAgent={() => {
+            unlockAudioAndSpeech();
             setProactiveTip(null);
             setAgentOpen(true);
           }}

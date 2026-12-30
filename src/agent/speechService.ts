@@ -1,1828 +1,955 @@
 /**
- * Hardened Speech Service for NetGuard AI Companion:
- * - Fixes async getVoices() loading (voiceschanged + 150ms polling up to 3s)
- * - Fixes Autoplay blocking after async fetch (unlockSpeechSynthesis() in user gesture)
- * - Fixes Chrome GC bug (activeUtterances module-level Set)
- * - Fixes Chrome same-tick cancel()+speak() bug (cancel only if busy + 60ms delay + resume)
- * - Fixes Chrome >180 char hang (sentence-aware chunk queue)
- * - Fixes Android/iOS/Bluetooth STT <-> TTS audio-session conflict (stops active mic + 180ms wait)
- * - Smart Russian male/female picking + automatic pitch/rate adaptation on single-voice systems
- * - Real server-side Gemini TTS fallback (POST /api/agent/tts, audio/wav)
- * - Live real-time Voice Diagnostics stream for Settings UI
+ * Zero-lag speech & audio engine for NetGuard AI personas (Billy Herrington & Pick-Me-nyashka).
+ * - Singleton AudioContext with synchronous gesture unlock (no silent-space utterance stalls)
+ * - Hardened window.speechSynthesis: queue reset, GC guard Set, 1500ms watchdog + 1 auto-retry
+ * - Instant reaction clip playback (<10ms from decoded AudioBuffer cache)
+ * - Optional cloud Voice API proxy (Fish Audio / ElevenLabs) with 2.5s timeout + 2-min circuit breaker
+ * - Full STT release (recognition.abort + MediaStream track stop + 150ms cooldown)
+ * - Step-by-step Russian diagnostic trace for self-testing
  */
-import type { AgentAudioPackMode, AgentPresetId, AgentTtsEngine, AgentVoiceGender } from './agentConfig';
 import {
-  expandUnitsForSpeech,
-  isExternalEndpointTripped,
-  synthesizeWithExternalEndpoint,
-  synthesizeWithOnnxPack,
-  validateExternalTtsUrl,
-} from './onnxTtsEngine';
-import {
-  getVoicePackBlobUrl,
-  getVoicePackById,
-  hydrateVoicePacks,
-  type VoicePackRecord,
-  type VoiceReactionCategory,
-} from './voicePackDb';
+  getLastMigrationReport,
+  type AgentPresetId,
+  type AgentVoiceGender,
+  type AgentVoiceProvider,
+} from './agentConfig';
+import { getDecodedReactionBuffer, type ReactionClipSlot } from './reactionClipsDb';
 
-const MALE_HINTS = [
-  'male', 'aleksandr', 'alexander', 'dmitry', 'dmitri', 'pavel', 'maxim', 'maksim',
-  'yuri', 'yury', 'yuriy', 'boris', 'mikhail', 'sergey', 'sergei', 'ivan', 'artem',
-  'artyom', 'nikolay', 'igor', 'vladimir', 'zahar', 'zakhar', 'ermil', 'filipp',
-  'anton', 'mark', 'oleg', 'denis', 'viktor', 'victor', 'roman', 'andrey', 'andrei',
-  'evgeny', 'georgy', 'kirill', 'puck', 'charon', 'fenrir',
-  'дмитрий', 'павел', 'александр', 'максим', 'юрий', 'борис', 'сергей', 'михаил',
-  'иван', 'артём', 'артем', 'владимир', 'захар', 'антон', 'олег', 'денис', 'виктор',
-  'роман', 'андрей', 'кирилл', 'муж',
-];
-
-const FEMALE_HINTS = [
-  'female', 'svetlana', 'irina', 'milena', 'katya', 'ekaterina', 'anna', 'elena',
-  'natalia', 'natalya', 'daria', 'darya', 'dariya', 'olga', 'marina', 'maria', 'alina',
-  'alena', 'alyona', 'jane', 'oksana', 'tatyana', 'tatiana', 'yulia', 'julia',
-  'vera', 'nina', 'larisa', 'sofia', 'sofya', 'victoria', 'viktoria', 'polina',
-  'google русский', 'yandex', 'kore', 'zephyr',
-  'светлана', 'ирина', 'милена', 'катя', 'екатерина', 'анна', 'елена', 'наталья',
-  'дарья', 'ольга', 'марина', 'мария', 'алина', 'оксана', 'татьяна', 'юлия', 'жен',
-];
-
-const RU_LANG_RE = /^ru([-_]|$)/i;
-const MAX_CHUNK_LEN = 175;
-const START_WATCHDOG_MS = 2200;
-const MIC_COOLDOWN_MS = 180;
-const CANCEL_DELAY_MS = 60;
-
-// Module-level references to prevent Chrome/Safari garbage collection bugs
-const activeUtterances = new Set<SpeechSynthesisUtterance>();
-let playbackGeneration = 0;
-let pendingTimerId: number | null = null;
-let startWatchdogId: number | null = null;
-let resumeKeepAliveId: number | null = null;
-let speechUnlocked = false;
-let audioUnlocked = false;
-
-// Reusable HTMLAudioElement & AudioContext unlocked during user gesture for server/ZIP playback
-let sharedAudioEl: HTMLAudioElement | null = null;
-let sharedAudioCtx: AudioContext | null = null;
-let activeAudioUrl: string | null = null;
-let activeAudioUrlOwned = false;
-let activeServerAbort: AbortController | null = null;
-
-// Global STT tracking to resolve mic vs speaker audio-session conflicts
-let activeRecognitionCtrl: { stop: () => void; abort: () => void } | null = null;
-let lastMicReleaseAt = 0;
-
-// Cached voice list + subscribers
-let cachedVoices: SpeechSynthesisVoice[] = [];
-let voiceLoadPromise: Promise<SpeechSynthesisVoice[]> | null = null;
-const voiceSubscribers = new Set<(voices: SpeechSynthesisVoice[]) => void>();
-
-export type VoiceDiagEngine = 'browser' | 'server' | 'zip_onnx' | 'zip_audiopack' | 'external_tts' | 'none';
-export type VoiceDiagStatus = 'idle' | 'loading' | 'speaking' | 'completed' | 'fallback' | 'error';
-
-export interface VoiceDiagnostics {
-  apiSupported: boolean;
-  totalVoices: number;
-  ruVoicesCount: number;
-  activeVoiceName: string;
-  activeVoiceLang: string;
-  activePackName: string;
-  genderMatched: boolean;
-  singleVoiceAdaptation: boolean;
-  volumePct: number;
-  pitch: number;
-  rate: number;
-  prepMs: number;
-  synthesisMs: number;
-  startMs: number;
-  fallbackActive: boolean;
-  externalTripped: boolean;
-  engineUsed: VoiceDiagEngine;
-  status: VoiceDiagStatus;
-  lastEvent: string;
+export interface VoiceStatus {
+  speaking: boolean;
+  engine: 'none' | 'web_speech' | 'cloud' | 'clip' | 'chime';
+  phase: 'idle' | 'unlocking' | 'starting' | 'playing' | 'done' | 'blocked' | 'error';
   lastError: string | null;
-  speechUnlocked: boolean;
-  updatedAt: number;
+  lastErrorCode: string | null;
+  ruVoiceCount: number;
+  selectedVoiceName: string;
+  autoplayUnlocked: boolean;
+  traceLine: string;
 }
 
-let diagnostics: VoiceDiagnostics = {
-  apiSupported: false,
-  totalVoices: 0,
-  ruVoicesCount: 0,
-  activeVoiceName: '—',
-  activeVoiceLang: '—',
-  activePackName: '—',
-  genderMatched: false,
-  singleVoiceAdaptation: false,
-  volumePct: 100,
-  pitch: 1.0,
-  rate: 1.0,
-  prepMs: 0,
-  synthesisMs: 0,
-  startMs: 0,
-  fallbackActive: false,
-  externalTripped: false,
-  engineUsed: 'none',
-  status: 'idle',
-  lastEvent: 'idle',
+export interface CloudTtsStatus {
+  fishAudioConfigured: boolean;
+  elevenlabsConfigured: boolean;
+}
+
+export interface SpeakOptions {
+  text: string;
+  preset?: AgentPresetId;
+  gender?: AgentVoiceGender;
+  voiceUri?: string;
+  pitch?: number;
+  rate?: number;
+  volume?: number;
+  provider?: AgentVoiceProvider;
+  cloudVoiceId?: string;
+  onStart?: () => void;
+  onEnd?: () => void;
+  onBlocked?: (replay: () => void, reason: string) => void;
+  onError?: (reason: string) => void;
+}
+
+export interface RecognitionHandle {
+  stop: () => void;
+}
+
+const MAX_CHUNK_CHARS = 160;
+const WATCHDOG_TIMEOUT_MS = 1500;
+const CLOUD_TIMEOUT_MS = 2500;
+const CLOUD_COOLDOWN_MS = 2 * 60_000;
+const STT_RELEASE_COOLDOWN_MS = 150;
+
+const activeUtterances = new Set<SpeechSynthesisUtterance>();
+const statusListeners = new Set<(status: VoiceStatus) => void>();
+const voicesListeners = new Set<() => void>();
+
+let sharedAudioCtx: AudioContext | null = null;
+let autoplayUnlocked = false;
+let currentAudioSource: AudioBufferSourceNode | null = null;
+let currentCloudAudio: HTMLAudioElement | null = null;
+let currentCloudObjectUrl: string | null = null;
+let currentSpeakToken = 0;
+let watchdogTimer: number | null = null;
+let voicesHookAttached = false;
+
+let activeRecognition: { abort?: () => void; stop?: () => void } | null = null;
+let activeMediaStream: MediaStream | null = null;
+let lastSttStoppedAt = 0;
+
+let cloudCircuitOpenUntil = 0;
+let lastCloudError: string | null = null;
+
+let currentStatus: VoiceStatus = {
+  speaking: false,
+  engine: 'none',
+  phase: 'idle',
   lastError: null,
-  speechUnlocked: false,
-  updatedAt: Date.now(),
+  lastErrorCode: null,
+  ruVoiceCount: 0,
+  selectedVoiceName: '—',
+  autoplayUnlocked: false,
+  traceLine: buildTraceLine('idle', '—'),
 };
 
-const diagSubscribers = new Set<(d: VoiceDiagnostics) => void>();
+function buildTraceLine(phaseLabel: string, voiceLabel: string): string {
+  const mig = getLastMigrationReport().summary;
+  const unlock = autoplayUnlocked ? 'OK' : 'ожидает клика';
+  const ruCount = getRussianVoices().length;
+  return `[1] Миграция/настройки: ${mig} | [2] Autoplay Unlock: ${unlock} | [3] Найдено RU голосов: ${ruCount} (${voiceLabel}) | [4] ${phaseLabel}`;
+}
 
-function emitDiagnostics(patch: Partial<VoiceDiagnostics>): void {
-  diagnostics = {
-    ...diagnostics,
+function updateStatus(patch: Partial<VoiceStatus>, phaseLabel?: string): void {
+  const ruCount = getRussianVoices().length;
+  const nextVoice = patch.selectedVoiceName ?? currentStatus.selectedVoiceName;
+  const nextPhase = phaseLabel ?? currentStatus.phase;
+  currentStatus = {
+    ...currentStatus,
     ...patch,
-    apiSupported: isTtsSupported(),
-    speechUnlocked,
-    updatedAt: Date.now(),
+    ruVoiceCount: ruCount,
+    autoplayUnlocked,
+    traceLine: buildTraceLine(nextPhase, nextVoice),
   };
-  diagSubscribers.forEach((cb) => {
+  for (const fn of statusListeners) {
     try {
-      cb(diagnostics);
-    } catch {
-      // Ignore subscriber errors
-    }
-  });
-}
-
-export function getVoiceDiagnostics(): VoiceDiagnostics {
-  return {
-    ...diagnostics,
-    apiSupported: isTtsSupported(),
-    speechUnlocked,
-  };
-}
-
-export function subscribeVoiceDiagnostics(cb: (d: VoiceDiagnostics) => void): () => void {
-  diagSubscribers.add(cb);
-  cb(getVoiceDiagnostics());
-  return () => {
-    diagSubscribers.delete(cb);
-  };
-}
-
-export function isTtsSupported(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    'speechSynthesis' in window &&
-    typeof window.SpeechSynthesisUtterance !== 'undefined'
-  );
-}
-
-function readSystemVoices(): SpeechSynthesisVoice[] {
-  if (!isTtsSupported()) return [];
-  try {
-    const list = window.speechSynthesis.getVoices();
-    if (Array.isArray(list) && list.length > 0) {
-      cachedVoices = list;
-      return list;
-    }
-    return cachedVoices;
-  } catch {
-    return cachedVoices;
-  }
-}
-
-export function getAvailableVoices(): SpeechSynthesisVoice[] {
-  return readSystemVoices();
-}
-
-export function getRussianVoices(): SpeechSynthesisVoice[] {
-  const all = readSystemVoices();
-  const ru = all.filter((v) => RU_LANG_RE.test(v.lang));
-  return ru.length > 0 ? ru : all;
-}
-
-export function getVoiceCounts(): { total: number; ru: number } {
-  const all = readSystemVoices();
-  const ru = all.filter((v) => RU_LANG_RE.test(v.lang));
-  return { total: all.length, ru: ru.length };
-}
-
-function notifyVoicesUpdated(list: SpeechSynthesisVoice[]): void {
-  cachedVoices = list;
-  const ruCount = list.filter((v) => RU_LANG_RE.test(v.lang)).length;
-  emitDiagnostics({ totalVoices: list.length, ruVoicesCount: ruCount });
-  voiceSubscribers.forEach((cb) => {
-    try {
-      cb(list);
-    } catch {
-      // Ignore subscriber errors
-    }
-  });
-}
-
-/**
- * Reliably waits for browser voices using both `voiceschanged` and 150ms polling (up to 3s).
- */
-export function waitForVoices(timeoutMs = 3000): Promise<SpeechSynthesisVoice[]> {
-  if (!isTtsSupported()) return Promise.resolve([]);
-
-  const immediate = readSystemVoices();
-  if (immediate.length > 0) {
-    notifyVoicesUpdated(immediate);
-    return Promise.resolve(immediate);
-  }
-
-  if (voiceLoadPromise) return voiceLoadPromise;
-
-  voiceLoadPromise = new Promise<SpeechSynthesisVoice[]>((resolve) => {
-    let settled = false;
-    const finish = (list: SpeechSynthesisVoice[]) => {
-      if (settled) return;
-      settled = true;
-      window.clearInterval(pollId);
-      window.clearTimeout(timerId);
-      try {
-        window.speechSynthesis.removeEventListener('voiceschanged', onChanged);
-      } catch {
-        // Ignore listener cleanup errors
-      }
-      voiceLoadPromise = null;
-      notifyVoicesUpdated(list);
-      resolve(list);
-    };
-
-    const onChanged = () => {
-      const found = readSystemVoices();
-      if (found.length > 0) finish(found);
-    };
-
-    try {
-      window.speechSynthesis.addEventListener('voiceschanged', onChanged);
-    } catch {
-      // Older Safari fallback
-      window.speechSynthesis.onvoiceschanged = onChanged;
-    }
-
-    const pollId = window.setInterval(() => {
-      const found = readSystemVoices();
-      if (found.length > 0) finish(found);
-    }, 150);
-
-    const timerId = window.setTimeout(() => {
-      finish(readSystemVoices());
-    }, timeoutMs);
-  });
-
-  return voiceLoadPromise;
-}
-
-export function subscribeVoicesChange(cb: (voices: SpeechSynthesisVoice[]) => void): () => void {
-  voiceSubscribers.add(cb);
-  if (isTtsSupported()) {
-    const sync = () => {
-      const list = readSystemVoices();
-      notifyVoicesUpdated(list);
-    };
-    try {
-      window.speechSynthesis.addEventListener('voiceschanged', sync);
+      fn(currentStatus);
     } catch {
       // Ignore listener errors
     }
-    void waitForVoices(3000);
-    return () => {
-      voiceSubscribers.delete(cb);
-      try {
-        window.speechSynthesis.removeEventListener('voiceschanged', sync);
-      } catch {
-        // Ignore cleanup errors
-      }
-    };
   }
+}
+
+export function getVoiceStatus(): VoiceStatus {
+  return currentStatus;
+}
+
+export function subscribeVoiceStatus(listener: (status: VoiceStatus) => void): () => void {
+  statusListeners.add(listener);
+  listener(currentStatus);
   return () => {
-    voiceSubscribers.delete(cb);
+    statusListeners.delete(listener);
   };
 }
 
-export function classifyVoiceGender(voice: SpeechSynthesisVoice): AgentVoiceGender | 'unknown' {
-  const hay = `${voice.name} ${voice.voiceURI}`.toLowerCase();
-  if (MALE_HINTS.some((hint) => hay.includes(hint))) return 'male';
-  if (FEMALE_HINTS.some((hint) => hay.includes(hint))) return 'female';
-  return 'unknown';
-}
-
-export interface VoiceSelectionResult {
-  voice: SpeechSynthesisVoice | null;
-  lang: string;
-  genderMatched: boolean;
-  singleVoiceAdaptation: boolean;
-  effectivePitch: number;
-  effectiveRate: number;
-  label: string;
-}
-
-export function pickBestVoiceDetailed(
-  gender: AgentVoiceGender,
-  preferredUri?: string,
-  requestedPitch?: number,
-  requestedRate?: number,
-): VoiceSelectionResult {
-  const all = readSystemVoices();
-  const ru = all.filter((v) => RU_LANG_RE.test(v.lang));
-  const pool = ru.length > 0 ? ru : all;
-
-  let chosen: SpeechSynthesisVoice | null = null;
-  let genderMatched = false;
-
-  if (preferredUri) {
-    const exact = all.find((v) => v.voiceURI === preferredUri);
-    if (exact) {
-      chosen = exact;
-      genderMatched = classifyVoiceGender(exact) === gender || classifyVoiceGender(exact) === 'unknown';
-    }
-  }
-
-  if (!chosen && pool.length > 0) {
-    const matched = pool.filter((v) => classifyVoiceGender(v) === gender);
-    if (matched.length > 0) {
-      const neural = matched.find((v) => /natural|neural|google|microsoft|yandex|enhanced/i.test(v.name));
-      chosen = neural ?? matched[0];
-      genderMatched = true;
-    } else {
-      const ruNeural = pool.find((v) => /natural|neural|google|microsoft|yandex/i.test(v.name));
-      chosen = ruNeural ?? pool[0] ?? null;
-      genderMatched = false;
-    }
-  }
-
-  // If no explicit voice matches the requested gender (common on single-voice Android/Chrome),
-  // apply safe pitch & rate differentiation so Male & Female modes sound distinct.
-  const singleVoiceAdaptation = !genderMatched;
-  const defaultPitch = gender === 'male' ? (singleVoiceAdaptation ? 0.78 : 0.92) : 1.12;
-  const defaultRate = gender === 'male' ? (singleVoiceAdaptation ? 0.96 : 1.0) : 1.03;
-
-  let effectivePitch = requestedPitch ?? defaultPitch;
-  let effectiveRate = requestedRate ?? defaultRate;
-
-  // If user selected Male/Female and only 1 neutral/opposite voice exists, nudge pitch if it stayed at neutral 1.0
-  if (singleVoiceAdaptation) {
-    if (gender === 'male' && effectivePitch >= 0.88) {
-      effectivePitch = 0.78;
-    } else if (gender === 'female' && effectivePitch <= 1.04) {
-      effectivePitch = 1.12;
-    }
-  }
-
-  effectivePitch = Math.max(0.5, Math.min(2, Number(effectivePitch.toFixed(2))));
-  effectiveRate = Math.max(0.6, Math.min(1.6, Number(effectiveRate.toFixed(2))));
-
-  return {
-    voice: chosen,
-    lang: chosen?.lang || 'ru-RU',
-    genderMatched,
-    singleVoiceAdaptation,
-    effectivePitch,
-    effectiveRate,
-    label: chosen
-      ? `${chosen.name} (${chosen.lang})`
-      : 'Системный голос по умолчанию (ru-RU)',
+export function subscribeVoicesChange(listener: () => void): () => void {
+  voicesListeners.add(listener);
+  ensureVoicesListener();
+  return () => {
+    voicesListeners.delete(listener);
   };
 }
 
-export function pickBestVoice(
-  gender: AgentVoiceGender,
-  preferredUri?: string,
-): SpeechSynthesisVoice | null {
-  return pickBestVoiceDetailed(gender, preferredUri).voice;
+function notifyVoicesChanged(): void {
+  updateStatus({});
+  for (const fn of voicesListeners) {
+    try {
+      fn();
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+function ensureVoicesListener(): void {
+  if (voicesHookAttached || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  voicesHookAttached = true;
+  try {
+    window.speechSynthesis.addEventListener('voiceschanged', notifyVoicesChanged);
+  } catch {
+    window.speechSynthesis.onvoiceschanged = notifyVoicesChanged;
+  }
+}
+
+export function getSharedAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (sharedAudioCtx && sharedAudioCtx.state !== 'closed') return sharedAudioCtx;
+  const Ctor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctor) return null;
+  try {
+    sharedAudioCtx = new Ctor();
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Unlocks both Web Speech Synthesis and HTMLAudioElement synchronously inside a user gesture
- * (click / pointerup / submit / hold-release), preventing autoplay blocks after `await fetch()`.
+ * MUST be called synchronously inside a real user gesture (pointerdown / pointerup / click).
+ * Uses a 1-sample silent Web Audio buffer instead of an empty speechSynthesis space utterance.
  */
-export function unlockSpeechSynthesis(): void {
-  if (typeof window === 'undefined') return;
+export function unlockAudioAndSpeech(): boolean {
+  let ok = false;
+  try {
+    const ctx = getSharedAudioContext();
+    if (ctx) {
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      const buffer = ctx.createBuffer(1, 1, ctx.sampleRate || 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(ctx.destination);
+      src.start(0);
+      ok = true;
+    }
+  } catch {
+    // Continue to speechSynthesis resume
+  }
 
-  if (isTtsSupported()) {
-    try {
+  try {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      ensureVoicesListener();
       window.speechSynthesis.resume();
-      if (!speechUnlocked) {
-        const primer = new SpeechSynthesisUtterance(' ');
-        primer.volume = 0;
-        primer.rate = 1;
-        primer.lang = 'ru-RU';
-        activeUtterances.add(primer);
-        const cleanup = () => {
-          activeUtterances.delete(primer);
-        };
-        primer.onend = cleanup;
-        primer.onerror = cleanup;
-        // Safety cleanup in case browser never fires onend for a space
-        window.setTimeout(cleanup, 1200);
-        window.speechSynthesis.speak(primer);
-        speechUnlocked = true;
-      }
-      // Kick voice loading early on gesture
-      void waitForVoices(3000);
-    } catch {
-      // Ignore unlock errors on restricted browsers
+      ok = true;
     }
+  } catch {
+    // Ignore
   }
 
-  // Also unlock a reusable HTMLAudioElement for server TTS WAV fallback
-  if (!audioUnlocked && typeof Audio !== 'undefined') {
-    try {
-      if (!sharedAudioEl) {
-        sharedAudioEl = new Audio();
-        sharedAudioEl.preload = 'auto';
-      }
-      // Tiny valid silent WAV (44-byte header + 2 bytes of zero PCM)
-      sharedAudioEl.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
-      sharedAudioEl.muted = true;
-      const p = sharedAudioEl.play();
-      if (p && typeof p.then === 'function') {
-        p.then(() => {
-          if (sharedAudioEl) {
-            sharedAudioEl.pause();
-            sharedAudioEl.muted = false;
-            sharedAudioEl.currentTime = 0;
-          }
-          audioUnlocked = true;
-        }).catch(() => {
-          if (sharedAudioEl) sharedAudioEl.muted = false;
-        });
-      } else {
-        sharedAudioEl.muted = false;
-        audioUnlocked = true;
-      }
-    } catch {
-      // Ignore HTMLAudio unlock errors
-    }
-  }
-
-  // Unlock shared Web AudioContext synchronously for zero-latency ZIP blob/buffer playback
-  if (typeof AudioContext !== 'undefined' || typeof (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext !== 'undefined') {
-    try {
-      const AudioCtx = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!sharedAudioCtx) {
-        sharedAudioCtx = new AudioCtx();
-      }
-      if (sharedAudioCtx.state === 'suspended') {
-        void sharedAudioCtx.resume().catch(() => {});
-      }
-    } catch {
-      // Ignore AudioContext restriction errors
-    }
-  }
-
-  emitDiagnostics({ speechUnlocked });
+  if (ok) autoplayUnlocked = true;
+  updateStatus({ autoplayUnlocked }, ok ? 'звук разблокирован' : 'ожидание жеста');
+  return ok;
 }
 
-/**
- * Strips Markdown, code blocks, links, URLs, HTML/JSON tags, and emojis before TTS,
- * and expands common NetGuard Russian units (мл, ккал, г, кг, %, etc.).
- */
-export function sanitizeTextForSpeech(raw: string): string {
-  const cleaned = raw
+export const unlockSpeechSynthesis = unlockAudioAndSpeech;
+
+export async function playSpeakerTestChime(volume = 0.7): Promise<{ ok: boolean; message: string }> {
+  unlockAudioAndSpeech();
+  const ctx = getSharedAudioContext();
+  if (!ctx) {
+    const msg = 'Web Audio API не поддерживается в этом браузере.';
+    updateStatus({ phase: 'error', lastError: msg, lastErrorCode: 'NO_WEBAUDIO' }, `ошибка: ${msg}`);
+    return { ok: false, message: msg };
+  }
+
+  try {
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    const now = ctx.currentTime;
+    const safeVol = Math.max(0.05, Math.min(1, volume)) * 0.25;
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(523.25, now); // C5
+    osc.frequency.setValueAtTime(783.99, now + 0.14); // G5
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(safeVol, now + 0.025);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.36);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.38);
+
+    autoplayUnlocked = true;
+    updateStatus(
+      { engine: 'chime', phase: 'playing', lastError: null, lastErrorCode: null },
+      'тест динамиков: сигнал 523→784 Гц проигран',
+    );
+    window.setTimeout(() => {
+      updateStatus({ engine: 'none', phase: 'done' }, 'тест динамиков: ok');
+    }, 420);
+    return { ok: true, message: 'Сигнал проигран через Web Audio (динамики работают).' };
+  } catch (err: unknown) {
+    const msg =
+      err instanceof Error && err.name === 'NotAllowedError'
+        ? 'Браузер заблокировал звук (NotAllowedError). Нажмите кнопку ещё раз.'
+        : `Не удалось проиграть тестовый сигнал: ${err instanceof Error ? err.message : 'ошибка'}`;
+    updateStatus({ phase: 'blocked', lastError: msg, lastErrorCode: 'CHIME_FAILED' }, msg);
+    return { ok: false, message: msg };
+  }
+}
+
+export function getRussianVoices(): SpeechSynthesisVoice[] {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
+  ensureVoicesListener();
+  const all = window.speechSynthesis.getVoices() || [];
+  return all.filter((v) => /^ru\b/i.test(v.lang) || /russian|русск/i.test(v.name));
+}
+
+export function refreshVoices(): Promise<SpeechSynthesisVoice[]> {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      resolve([]);
+      return;
+    }
+    ensureVoicesListener();
+    const immediate = getRussianVoices();
+    if (immediate.length > 0) {
+      notifyVoicesChanged();
+      resolve(immediate);
+      return;
+    }
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.speechSynthesis.removeEventListener('voiceschanged', finish);
+      notifyVoicesChanged();
+      resolve(getRussianVoices());
+    };
+    window.speechSynthesis.addEventListener('voiceschanged', finish);
+    window.setTimeout(finish, 800);
+  });
+}
+
+function pickVoice(
+  voiceUri: string | undefined,
+  gender: AgentVoiceGender,
+): SpeechSynthesisVoice | null {
+  const ru = getRussianVoices();
+  const pool =
+    ru.length > 0
+      ? ru
+      : typeof window !== 'undefined' && 'speechSynthesis' in window
+        ? window.speechSynthesis.getVoices()
+        : [];
+  if (pool.length === 0) return null;
+
+  if (voiceUri) {
+    const exact = pool.find((v) => v.voiceURI === voiceUri);
+    if (exact) return exact;
+  }
+
+  const maleRe = /dmitry|pavel|yuri|maxim|sergey|ivan|boris|oleg|male|муж/i;
+  const femaleRe = /svetlana|irina|elena|anna|dariya|milena|katya|female|жен/i;
+  const naturalRe = /natural|neural|online|microsoft|google/i;
+
+  const preferred = pool.filter((v) => (gender === 'male' ? maleRe.test(v.name) : femaleRe.test(v.name)));
+  const candidates = preferred.length > 0 ? preferred : pool;
+  const best = candidates.find((v) => naturalRe.test(v.name));
+  return best ?? candidates[0] ?? null;
+}
+
+function cleanTextForSpeech(raw: string): string {
+  return raw
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`]*)`/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\[jp:\s*[^\]]*\]/gi, ' ')
     .replace(/https?:\/\/\S+/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/\{[^{}]*"type"\s*:[^{}]*\}/g, ' ')
-    .replace(/[*_#~>|\\]+/g, ' ')
-    .replace(/\p{Extended_Pictographic}/gu, '')
-    .replace(/[\uFE0F\u200D]/g, '')
-    .replace(/\s+([,.!?;:])/g, '$1')
+    .replace(/[*_#~>|\\]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  return expandUnitsForSpeech(cleaned);
 }
 
-/**
- * Splits long answers into <=175-char chunks to avoid Chrome SpeechSynthesis stall bugs.
- */
-export function splitIntoSpeechChunks(text: string, maxLen = MAX_CHUNK_LEN): string[] {
-  if (text.length <= maxLen) return text ? [text] : [];
-
-  const sentences = text.match(/[^.!?\n]+[.!?\n]*/g) ?? [text];
+function chunkText(text: string): string[] {
+  if (text.length <= MAX_CHUNK_CHARS) return [text];
+  const sentences = text.match(/[^.!?…]+[.!?…]*/g) ?? [text];
   const chunks: string[] = [];
   let current = '';
-
-  const pushOversized = (part: string) => {
-    const words = part.trim().split(/\s+/);
-    let buf = '';
-    for (const w of words) {
-      if (!buf) {
-        buf = w;
-      } else if (buf.length + 1 + w.length <= maxLen) {
-        buf += ` ${w}`;
-      } else {
-        chunks.push(buf);
-        buf = w;
-      }
-    }
-    if (buf) chunks.push(buf);
-  };
-
   for (const rawSentence of sentences) {
     const s = rawSentence.trim();
     if (!s) continue;
-    if (s.length > maxLen) {
+    if (s.length > MAX_CHUNK_CHARS) {
       if (current) {
         chunks.push(current);
         current = '';
       }
-      pushOversized(s);
-    } else if (!current) {
+      const words = s.split(' ');
+      let part = '';
+      for (const w of words) {
+        if ((part + ' ' + w).trim().length > MAX_CHUNK_CHARS) {
+          if (part) chunks.push(part);
+          part = w;
+        } else {
+          part = (part + ' ' + w).trim();
+        }
+      }
+      if (part) chunks.push(part);
+      continue;
+    }
+    if ((current + ' ' + s).trim().length > MAX_CHUNK_CHARS) {
+      if (current) chunks.push(current);
       current = s;
-    } else if (current.length + 1 + s.length <= maxLen) {
-      current += ` ${s}`;
     } else {
-      chunks.push(current);
-      current = s;
+      current = (current + ' ' + s).trim();
     }
   }
   if (current) chunks.push(current);
   return chunks;
 }
 
-function clearTimers(): void {
-  if (pendingTimerId !== null) {
-    window.clearTimeout(pendingTimerId);
-    pendingTimerId = null;
+function clearWatchdog(): void {
+  if (watchdogTimer !== null) {
+    window.clearTimeout(watchdogTimer);
+    watchdogTimer = null;
   }
-  if (startWatchdogId !== null) {
-    window.clearTimeout(startWatchdogId);
-    startWatchdogId = null;
-  }
-  if (resumeKeepAliveId !== null) {
-    window.clearInterval(resumeKeepAliveId);
-    resumeKeepAliveId = null;
-  }
-}
-
-function cleanupServerAudio(): void {
-  if (activeServerAbort) {
-    activeServerAbort.abort();
-    activeServerAbort = null;
-  }
-  if (sharedAudioEl) {
-    try {
-      sharedAudioEl.pause();
-      sharedAudioEl.onplay = null;
-      sharedAudioEl.onended = null;
-      sharedAudioEl.onerror = null;
-    } catch {
-      // Ignore audio pause errors
-    }
-  }
-  if (activeAudioUrl) {
-    if (activeAudioUrlOwned) {
-      URL.revokeObjectURL(activeAudioUrl);
-    }
-    activeAudioUrl = null;
-    activeAudioUrlOwned = false;
-  }
-}
-
-export function releaseMicrophoneForSpeech(abort = false): boolean {
-  if (!activeRecognitionCtrl) return false;
-  const ctrl = activeRecognitionCtrl;
-  activeRecognitionCtrl = null;
-  lastMicReleaseAt = Date.now();
-  try {
-    if (abort) ctrl.abort();
-    else ctrl.stop();
-  } catch {
-    // Ignore stop errors
-  }
-  return true;
 }
 
 export function stopSpeaking(): void {
-  playbackGeneration += 1;
-  clearTimers();
-  cleanupServerAudio();
-  activeUtterances.clear();
-
-  if (isTtsSupported()) {
-    try {
-      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
-        window.speechSynthesis.cancel();
-      }
-    } catch {
-      // Ignore cancel errors
-    }
-  }
-
-  emitDiagnostics({ status: 'idle', fallbackActive: false, lastEvent: 'stopped' });
-}
-
-export interface SpeakOptions {
-  gender: AgentVoiceGender;
-  preset?: AgentPresetId;
-  voiceUri?: string;
-  pitch?: number;
-  rate?: number;
-  volume?: number; // 0.1..1
-  engine?: AgentTtsEngine;
-  voicePackId?: string;
-  audioPackMode?: AgentAudioPackMode;
-  externalTtsUrl?: string;
-  onnxSpeakerId?: number;
-  reactionCategory?: VoiceReactionCategory;
-  onStart?: () => void;
-  onEnd?: () => void;
-  onError?: (message: string, code: string) => void;
-}
-
-function base64ToBlob(b64: string, mimeType: string): Blob {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new Blob([bytes], { type: mimeType });
-}
-
-// Bounded in-memory LRU cache for short server TTS clips (Tier 0 replies replay in 0–20 ms!)
-const serverTtsCache = new Map<string, { blob: Blob; voice: string }>();
-const MAX_SERVER_TTS_CACHE = 40;
-
-function splitServerPrefetchChunks(text: string): string[] {
-  // First chunk <= 100 chars so audio begins ASAP while chunk 2 prefetches in background
-  const raw = splitIntoSpeechChunks(text, 165);
-  if (raw.length === 0) return [];
-  const first = raw[0];
-  if (first.length <= 100) return raw;
-  const softCut = first.slice(0, 100).lastIndexOf(',');
-  const spaceCut = softCut > 40 ? softCut + 1 : first.slice(0, 100).lastIndexOf(' ');
-  if (spaceCut > 30) {
-    return [first.slice(0, spaceCut).trim(), first.slice(spaceCut).trim(), ...raw.slice(1)];
-  }
-  return raw;
-}
-
-async function fetchServerTtsChunk(
-  chunk: string,
-  options: SpeakOptions,
-  signal: AbortSignal,
-): Promise<{ blob: Blob; voice: string; synthMs: number; cached: boolean }> {
-  const key = `${options.gender}::${options.preset ?? 'default'}::${chunk}`;
-  const hit = serverTtsCache.get(key);
-  if (hit) {
-    serverTtsCache.delete(key);
-    serverTtsCache.set(key, hit);
-    return { blob: hit.blob, voice: hit.voice, synthMs: 0, cached: true };
-  }
-
-  const t0 = performance.now();
-  const res = await fetch('/api/agent/tts', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      text: chunk,
-      gender: options.gender,
-      preset: options.preset,
-    }),
-    signal,
-  });
-
-  const payload = (await res.json().catch(() => ({}))) as {
-    audioBase64?: string;
-    mimeType?: string;
-    voice?: string;
-    durationMs?: number;
-    error?: string;
-    code?: string;
-  };
-
-  if (!res.ok || !payload.audioBase64) {
-    throw new Error(payload.error || `Серверный TTS вернул HTTP ${res.status}.`);
-  }
-
-  const blob = base64ToBlob(payload.audioBase64, payload.mimeType || 'audio/wav');
-  const voice = payload.voice || 'auto';
-  if (chunk.length <= 120) {
-    if (serverTtsCache.size >= MAX_SERVER_TTS_CACHE) {
-      const oldest = serverTtsCache.keys().next().value;
-      if (oldest) serverTtsCache.delete(oldest);
-    }
-    serverTtsCache.set(key, { blob, voice });
-  }
-  return { blob, voice, synthMs: payload.durationMs ?? Math.round(performance.now() - t0), cached: false };
-}
-
-async function playViaServerTts(
-  cleanText: string,
-  options: SpeakOptions,
-  gen: number,
-  reasonPrefix?: string,
-): Promise<boolean> {
-  const overallStart = performance.now();
-  const volume = Math.max(0.1, Math.min(1, options.volume ?? 1));
-  const chunks = splitServerPrefetchChunks(cleanText);
-  if (chunks.length === 0) {
-    options.onEnd?.();
-    return false;
-  }
-
-  emitDiagnostics({
-    engineUsed: 'server',
-    status: 'loading',
-    volumePct: Math.round(volume * 100),
-    activeVoiceName: 'Gemini 3.8 Flash Lite TTS',
-    activeVoiceLang: 'ru-RU',
-    prepMs: Math.round(performance.now() - overallStart),
-    synthesisMs: 0,
-    startMs: 0,
-    lastEvent: reasonPrefix ? `${reasonPrefix} → серверный TTS…` : `потоковый TTS (${chunks.length} ч.)…`,
-    lastError: null,
-  });
-
-  const controller = new AbortController();
-  activeServerAbort = controller;
+  currentSpeakToken += 1;
+  clearWatchdog();
 
   try {
-    // Prefetch queue: kick off chunk 0 right away; chunk i+1 downloads while chunk i plays!
-    let nextPromise: Promise<{ blob: Blob; voice: string; synthMs: number; cached: boolean }> | null =
-      fetchServerTtsChunk(chunks[0], options, controller.signal);
-    let startedAny = false;
-
-    for (let i = 0; i < chunks.length; i += 1) {
-      if (gen !== playbackGeneration) return false;
-      const chunkStart = performance.now();
-      const current = await nextPromise!;
-      if (gen !== playbackGeneration) return false;
-
-      // Start prefetching chunk i+1 immediately in background!
-      if (i + 1 < chunks.length) {
-        nextPromise = fetchServerTtsChunk(chunks[i + 1], options, controller.signal);
-      } else {
-        nextPromise = null;
-      }
-
-      const url = URL.createObjectURL(current.blob);
-      const ok = await new Promise<boolean>((resolve) => {
-        if (gen !== playbackGeneration) {
-          URL.revokeObjectURL(url);
-          resolve(false);
-          return;
-        }
-        if (activeAudioUrl && activeAudioUrlOwned) {
-          URL.revokeObjectURL(activeAudioUrl);
-        }
-        activeAudioUrl = url;
-        activeAudioUrlOwned = true;
-        if (!sharedAudioEl) sharedAudioEl = new Audio();
-        const audio = sharedAudioEl;
-        audio.src = url;
-        audio.volume = volume;
-        audio.playbackRate = Math.max(0.7, Math.min(1.4, options.rate ?? 1));
-        audio.muted = false;
-
-        audio.onplay = () => {
-          if (gen !== playbackGeneration) return;
-          const startMs = Math.round(performance.now() - chunkStart);
-          emitDiagnostics({
-            engineUsed: 'server',
-            status: 'speaking',
-            activeVoiceName: `Gemini TTS (${current.voice})${current.cached ? ' · кэш' : ''}`,
-            activePackName: '—',
-            prepMs: Math.round(performance.now() - overallStart) - current.synthMs,
-            synthesisMs: current.synthMs,
-            startMs,
-            lastEvent: `speaking (чанк ${i + 1}/${chunks.length}${current.cached ? ', кэш' : ''})`,
-            lastError: null,
-          });
-          if (!startedAny) {
-            startedAny = true;
-            options.onStart?.();
-          }
-        };
-
-        audio.onended = () => {
-          if (activeAudioUrl === url) {
-            URL.revokeObjectURL(url);
-            activeAudioUrl = null;
-            activeAudioUrlOwned = false;
-          }
-          resolve(gen === playbackGeneration);
-        };
-
-        audio.onerror = () => {
-          if (activeAudioUrl === url) {
-            URL.revokeObjectURL(url);
-            activeAudioUrl = null;
-            activeAudioUrlOwned = false;
-          }
-          resolve(false);
-        };
-
-        const p = audio.play();
-        if (p && typeof p.catch === 'function') {
-          p.catch((err: unknown) => {
-            if (activeAudioUrl === url) {
-              URL.revokeObjectURL(url);
-              activeAudioUrl = null;
-              activeAudioUrlOwned = false;
-            }
-            if (err instanceof DOMException && err.name === 'NotAllowedError') {
-              emitDiagnostics({
-                status: 'error',
-                lastEvent: 'ERROR: not-allowed',
-                lastError: 'Браузер заблокировал автовоспроизведение (NotAllowedError).',
-              });
-              options.onError?.('Браузер заблокировал автовоспроизведение (NotAllowedError).', 'not-allowed');
-            }
-            resolve(false);
-          });
-        }
-      });
-
-      if (!ok) {
-        if (gen === playbackGeneration) options.onEnd?.();
-        return false;
-      }
+    if (currentAudioSource) {
+      currentAudioSource.onended = null;
+      currentAudioSource.stop();
+      currentAudioSource.disconnect();
+      currentAudioSource = null;
     }
+  } catch {
+    currentAudioSource = null;
+  }
 
-    if (gen === playbackGeneration) {
-      emitDiagnostics({ status: 'completed', lastEvent: 'completed (server prefetch OK)' });
-      options.onEnd?.();
+  try {
+    if (currentCloudAudio) {
+      currentCloudAudio.pause();
+      currentCloudAudio.src = '';
+      currentCloudAudio = null;
     }
-    return true;
-  } catch (err: unknown) {
-    if (gen !== playbackGeneration) return false;
-    if (err instanceof DOMException && err.name === 'AbortError') return false;
-    const msg = err instanceof Error ? err.message : 'Ошибка запроса к серверному TTS.';
-    emitDiagnostics({
-      status: 'error',
-      lastEvent: 'ERROR: server-tts-failed',
-      lastError: msg,
-    });
-    options.onError?.(msg, 'server-tts-failed');
-    options.onEnd?.();
-    return false;
-  } finally {
-    if (activeServerAbort === controller) {
-      activeServerAbort = null;
+    if (currentCloudObjectUrl) {
+      URL.revokeObjectURL(currentCloudObjectUrl);
+      currentCloudObjectUrl = null;
     }
+  } catch {
+    currentCloudAudio = null;
   }
-}
 
-async function playAudioUrlOnSharedEl(
-  url: string,
-  ownedUrl: boolean,
-  options: {
-    volume: number;
-    rate?: number;
-    gen: number;
-    engineUsed: VoiceDiagEngine;
-    voiceLabel: string;
-    packName: string;
-    synthesisMs: number;
-    onStart?: () => void;
-    onEnded?: () => void;
-    onError?: (err: Error) => void;
-  },
-): Promise<boolean> {
-  if (options.gen !== playbackGeneration) return false;
-  cleanupServerAudio();
-  activeAudioUrl = url;
-  activeAudioUrlOwned = ownedUrl;
-
-  if (!sharedAudioEl) {
-    sharedAudioEl = new Audio();
-  }
-  const audio = sharedAudioEl;
-  audio.src = url;
-  audio.volume = Math.max(0.1, Math.min(1, options.volume));
-  audio.playbackRate = Math.max(0.7, Math.min(1.4, options.rate ?? 1));
-  audio.muted = false;
-
-  return new Promise<boolean>((resolve) => {
-    audio.onplay = () => {
-      if (options.gen !== playbackGeneration) return;
-      emitDiagnostics({
-        engineUsed: options.engineUsed,
-        status: 'speaking',
-        activeVoiceName: options.voiceLabel,
-        activePackName: options.packName,
-        synthesisMs: options.synthesisMs,
-        volumePct: Math.round(audio.volume * 100),
-        lastEvent: `playing (${options.engineUsed}${options.synthesisMs > 0 ? `, ${options.synthesisMs} мс` : ''})`,
-        lastError: null,
-      });
-      options.onStart?.();
-    };
-
-    audio.onended = () => {
-      if (options.gen !== playbackGeneration) {
-        resolve(false);
-        return;
-      }
-      cleanupServerAudio();
-      emitDiagnostics({
-        status: 'completed',
-        lastEvent: `completed (${options.engineUsed} OK)`,
-      });
-      options.onEnded?.();
-      resolve(true);
-    };
-
-    audio.onerror = () => {
-      if (options.gen !== playbackGeneration) {
-        resolve(false);
-        return;
-      }
-      cleanupServerAudio();
-      options.onError?.(new Error('Не удалось декодировать или воспроизвести аудио из голосового пакета.'));
-      resolve(false);
-    };
-
-    const p = audio.play();
-    if (p && typeof p.catch === 'function') {
-      p.catch((err: unknown) => {
-        if (options.gen !== playbackGeneration) {
-          resolve(false);
-          return;
-        }
-        cleanupServerAudio();
-        options.onError?.(err instanceof Error ? err : new Error('NotAllowedError'));
-        resolve(false);
-      });
+  try {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
     }
-  });
-}
-
-function pickClipFromPack(pack: VoicePackRecord, preferred?: VoiceReactionCategory): string | null {
-  const tryOrder: VoiceReactionCategory[] = preferred
-    ? [preferred, 'confirm', 'greeting', 'proactive', 'other', 'thinking', 'error']
-    : ['greeting', 'confirm', 'proactive', 'other', 'thinking', 'error'];
-
-  for (const cat of tryOrder) {
-    const list = pack.categories?.[cat];
-    if (list && list.length > 0) {
-      const idx = Math.floor(Math.random() * list.length);
-      return list[idx];
-    }
+  } catch {
+    // Ignore
   }
-  const anyAudio = pack.files.find((f) => f.kind === 'audio');
-  return anyAudio?.path ?? null;
-}
-
-async function waitMicCooldown(micWasActive: boolean): Promise<void> {
-  const sinceMic = Date.now() - lastMicReleaseAt;
-  const micWait = micWasActive ? MIC_COOLDOWN_MS : (sinceMic < MIC_COOLDOWN_MS ? MIC_COOLDOWN_MS - sinceMic : 0);
-  if (micWait > 0) {
-    await new Promise<void>((r) => window.setTimeout(r, micWait));
-  }
-}
-
-/**
- * Plays a short reaction clip from an audio-pack `.zip` (e.g., greeting, confirm, thinking, error, proactive).
- * Returns `true` if a clip was played, `false` if no matching pack/clip exists.
- */
-export async function playVoicePackReaction(
-  category: VoiceReactionCategory,
-  options: {
-    voicePackId?: string;
-    volume?: number;
-    rate?: number;
-    onStart?: () => void;
-    onEnd?: () => void;
-  },
-): Promise<boolean> {
-  if (!options.voicePackId) return false;
-  await hydrateVoicePacks();
-  const pack = getVoicePackById(options.voicePackId);
-  if (!pack || pack.audioCount === 0) return false;
-
-  const list = pack.categories?.[category];
-  if (!list || list.length === 0) return false;
-  const clipPath = list[Math.floor(Math.random() * list.length)];
-  const url = await getVoicePackBlobUrl(pack.id, clipPath);
-  if (!url) return false;
-
-  const micWasActive = releaseMicrophoneForSpeech(true);
-  playbackGeneration += 1;
-  const gen = playbackGeneration;
-  await waitMicCooldown(micWasActive);
-  if (gen !== playbackGeneration) return false;
-
-  return playAudioUrlOnSharedEl(url, false, {
-    volume: options.volume ?? 1,
-    rate: options.rate ?? 1,
-    gen,
-    engineUsed: 'zip_audiopack',
-    voiceLabel: clipPath.split('/').pop() ?? clipPath,
-    packName: pack.name,
-    synthesisMs: 0,
-    onStart: options.onStart,
-    onEnded: options.onEnd,
-    onError: () => options.onEnd?.(),
-  });
-}
-
-/**
- * Plays a preview test for any installed `.zip` voice pack card (`▶ Тест`).
- */
-export async function previewVoicePack(
-  packId: string,
-  options: {
-    gender: AgentVoiceGender;
-    preset?: AgentPresetId;
-    volume?: number;
-    rate?: number;
-    pitch?: number;
-    speakerId?: number;
-    externalTtsUrl?: string;
-    onStart?: () => void;
-    onEnd?: () => void;
-    onError?: (msg: string) => void;
-  },
-): Promise<boolean> {
-  await hydrateVoicePacks();
-  const pack = getVoicePackById(packId);
-  if (!pack) {
-    options.onError?.('Голосовой пакет не найден в IndexedDB.');
-    return false;
-  }
-
-  const samplePhrase = `Привет! Проверка голосового пакета «${pack.name}». Я готов к работе в NetGuard.`;
-
-  if (pack.type === 'onnx') {
-    return speakText(samplePhrase, {
-      ...options,
-      engine: 'zip_onnx',
-      voicePackId: pack.id,
-      onnxSpeakerId: options.speakerId,
-      onError: (msg) => options.onError?.(msg),
-    });
-  }
-
-  if (pack.type === 'external_required') {
-    if (options.externalTtsUrl && validateExternalTtsUrl(options.externalTtsUrl)) {
-      return speakText(samplePhrase, {
-        ...options,
-        engine: 'external_tts',
-        voicePackId: pack.id,
-        externalTtsUrl: options.externalTtsUrl,
-        onError: (msg) => options.onError?.(msg),
-      });
-    }
-    if (pack.audioCount > 0) {
-      return speakText(samplePhrase, {
-        ...options,
-        engine: 'zip_audiopack',
-        voicePackId: pack.id,
-        audioPackMode: 'pack_only',
-        onError: (msg) => options.onError?.(msg),
-      });
-    }
-    const msg = 'Для этого RVC/PyTorch архива укажите URL внешнего TTS/RVC-сервера в расширенных настройках.';
-    emitDiagnostics({
-      engineUsed: 'none',
-      activePackName: pack.name,
-      status: 'error',
-      lastEvent: 'ERROR: external-endpoint-required',
-      lastError: msg,
-    });
-    options.onError?.(msg);
-    return false;
-  }
-
-  return speakText(samplePhrase, {
-    ...options,
-    engine: 'zip_audiopack',
-    voicePackId: pack.id,
-    audioPackMode: 'pack_only',
-    onError: (msg) => options.onError?.(msg),
-  });
-}
-
-function formatTtsErrorCode(code: string): string {
-  switch (code) {
-    case 'not-allowed':
-      return 'Браузер заблокировал автовоспроизведение (not-allowed). Нажмите на кнопку 🔊 вручную или проверьте права звука.';
-    case 'audio-busy':
-      return 'Аудиоустройство занято (audio-busy). Закройте звонки/видео или попробуйте снова.';
-    case 'synthesis-unavailable':
-      return 'В браузере/ОС недоступен синтезатор речи (synthesis-unavailable).';
-    case 'synthesis-failed':
-      return 'Движок речи дал сбой (synthesis-failed). Проверьте системные языковые пакеты или включите серверный TTS.';
-    case 'network':
-      return 'Сетевая ошибка облачного голоса браузера (network).';
-    case 'language-unavailable':
-    case 'voice-unavailable':
-      return `Русский голос не установлен в системе (${code}).`;
-    case 'timeout-no-start':
-      return 'Браузер не запустил озвучку (onstart не пришёл за 2.2 с). Возможно, в ОС нет голосов или вкладка заглушена.';
-    default:
-      return `Ошибка озвучки (${code}).`;
-  }
-}
-
-/**
- * Unified Voice Provider Router (`zip_onnx` | `zip_audiopack` | `external_tts` | `server` | `browser` | `auto`)
- * with Auto-Fallback, STT mic release cooldown, chunk queue, and live diagnostics.
- */
-export function speakText(text: string, options: SpeakOptions): boolean {
-  const clean = sanitizeTextForSpeech(text);
-  if (!clean) {
-    options.onEnd?.();
-    return false;
-  }
-
-  // Stop any previous playback & release microphone if it was active
-  const micWasActive = releaseMicrophoneForSpeech(true);
-  playbackGeneration += 1;
-  const gen = playbackGeneration;
-  clearTimers();
-  cleanupServerAudio();
   activeUtterances.clear();
-
-  const engine: AgentTtsEngine = options.engine ?? 'auto';
-  const volume = Math.max(0.1, Math.min(1, options.volume ?? 1));
-
-  // Helper: seamless Auto-Fallback to browser/server TTS when an imported ZIP/external engine fails
-  const fallbackToSystem = (reason: string, packName: string) => {
-    if (gen !== playbackGeneration) return;
-    emitDiagnostics({
-      status: 'fallback',
-      fallbackActive: true,
-      activePackName: packName,
-      lastEvent: `fallback → системный/Gemini TTS (${reason})`,
-      lastError: reason,
-    });
-    startBrowserOrServer(clean, { ...options, engine: 'auto' }, gen, micWasActive, true);
-  };
-
-  // Route 1: Imported `.zip` ONNX / Piper neural voice
-  if (engine === 'zip_onnx' && options.voicePackId) {
-    void (async () => {
-      await waitMicCooldown(micWasActive);
-      await hydrateVoicePacks();
-      if (gen !== playbackGeneration) return;
-      const pack = getVoicePackById(options.voicePackId);
-      if (!pack || !pack.onnxModelPath) {
-        fallbackToSystem('ONNX-пакет не найден или не содержит .onnx', pack?.name ?? '—');
-        return;
-      }
-
-      emitDiagnostics({
-        engineUsed: 'zip_onnx',
-        activePackName: pack.name,
-        activeVoiceName: pack.name,
-        status: 'loading',
-        fallbackActive: false,
-        lastEvent: 'ONNX/WASM синтез…',
-        lastError: null,
-      });
-
-      try {
-        const res = await synthesizeWithOnnxPack(pack, clean, {
-          speakerId: options.onnxSpeakerId,
-          rate: options.rate,
-        });
-        if (gen !== playbackGeneration) return;
-        const url = URL.createObjectURL(res.blob);
-        const startT0 = performance.now();
-        await playAudioUrlOnSharedEl(url, true, {
-          volume,
-          rate: 1, // Rate already applied via length_scale inside ONNX worker
-          gen,
-          engineUsed: 'zip_onnx',
-          voiceLabel: `${pack.name}${res.cached ? ' (кэш)' : ''}`,
-          packName: pack.name,
-          synthesisMs: res.synthesisMs,
-          onStart: () => {
-            emitDiagnostics({
-              prepMs: res.prepMs,
-              synthesisMs: res.synthesisMs,
-              startMs: Math.round(performance.now() - startT0),
-            });
-            options.onStart?.();
-          },
-          onEnded: options.onEnd,
-          onError: (err) => fallbackToSystem(err.message, pack.name),
-        });
-      } catch (err: unknown) {
-        fallbackToSystem(
-          err instanceof Error ? err.message : 'Ошибка ONNX-синтеза',
-          pack.name,
-        );
-      }
-    })();
-    return true;
-  }
-
-  // Route 2: Imported `.zip` Audio-Pack (reaction clip or combo clip → TTS)
-  if (engine === 'zip_audiopack' && options.voicePackId) {
-    void (async () => {
-      const prepT0 = performance.now();
-      await waitMicCooldown(micWasActive);
-      await hydrateVoicePacks();
-      if (gen !== playbackGeneration) return;
-      const pack = getVoicePackById(options.voicePackId);
-      if (!pack || pack.audioCount === 0) {
-        fallbackToSystem('Аудио-пак не найден или не содержит аудиофайлов', pack?.name ?? '—');
-        return;
-      }
-
-      const clipPath = pickClipFromPack(pack, options.reactionCategory);
-      const url = clipPath ? await getVoicePackBlobUrl(pack.id, clipPath) : null;
-      if (!url || !clipPath) {
-        fallbackToSystem('Не удалось извлечь сэмпл из хранилища', pack.name);
-        return;
-      }
-
-      const prepMs = Math.round(performance.now() - prepT0);
-      const startT0 = performance.now();
-      const mode = options.audioPackMode ?? 'combo';
-      const clipLabel = clipPath.split('/').pop() ?? clipPath;
-      const shouldChainTts = mode === 'combo' && clean.length > 0 && !options.reactionCategory;
-
-      await playAudioUrlOnSharedEl(url, false, {
-        volume,
-        rate: options.rate ?? 1,
-        gen,
-        engineUsed: 'zip_audiopack',
-        voiceLabel: clipLabel,
-        packName: pack.name,
-        synthesisMs: 0,
-        onStart: () => {
-          emitDiagnostics({
-            prepMs,
-            synthesisMs: 0,
-            startMs: Math.round(performance.now() - startT0),
-          });
-          options.onStart?.();
-        },
-        onEnded: () => {
-          if (shouldChainTts && gen === playbackGeneration) {
-            startBrowserOrServer(clean, { ...options, engine: 'auto' }, gen, false, false);
-          } else {
-            options.onEnd?.();
-          }
-        },
-        onError: (err) => fallbackToSystem(err.message, pack.name),
-      });
-    })();
-    return true;
-  }
-
-  // Route 3: External local/cloud RVC / TTS HTTP endpoint (with fast session circuit breaker!)
-  if (engine === 'external_tts') {
-    const endpoint = options.externalTtsUrl ?? '';
-    if (!validateExternalTtsUrl(endpoint)) {
-      emitDiagnostics({ externalTripped: false });
-      fallbackToSystem('URL внешнего RVC/TTS-сервера не настроен — пропуск без ожидания', 'Внешний сервер');
-      return true;
-    }
-    const trip = isExternalEndpointTripped(endpoint);
-    if (trip.tripped) {
-      emitDiagnostics({ externalTripped: true });
-      fallbackToSystem(trip.reason || 'Внешний сервер отключён на эту сессию (fast-fallback)', 'Внешний сервер');
-      return true;
-    }
-
-    void (async () => {
-      const prepT0 = performance.now();
-      await waitMicCooldown(micWasActive);
-      await hydrateVoicePacks();
-      if (gen !== playbackGeneration) return;
-      const pack = getVoicePackById(options.voicePackId);
-      const controller = new AbortController();
-      activeServerAbort = controller;
-
-      emitDiagnostics({
-        engineUsed: 'external_tts',
-        activePackName: pack?.name ?? 'Внешний сервер',
-        activeVoiceName: 'Внешний RVC/TTS',
-        status: 'loading',
-        fallbackActive: false,
-        externalTripped: false,
-        lastEvent: 'запрос внешнего TTS/RVC…',
-        lastError: null,
-      });
-
-      try {
-        const res = await synthesizeWithExternalEndpoint(endpoint, clean, {
-          packId: pack?.id,
-          packName: pack?.name,
-          speakerId: options.onnxSpeakerId,
-          rate: options.rate,
-          pitch: options.pitch,
-          signal: controller.signal,
-        });
-        if (gen !== playbackGeneration) return;
-        const url = URL.createObjectURL(res.blob);
-        const startT0 = performance.now();
-        await playAudioUrlOnSharedEl(url, true, {
-          volume,
-          rate: 1,
-          gen,
-          engineUsed: 'external_tts',
-          voiceLabel: pack?.name ?? 'Внешний RVC/TTS',
-          packName: pack?.name ?? 'Внешний сервер',
-          synthesisMs: res.synthesisMs,
-          onStart: () => {
-            emitDiagnostics({
-              prepMs: Math.max(0, Math.round(performance.now() - prepT0) - res.synthesisMs),
-              synthesisMs: res.synthesisMs,
-              startMs: Math.round(performance.now() - startT0),
-            });
-            options.onStart?.();
-          },
-          onEnded: options.onEnd,
-          onError: (err) => fallbackToSystem(err.message, pack?.name ?? 'Внешний сервер'),
-        });
-      } catch (err: unknown) {
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-        emitDiagnostics({ externalTripped: true });
-        fallbackToSystem(err instanceof Error ? err.message : 'Ошибка внешнего TTS/RVC', pack?.name ?? 'Внешний сервер');
-      } finally {
-        if (activeServerAbort === controller) activeServerAbort = null;
-      }
-    })();
-    return true;
-  }
-
-  // Routes 4 & 5: Server Gemini HD TTS or Browser SpeechSynthesis (with Auto fallback)
-  startBrowserOrServer(clean, options, gen, micWasActive, false);
-  return true;
+  updateStatus({ speaking: false, engine: 'none', phase: 'idle' }, 'остановлено');
 }
 
-function startBrowserOrServer(
-  clean: string,
-  options: SpeakOptions,
-  gen: number,
-  micWasActive: boolean,
-  isFallback: boolean,
-): void {
-  const engine: AgentTtsEngine = options.engine ?? 'auto';
-  const volume = Math.max(0.1, Math.min(1, options.volume ?? 1));
+export function isSpeaking(): boolean {
+  return currentStatus.speaking;
+}
 
-  if (!isFallback) {
-    emitDiagnostics({ activePackName: '—', fallbackActive: false, synthesisMs: 0 });
-  }
-
-  // If user explicitly picked Server HD TTS
-  if (engine === 'server') {
-    void playViaServerTts(clean, options, gen);
-    return;
-  }
-
-  // If SpeechSynthesis API is completely missing
-  if (!isTtsSupported()) {
-    if (engine === 'auto') {
-      void playViaServerTts(clean, options, gen, 'SpeechSynthesis отсутствует');
-      return;
+export async function playReactionClip(
+  preset: AgentPresetId,
+  slot: ReactionClipSlot,
+  volume = 0.85,
+): Promise<boolean> {
+  const ctx = getSharedAudioContext();
+  if (!ctx) return false;
+  try {
+    await releaseMicrophoneAndWait();
+    const buf = await getDecodedReactionBuffer(preset, slot, ctx);
+    if (!buf) return false;
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
     }
-    const msg = 'SpeechSynthesis API не поддерживается этим браузером.';
-    emitDiagnostics({
-      engineUsed: 'none',
-      status: 'error',
-      lastEvent: 'ERROR: api-unsupported',
-      lastError: msg,
+    if (currentAudioSource) {
+      try {
+        currentAudioSource.stop();
+        currentAudioSource.disconnect();
+      } catch {
+        // Ignore
+      }
+      currentAudioSource = null;
+    }
+    const src = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    gain.gain.value = Math.max(0.05, Math.min(1, volume));
+    src.buffer = buf;
+    src.connect(gain);
+    gain.connect(ctx.destination);
+    currentAudioSource = src;
+    src.onended = () => {
+      if (currentAudioSource === src) currentAudioSource = null;
+      if (!currentStatus.speaking) {
+        updateStatus({ engine: 'none', phase: 'done' }, 'реакция проиграна');
+      }
+    };
+    src.start(0);
+    autoplayUnlocked = true;
+    updateStatus({ engine: 'clip', phase: 'playing', lastError: null }, `реакция ${slot} (<10мс)`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchCloudTtsStatus(): Promise<CloudTtsStatus> {
+  try {
+    const res = await fetch('/api/agent/tts/status', { cache: 'no-store' });
+    if (!res.ok) return { fishAudioConfigured: false, elevenlabsConfigured: false };
+    const data = (await res.json()) as Partial<CloudTtsStatus>;
+    return {
+      fishAudioConfigured: Boolean(data.fishAudioConfigured),
+      elevenlabsConfigured: Boolean(data.elevenlabsConfigured),
+    };
+  } catch {
+    return { fishAudioConfigured: false, elevenlabsConfigured: false };
+  }
+}
+
+async function tryCloudTts(
+  provider: 'fish_audio' | 'elevenlabs',
+  voiceId: string,
+  text: string,
+  volume: number,
+  token: number,
+  opts: SpeakOptions,
+  replay: () => void,
+): Promise<{ played: boolean; blocked: boolean; error: string | null }> {
+  if (Date.now() < cloudCircuitOpenUntil) {
+    return { played: false, blocked: false, error: lastCloudError || 'облачный голос на паузе (circuit breaker)' };
+  }
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), CLOUD_TIMEOUT_MS);
+
+  try {
+    const res = await fetch('/api/agent/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider, voiceId, text }),
+      signal: controller.signal,
     });
-    options.onError?.(msg, 'api-unsupported');
-    options.onEnd?.();
+
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const j = (await res.json()) as { error?: string };
+        if (j.error) msg = j.error;
+      } catch {
+        // Ignore non-JSON error
+      }
+      cloudCircuitOpenUntil = Date.now() + CLOUD_COOLDOWN_MS;
+      lastCloudError = msg;
+      return { played: false, blocked: false, error: msg };
+    }
+
+    const blob = await res.blob();
+    if (token !== currentSpeakToken) return { played: true, blocked: false, error: null };
+    if (blob.size === 0) {
+      cloudCircuitOpenUntil = Date.now() + CLOUD_COOLDOWN_MS;
+      return { played: false, blocked: false, error: 'пустое аудио' };
+    }
+
+    const url = URL.createObjectURL(blob);
+    currentCloudObjectUrl = url;
+    const audio = new Audio(url);
+    audio.volume = Math.max(0.05, Math.min(1, volume));
+    currentCloudAudio = audio;
+
+    audio.onplay = () => {
+      if (token !== currentSpeakToken) return;
+      autoplayUnlocked = true;
+      updateStatus(
+        { speaking: true, engine: 'cloud', phase: 'playing', lastError: null, lastErrorCode: null, selectedVoiceName: provider },
+        `onstart (${provider})`,
+      );
+      opts.onStart?.();
+    };
+    audio.onended = () => {
+      if (currentCloudObjectUrl === url) {
+        URL.revokeObjectURL(url);
+        currentCloudObjectUrl = null;
+      }
+      if (currentCloudAudio === audio) currentCloudAudio = null;
+      if (token !== currentSpeakToken) return;
+      updateStatus({ speaking: false, engine: 'none', phase: 'done' }, `onend (${provider})`);
+      opts.onEnd?.();
+    };
+    audio.onerror = () => {
+      if (currentCloudObjectUrl === url) {
+        URL.revokeObjectURL(url);
+        currentCloudObjectUrl = null;
+      }
+      if (currentCloudAudio === audio) currentCloudAudio = null;
+    };
+
+    try {
+      await audio.play();
+      lastCloudError = null;
+      return { played: true, blocked: false, error: null };
+    } catch (playErr: unknown) {
+      const isBlocked = playErr instanceof Error && playErr.name === 'NotAllowedError';
+      if (currentCloudObjectUrl === url) {
+        URL.revokeObjectURL(url);
+        currentCloudObjectUrl = null;
+      }
+      currentCloudAudio = null;
+      if (isBlocked) {
+        const msg = 'Браузер заблокировал автовоспроизведение (NotAllowedError).';
+        updateStatus({ speaking: false, engine: 'none', phase: 'blocked', lastError: msg, lastErrorCode: 'NotAllowedError' }, msg);
+        opts.onBlocked?.(replay, msg);
+        return { played: false, blocked: true, error: msg };
+      }
+      return { played: false, blocked: false, error: playErr instanceof Error ? playErr.message : 'ошибка play()' };
+    }
+  } catch (err: unknown) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    const msg = isAbort ? 'таймаут облачного голоса (2.5с)' : 'сетевая ошибка облачного голоса';
+    cloudCircuitOpenUntil = Date.now() + CLOUD_COOLDOWN_MS;
+    lastCloudError = msg;
+    return { played: false, blocked: false, error: msg };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function speakWithWebSpeech(
+  cleanText: string,
+  opts: SpeakOptions,
+  token: number,
+  replay: () => void,
+  attempt: 1 | 2,
+): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    const msg = 'Браузер не поддерживает Web Speech API (speechSynthesis).';
+    updateStatus({ speaking: false, engine: 'none', phase: 'error', lastError: msg, lastErrorCode: 'NO_TTS' }, msg);
+    opts.onError?.(msg);
+    opts.onEnd?.();
     return;
   }
 
   const synth = window.speechSynthesis;
-  const wasBusy = synth.speaking || synth.pending;
-  if (wasBusy) {
+  const gender: AgentVoiceGender = opts.gender ?? 'female';
+  const voice = pickVoice(opts.voiceUri, gender);
+  const voiceLabel = voice ? `${voice.name} (${voice.lang})` : 'системный голос по умолчанию';
+  const chunks = chunkText(cleanText);
+  const pitch = Math.max(0.7, Math.min(1.3, opts.pitch ?? 1));
+  const rate = Math.max(0.8, Math.min(1.3, opts.rate ?? 1));
+  const volume = Math.max(0.05, Math.min(1, opts.volume ?? 1));
+
+  // Hard reset stuck queue before queuing fresh speech
+  try {
+    synth.cancel();
+  } catch {
+    // Ignore
+  }
+  activeUtterances.clear();
+
+  updateStatus(
+    {
+      speaking: true,
+      engine: 'web_speech',
+      phase: 'starting',
+      lastError: null,
+      lastErrorCode: null,
+      selectedVoiceName: voiceLabel,
+    },
+    attempt === 1 ? 'ожидание onstart…' : 'повтор #2: ожидание onstart…',
+  );
+
+  window.setTimeout(() => {
+    if (token !== currentSpeakToken) return;
     try {
-      synth.cancel();
+      synth.resume();
     } catch {
-      // Ignore cancel errors
-    }
-  }
-
-  // Calculate delay: mic release cooldown (180ms) or cancel settle delay (60ms)
-  const sinceMic = Date.now() - lastMicReleaseAt;
-  const micWait = micWasActive ? MIC_COOLDOWN_MS : (sinceMic < MIC_COOLDOWN_MS ? MIC_COOLDOWN_MS - sinceMic : 0);
-  const delayMs = Math.max(wasBusy ? CANCEL_DELAY_MS : 0, micWait);
-
-  emitDiagnostics({
-    engineUsed: 'browser',
-    status: 'loading',
-    volumePct: Math.round(volume * 100),
-    lastEvent: delayMs > 0 ? `ожидание аудиоканала (${delayMs} мс)…` : 'подготовка голоса…',
-    lastError: null,
-  });
-
-  const startBrowserQueue = async () => {
-    if (gen !== playbackGeneration) return;
-
-    // Wait briefly for voices if empty (never blocks speaking even if 0 returned!)
-    const voices = readSystemVoices().length > 0 ? readSystemVoices() : await waitForVoices(1200);
-    if (gen !== playbackGeneration) return;
-
-    const counts = getVoiceCounts();
-    const sel = pickBestVoiceDetailed(
-      options.gender,
-      options.voiceUri,
-      options.pitch,
-      options.rate,
-    );
-
-    emitDiagnostics({
-      totalVoices: counts.total,
-      ruVoicesCount: counts.ru,
-      activeVoiceName: sel.voice ? sel.voice.name : 'Системный (по умолчанию)',
-      activeVoiceLang: sel.lang,
-      genderMatched: sel.genderMatched,
-      singleVoiceAdaptation: sel.singleVoiceAdaptation,
-      volumePct: Math.round(volume * 100),
-      pitch: sel.effectivePitch,
-      rate: sel.effectiveRate,
-      engineUsed: 'browser',
-    });
-
-    // If literally 0 voices in OS/browser and engine === 'auto', fall back straight to Gemini TTS
-    if (voices.length === 0 && engine === 'auto') {
-      void playViaServerTts(clean, options, gen, '0 голосов в браузере');
-      return;
+      // Ignore
     }
 
-    const chunks = splitIntoSpeechChunks(clean, MAX_CHUNK_LEN);
-    let chunkIndex = 0;
+    let chunkIdx = 0;
     let startedAny = false;
-    let failed = false;
 
-    const clearWatchdog = () => {
-      if (startWatchdogId !== null) {
-        window.clearTimeout(startWatchdogId);
-        startWatchdogId = null;
-      }
-    };
-
-    const failAndMaybeFallback = (code: string) => {
-      if (failed || gen !== playbackGeneration) return;
-      failed = true;
-      clearWatchdog();
-      if (resumeKeepAliveId !== null) {
-        window.clearInterval(resumeKeepAliveId);
-        resumeKeepAliveId = null;
-      }
-      activeUtterances.clear();
-
-      // Cancel stuck synth queue safely
-      try {
-        if (synth.speaking || synth.pending) synth.cancel();
-      } catch {
-        // Ignore
-      }
-
-      const humanMsg = formatTtsErrorCode(code);
-      if (engine === 'auto') {
-        void playViaServerTts(clean, options, gen, `ERROR ${code}`);
-        return;
-      }
-
-      emitDiagnostics({
-        status: 'error',
-        lastEvent: `ERROR: ${code}`,
-        lastError: humanMsg,
-      });
-      options.onError?.(humanMsg, code);
-      options.onEnd?.();
-    };
-
-    // Chrome/Edge keep-alive: every 10s briefly pause()/resume() to prevent mid-sentence silence bug
-    resumeKeepAliveId = window.setInterval(() => {
-      if (gen !== playbackGeneration) {
-        if (resumeKeepAliveId !== null) {
-          window.clearInterval(resumeKeepAliveId);
-          resumeKeepAliveId = null;
-        }
-        return;
-      }
-      try {
-        if (synth.speaking) {
-          synth.pause();
-          synth.resume();
-        }
-      } catch {
-        // Ignore
-      }
-    }, 10000);
-
-    const speakNextChunk = () => {
-      if (gen !== playbackGeneration || failed) return;
-      if (chunkIndex >= chunks.length) {
+    const speakNext = () => {
+      if (token !== currentSpeakToken) return;
+      if (chunkIdx >= chunks.length) {
         clearWatchdog();
-        if (resumeKeepAliveId !== null) {
-          window.clearInterval(resumeKeepAliveId);
-          resumeKeepAliveId = null;
-        }
-        emitDiagnostics({
-          status: 'completed',
-          lastEvent: 'completed (onend OK)',
-          lastError: null,
-        });
-        options.onEnd?.();
+        activeUtterances.clear();
+        updateStatus({ speaking: false, engine: 'none', phase: 'done' }, 'onstart → onend OK');
+        opts.onEnd?.();
         return;
       }
 
-      const chunk = chunks[chunkIndex];
-      chunkIndex += 1;
+      const utt = new SpeechSynthesisUtterance(chunks[chunkIdx]);
+      utt.lang = voice?.lang || 'ru-RU';
+      if (voice) utt.voice = voice;
+      utt.pitch = pitch;
+      utt.rate = rate;
+      utt.volume = volume;
+      activeUtterances.add(utt);
+
+      if (chunkIdx === 0) {
+        clearWatchdog();
+        watchdogTimer = window.setTimeout(() => {
+          if (token !== currentSpeakToken || startedAny) return;
+          try {
+            synth.cancel();
+          } catch {
+            // Ignore
+          }
+          activeUtterances.clear();
+          if (attempt === 1) {
+            speakWithWebSpeech(cleanText, opts, token, replay, 2);
+            return;
+          }
+          const ruCount = getRussianVoices().length;
+          const hint =
+            ruCount === 0
+              ? 'В системе нет RU-голоса и очередь TTS не запустилась (TTS_STUCK_OR_BLOCKED). Установите русский пакет речи в ОС или откройте в Chrome/Edge.'
+              : 'Голосовой движок не стартовал за 1.5с (TTS_STUCK_OR_BLOCKED). Нажмите воспроизведение вручную или проверьте звук вкладки.';
+          updateStatus(
+            { speaking: false, engine: 'none', phase: 'blocked', lastError: hint, lastErrorCode: 'TTS_STUCK_OR_BLOCKED' },
+            'TTS_STUCK_OR_BLOCKED (1500мс)',
+          );
+          opts.onBlocked?.(replay, hint);
+          opts.onError?.(hint);
+          opts.onEnd?.();
+        }, WATCHDOG_TIMEOUT_MS);
+      }
+
+      utt.onstart = () => {
+        if (token !== currentSpeakToken) return;
+        startedAny = true;
+        clearWatchdog();
+        autoplayUnlocked = true;
+        updateStatus(
+          { speaking: true, engine: 'web_speech', phase: 'playing', lastError: null, lastErrorCode: null },
+          `onstart (${chunkIdx + 1}/${chunks.length})`,
+        );
+        if (chunkIdx === 0) opts.onStart?.();
+      };
+
+      utt.onend = () => {
+        activeUtterances.delete(utt);
+        if (token !== currentSpeakToken) return;
+        chunkIdx += 1;
+        speakNext();
+      };
+
+      utt.onerror = (ev) => {
+        activeUtterances.delete(utt);
+        clearWatchdog();
+        if (token !== currentSpeakToken) return;
+        const code = ev.error || 'unknown';
+        if (code === 'canceled' || code === 'interrupted') {
+          updateStatus({ speaking: false, engine: 'none', phase: 'idle' }, `прервано (${code})`);
+          return;
+        }
+        if (code === 'not-allowed') {
+          const msg = 'Браузер заблокировал озвучку (not-allowed). Нажмите кнопку воспроизведения.';
+          updateStatus({ speaking: false, engine: 'none', phase: 'blocked', lastError: msg, lastErrorCode: code }, msg);
+          opts.onBlocked?.(replay, msg);
+          opts.onError?.(msg);
+          opts.onEnd?.();
+          return;
+        }
+        const msg = `Ошибка синтеза речи: ${code}`;
+        updateStatus({ speaking: false, engine: 'none', phase: 'error', lastError: msg, lastErrorCode: code }, msg);
+        opts.onError?.(msg);
+        opts.onEnd?.();
+      };
 
       try {
-        const utter = new SpeechSynthesisUtterance(chunk);
-        if (sel.voice) {
-          utter.voice = sel.voice;
-        }
-        utter.lang = sel.lang;
-        utter.pitch = sel.effectivePitch;
-        utter.rate = sel.effectiveRate;
-        utter.volume = volume;
-
-        // CRITICAL: keep strong reference so Chrome GC cannot kill the utterance
-        activeUtterances.add(utter);
-
-        utter.onstart = () => {
-          if (gen !== playbackGeneration) {
-            activeUtterances.delete(utter);
-            return;
-          }
-          clearWatchdog();
-          if (!startedAny) {
-            startedAny = true;
-            emitDiagnostics({
-              status: 'speaking',
-              lastEvent: `speaking (onstart OK, чанк ${chunkIndex}/${chunks.length})`,
-              lastError: null,
-            });
-            options.onStart?.();
-          } else {
-            emitDiagnostics({
-              status: 'speaking',
-              lastEvent: `speaking (чанк ${chunkIndex}/${chunks.length})`,
-            });
-          }
-        };
-
-        utter.onend = () => {
-          activeUtterances.delete(utter);
-          if (gen !== playbackGeneration || failed) return;
-          speakNextChunk();
-        };
-
-        utter.onerror = (event) => {
-          activeUtterances.delete(utter);
-          if (gen !== playbackGeneration || failed) return;
-          const code = event.error || 'unknown';
-          if (code === 'canceled' || code === 'interrupted') {
-            return;
-          }
-          failAndMaybeFallback(code);
-        };
-
-        if (chunkIndex === 1) {
-          startWatchdogId = window.setTimeout(() => {
-            if (!startedAny && !failed && gen === playbackGeneration) {
-              failAndMaybeFallback('timeout-no-start');
-            }
-          }, START_WATCHDOG_MS);
-        }
-
-        synth.resume();
-        synth.speak(utter);
-      } catch {
-        failAndMaybeFallback('speak-exception');
-      }
-    };
-
-    speakNextChunk();
-  };
-
-  if (delayMs > 0) {
-    pendingTimerId = window.setTimeout(() => {
-      pendingTimerId = null;
-      void startBrowserQueue();
-    }, delayMs);
-  } else {
-    void startBrowserQueue();
-  }
-}
-
-// ---------- Streaming TTS Sentence Queue ----------
-
-const streamingQueue: string[] = [];
-let streamingActive = false;
-let streamingOptions: SpeakOptions | null = null;
-let streamingCursor = 0;
-
-export function resetStreamingSpeech(): void {
-  streamingQueue.length = 0;
-  streamingActive = false;
-  streamingOptions = null;
-  streamingCursor = 0;
-}
-
-function drainStreamingQueue(): void {
-  if (streamingActive || streamingQueue.length === 0 || !streamingOptions) return;
-  const nextSentence = streamingQueue.shift()!;
-  const opts = streamingOptions;
-  streamingActive = true;
-  speakText(nextSentence, {
-    ...opts,
-    onStart: () => opts.onStart?.(),
-    onEnd: () => {
-      streamingActive = false;
-      if (streamingQueue.length > 0) {
-        drainStreamingQueue();
-      } else {
+        synth.speak(utt);
+      } catch (err: unknown) {
+        clearWatchdog();
+        activeUtterances.delete(utt);
+        const msg = `Не удалось запустить speechSynthesis: ${err instanceof Error ? err.message : 'ошибка'}`;
+        updateStatus({ speaking: false, engine: 'none', phase: 'error', lastError: msg, lastErrorCode: 'SPEAK_THROW' }, msg);
+        opts.onError?.(msg);
         opts.onEnd?.();
       }
-    },
-    onError: (msg, code) => {
-      streamingActive = false;
-      streamingQueue.length = 0;
-      opts.onError?.(msg, code);
-    },
-  });
+    };
+
+    speakNext();
+  }, 75);
 }
 
-/**
- * Feeds growing `reply_delta` text from SSE into TTS: speaks each completed sentence
- * immediately while the rest of the JSON response is still generating!
- */
-export function feedStreamingSpeechDelta(fullReplyPrefix: string, options: SpeakOptions): void {
-  if (!options) return;
-  streamingOptions = options;
-  const unseen = fullReplyPrefix.slice(streamingCursor);
-  // Look for complete sentence boundary (. ! ? followed by space)
-  const boundaryRe = /^(.*?[.!?])(?:\s+|$)/;
-  let remaining = unseen;
-  while (remaining.length > 0) {
-    const m = remaining.match(boundaryRe);
-    if (!m) break;
-    const sentence = m[1].trim();
-    const consumed = m[0].length;
-    // Wait until a real chunk (>= 12 chars) is complete
-    if (sentence.length >= 12) {
-      streamingCursor += consumed;
-      remaining = remaining.slice(consumed);
-      streamingQueue.push(sentence);
-      drainStreamingQueue();
-    } else {
-      break;
+export async function speakText(opts: SpeakOptions): Promise<void> {
+  const cleanText = cleanTextForSpeech(opts.text);
+  if (!cleanText) {
+    opts.onEnd?.();
+    return;
+  }
+
+  stopSpeaking();
+  const token = currentSpeakToken;
+  const replay = () => {
+    unlockAudioAndSpeech();
+    void speakText(opts);
+  };
+
+  await releaseMicrophoneAndWait();
+  if (token !== currentSpeakToken) return;
+
+  const provider: AgentVoiceProvider = opts.provider ?? 'hybrid';
+  const cloudVoiceId = (opts.cloudVoiceId ?? '').trim();
+  const volume = opts.volume ?? 1;
+
+  if (cloudVoiceId && (provider === 'fish_audio' || provider === 'elevenlabs' || provider === 'hybrid')) {
+    const cloudProvider: 'fish_audio' | 'elevenlabs' =
+      provider === 'elevenlabs' ? 'elevenlabs' : 'fish_audio';
+    const cloudRes = await tryCloudTts(cloudProvider, cloudVoiceId, cleanText, volume, token, opts, replay);
+    if (cloudRes.played || cloudRes.blocked || token !== currentSpeakToken) return;
+    if (provider !== 'hybrid' && cloudRes.error) {
+      updateStatus({ lastError: `${cloudRes.error} → переключение на браузерный голос` }, 'fallback → Web Speech');
     }
   }
+
+  speakWithWebSpeech(cleanText, opts, token, replay, 1);
 }
 
-export function finishStreamingSpeech(finalText: string, options: SpeakOptions): void {
-  streamingOptions = options;
-  const tail = finalText.slice(streamingCursor).trim();
-  if (tail.length > 0) {
-    streamingCursor = finalText.length;
-    streamingQueue.push(tail);
-    drainStreamingQueue();
-  } else if (!streamingActive && streamingQueue.length === 0 && streamingCursor === 0) {
-    // Nothing was streamed yet; speak the whole final text normally
-    speakText(finalText, options);
+export function isSpeechRecognitionSupported(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
+  return Boolean(w.SpeechRecognition || w.webkitSpeechRecognition);
+}
+
+async function releaseMicrophoneAndWait(): Promise<void> {
+  const hadActive = Boolean(activeRecognition || activeMediaStream);
+  try {
+    activeRecognition?.abort?.();
+  } catch {
+    // Ignore
+  }
+  activeRecognition = null;
+
+  if (activeMediaStream) {
+    try {
+      for (const track of activeMediaStream.getTracks()) {
+        track.stop();
+      }
+    } catch {
+      // Ignore
+    }
+    activeMediaStream = null;
+  }
+
+  if (hadActive) {
+    lastSttStoppedAt = Date.now();
+  }
+
+  const elapsed = Date.now() - lastSttStoppedAt;
+  if (lastSttStoppedAt > 0 && elapsed < STT_RELEASE_COOLDOWN_MS) {
+    await new Promise<void>((r) => window.setTimeout(r, STT_RELEASE_COOLDOWN_MS - elapsed));
   }
 }
 
-// ---------- STT (Web Speech API) ----------
-
-interface SpeechRecognitionAlternativeLike {
-  transcript: string;
-}
-interface SpeechRecognitionResultLike {
-  isFinal: boolean;
-  0: SpeechRecognitionAlternativeLike;
-}
-interface SpeechRecognitionEventLike {
-  resultIndex: number;
-  results: ArrayLike<SpeechRecognitionResultLike>;
-}
-interface SpeechRecognitionLike {
-  lang: string;
-  interimResults: boolean;
-  continuous: boolean;
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((event: { error?: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-}
-
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
-
-function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as {
-    SpeechRecognition?: SpeechRecognitionCtor;
-    webkitSpeechRecognition?: SpeechRecognitionCtor;
-  };
-  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
-}
-
-export function isSttSupported(): boolean {
-  return getSpeechRecognitionCtor() !== null;
-}
-
-export interface SttController {
-  stop: () => void;
-  abort: () => void;
-}
-
-export function startSpeechRecognition(callbacks: {
-  onInterim?: (text: string) => void;
-  onFinal?: (text: string) => void;
-  onError?: (message: string) => void;
+export function startListening(callbacks: {
+  onTranscript: (text: string, isFinal: boolean) => void;
+  onError?: (reason: string) => void;
   onEnd?: () => void;
-}): SttController | null {
-  const Ctor = getSpeechRecognitionCtor();
-  if (!Ctor) {
-    callbacks.onError?.('Ваш браузер не поддерживает голосовой ввод (Web Speech API). Используйте текст.');
-    callbacks.onEnd?.();
+}): RecognitionHandle | null {
+  if (!isSpeechRecognitionSupported()) {
+    callbacks.onError?.('Распознавание речи не поддерживается в этом браузере.');
     return null;
   }
-
-  // Stop TTS before opening the mic so the mic does not record the agent
   stopSpeaking();
-  releaseMicrophoneForSpeech(true);
-
-  let finalTranscript = '';
-  const recognition = new Ctor();
-  recognition.lang = 'ru-RU';
-  recognition.interimResults = true;
-  recognition.continuous = false;
-
-  const ctrl: SttController = {
-    stop: () => {
-      if (activeRecognitionCtrl === ctrl) {
-        activeRecognitionCtrl = null;
-        lastMicReleaseAt = Date.now();
-      }
-      try {
-        recognition.stop();
-      } catch {
-        // Ignore stop errors
-      }
-    },
-    abort: () => {
-      if (activeRecognitionCtrl === ctrl) {
-        activeRecognitionCtrl = null;
-        lastMicReleaseAt = Date.now();
-      }
-      try {
-        recognition.abort();
-      } catch {
-        // Ignore abort errors
-      }
-    },
+  const w = window as unknown as {
+    SpeechRecognition?: new () => {
+      lang: string;
+      interimResults: boolean;
+      maxAlternatives: number;
+      onresult: ((e: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+      onerror: ((e: { error?: string }) => void) | null;
+      onend: (() => void) | null;
+      start: () => void;
+      stop: () => void;
+      abort: () => void;
+    };
+    webkitSpeechRecognition?: new () => {
+      lang: string;
+      interimResults: boolean;
+      maxAlternatives: number;
+      onresult: ((e: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+      onerror: ((e: { error?: string }) => void) | null;
+      onend: (() => void) | null;
+      start: () => void;
+      stop: () => void;
+      abort: () => void;
+    };
   };
+  const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
+  if (!Ctor) return null;
 
-  recognition.onresult = (event) => {
-    let interim = '';
-    for (let i = event.resultIndex; i < event.results.length; i += 1) {
+  const rec = new Ctor();
+  rec.lang = 'ru-RU';
+  rec.interimResults = true;
+  rec.maxAlternatives = 1;
+  activeRecognition = rec;
+
+  rec.onresult = (event) => {
+    let combined = '';
+    let isFinal = false;
+    for (let i = 0; i < event.results.length; i += 1) {
       const res = event.results[i];
-      const chunk = res[0]?.transcript ?? '';
-      if (res.isFinal) finalTranscript += chunk;
-      else interim += chunk;
+      combined += res[0]?.transcript ?? '';
+      if (res.isFinal) isFinal = true;
     }
-    const combined = `${finalTranscript}${interim}`.trim();
-    if (combined) callbacks.onInterim?.(combined);
+    callbacks.onTranscript(combined.trim(), isFinal);
   };
 
-  recognition.onerror = (event) => {
-    const code = event.error ?? '';
-    if (code === 'not-allowed' || code === 'service-not-allowed') {
-      callbacks.onError?.('Доступ к микрофону запрещён. Разрешите микрофон в браузере или напишите текстом.');
-    } else if (code === 'no-speech') {
-      callbacks.onError?.('Речь не распознана — попробуйте ещё раз.');
-    } else if (code !== 'aborted') {
-      callbacks.onError?.('Ошибка распознавания речи. Попробуйте текстовый ввод.');
-    }
+  rec.onerror = (ev) => {
+    if (ev.error === 'aborted' || ev.error === 'no-speech') return;
+    callbacks.onError?.(
+      ev.error === 'not-allowed'
+        ? 'Доступ к микрофону запрещён браузером.'
+        : `Ошибка микрофона: ${ev.error || 'неизвестно'}`,
+    );
   };
 
-  recognition.onend = () => {
-    if (activeRecognitionCtrl === ctrl) {
-      activeRecognitionCtrl = null;
-      lastMicReleaseAt = Date.now();
+  rec.onend = () => {
+    if (activeRecognition === rec) {
+      activeRecognition = null;
+      lastSttStoppedAt = Date.now();
     }
-    const clean = finalTranscript.trim();
-    if (clean) callbacks.onFinal?.(clean);
+    if (activeMediaStream) {
+      for (const track of activeMediaStream.getTracks()) {
+        track.stop();
+      }
+      activeMediaStream = null;
+    }
     callbacks.onEnd?.();
   };
-
-  activeRecognitionCtrl = ctrl;
 
   try {
-    recognition.start();
-  } catch {
-    activeRecognitionCtrl = null;
-    callbacks.onError?.('Не удалось запустить микрофон.');
-    callbacks.onEnd?.();
+    rec.start();
+  } catch (err: unknown) {
+    activeRecognition = null;
+    callbacks.onError?.(err instanceof Error ? err.message : 'Не удалось запустить микрофон.');
     return null;
   }
 
-  return ctrl;
+  return {
+    stop: () => {
+      try {
+        rec.abort();
+      } catch {
+        // Ignore
+      }
+      if (activeRecognition === rec) {
+        activeRecognition = null;
+        lastSttStoppedAt = Date.now();
+      }
+    },
+  };
+}
+
+export function cleanupLegacyVoiceCaches(): void {
+  if (typeof window === 'undefined') return;
+  const legacyDbs = ['netguard_voice_packs', 'netguard_ref_voice_v1'];
+  for (const name of legacyDbs) {
+    try {
+      if (typeof indexedDB !== 'undefined') {
+        indexedDB.deleteDatabase(name);
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+  try {
+    const storage = navigator.storage as { getDirectory?: () => Promise<FileSystemDirectoryHandle> } | undefined;
+    if (storage?.getDirectory) {
+      void storage
+        .getDirectory()
+        .then(async (root) => {
+          for (const dir of ['netguard_voice_packs', 'voice_packs', 'ref_voices']) {
+            try {
+              await root.removeEntry(dir, { recursive: true });
+            } catch {
+              // Entry didn't exist
+            }
+          }
+        })
+        .catch(() => {});
+    }
+  } catch {
+    // Ignore OPFS unsupported
+  }
 }

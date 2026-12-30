@@ -22,7 +22,7 @@ import {
 import {
   AGENT_PRESETS,
   PERMISSION_LABELS,
-  resolveVoicePackIdForPreset,
+  resolveCloudVoiceIdForPreset,
   type AgentCommStyle,
   type AgentConfig,
   type AgentDisplayMode,
@@ -32,10 +32,19 @@ import {
   type AgentPresetId,
   type AgentProactiveFrequency,
   type AgentSpeedMode,
-  type AgentTtsEngine,
   type AgentVoiceGender,
+  type AgentVoiceProvider,
 } from '../../agent/agentConfig';
-import { VoicePackLibrary } from './VoicePackLibrary';
+import {
+  deleteReactionClip,
+  formatClipSize,
+  listReactionClipsForPreset,
+  REACTION_CLIP_SLOTS,
+  saveReactionClip,
+  subscribeReactionClips,
+  type ReactionClipMeta,
+  type ReactionClipSlot,
+} from '../../agent/reactionClipsDb';
 import {
   clearAllLearningMemory,
   deleteLearnedLesson,
@@ -55,19 +64,19 @@ import {
   saveAgentAvatar,
 } from '../../agent/avatarDb';
 import {
-  classifyVoiceGender,
+  fetchCloudTtsStatus,
   getRussianVoices,
-  getVoiceCounts,
-  getVoiceDiagnostics,
-  isTtsSupported,
-  pickBestVoiceDetailed,
+  getVoiceStatus,
+  playReactionClip,
+  playSpeakerTestChime,
+  refreshVoices,
   speakText,
   stopSpeaking,
-  subscribeVoiceDiagnostics,
+  subscribeVoiceStatus,
   subscribeVoicesChange,
-  unlockSpeechSynthesis,
-  waitForVoices,
-  type VoiceDiagnostics,
+  unlockAudioAndSpeech,
+  type CloudTtsStatus,
+  type VoiceStatus,
 } from '../../agent/speechService';
 import { CompanionAvatar, useCustomAvatarUrl } from './CompanionAvatar';
 
@@ -117,7 +126,19 @@ export function AgentSettingsPanel({
   onTriggerProactiveTip,
 }: AgentSettingsPanelProps) {
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const [diag, setDiag] = useState<VoiceDiagnostics>(() => getVoiceDiagnostics());
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>(() => getVoiceStatus());
+  const [cloudStatus, setCloudStatus] = useState<CloudTtsStatus>({
+    fishAudioConfigured: false,
+    elevenlabsConfigured: false,
+  });
+  const [clips, setClips] = useState<Record<ReactionClipSlot, ReactionClipMeta | null>>({
+    greeting: null,
+    success: null,
+    tip: null,
+    praise: null,
+  });
+  const [clipError, setClipError] = useState<string | null>(null);
+  const [chimeFeedback, setChimeFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [refreshingVoices, setRefreshingVoices] = useState(false);
   const [previewMood, setPreviewMood] = useState<AgentMood>('idle');
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -133,7 +154,7 @@ export function AgentSettingsPanel({
   const customChibiUrl = useCustomAvatarUrl('chibi');
 
   useEffect(() => {
-    const unsubDiag = subscribeVoiceDiagnostics(setDiag);
+    const unsubStatus = subscribeVoiceStatus(setVoiceStatus);
     const unsubVoices = subscribeVoicesChange(() => {
       setVoices(getRussianVoices());
     });
@@ -146,18 +167,20 @@ export function AgentSettingsPanel({
     setLessons([...getLessonsSnapshot()]);
     setShortcuts([...getShortcutsSnapshot()]);
     setMetrics(getLearningMetricsSnapshot());
+    void fetchCloudTtsStatus().then(setCloudStatus);
     return () => {
-      unsubDiag();
+      unsubStatus();
       unsubVoices();
       unsubMemory();
     };
   }, []);
 
-  const voiceCounts = useMemo(() => getVoiceCounts(), [voices.length]);
-  const selectedVoiceInfo = useMemo(
-    () => pickBestVoiceDetailed(config.voiceGender, config.voiceUri, config.voicePitch, config.voiceRate),
-    [config.voiceGender, config.voiceUri, config.voicePitch, config.voiceRate, voices.length],
-  );
+  useEffect(() => {
+    void listReactionClipsForPreset(config.preset).then(setClips);
+    return subscribeReactionClips(() => {
+      void listReactionClipsForPreset(config.preset).then(setClips);
+    });
+  }, [config.preset]);
 
   const handleStartEditLesson = (lesson: LearnedLesson) => {
     setEditingLessonId(lesson.id);
@@ -194,10 +217,27 @@ export function AgentSettingsPanel({
 
   const handleRefreshVoices = async () => {
     setRefreshingVoices(true);
-    unlockSpeechSynthesis();
-    await waitForVoices(2500);
-    setVoices(getRussianVoices());
+    unlockAudioAndSpeech();
+    const list = await refreshVoices();
+    setVoices(list);
     setRefreshingVoices(false);
+  };
+
+  const handleTestSpeakers = async () => {
+    unlockAudioAndSpeech();
+    const res = await playSpeakerTestChime(config.voiceVolume);
+    setChimeFeedback({ ok: res.ok, text: res.message });
+    window.setTimeout(() => setChimeFeedback(null), 4000);
+  };
+
+  const handleUploadClip = async (slot: ReactionClipSlot, file: File | undefined) => {
+    if (!file) return;
+    setClipError(null);
+    try {
+      await saveReactionClip(config.preset, slot, file);
+    } catch (err: unknown) {
+      setClipError(err instanceof Error ? err.message : 'Не удалось сохранить клип.');
+    }
   };
 
   const applyPreset = (id: AgentPresetId) => {
@@ -218,27 +258,20 @@ export function AgentSettingsPanel({
     window.setTimeout(() => setPreviewMood('idle'), 1400);
   };
 
-  const handleTestVoice = (overrideGender?: AgentVoiceGender, overrideEngine?: AgentTtsEngine) => {
-    // CRITICAL: unlock synchronously inside user click gesture
-    unlockSpeechSynthesis();
-    const g = overrideGender ?? config.voiceGender;
-    const eng = overrideEngine ?? config.ttsEngine;
-    const sample = g === 'female'
-      ? `Привет! Я ${config.agentName}. Проверка женского голоса завершена — я на связи!`
-      : `Привет! Я ${config.agentName}. Проверка мужского голоса завершена — готов к работе.`;
-    const activePackId = resolveVoicePackIdForPreset(config, config.preset);
-    speakText(sample, {
-      gender: g,
-      preset: config.preset,
-      voiceUri: overrideGender ? '' : config.voiceUri,
-      pitch: overrideGender ? (g === 'male' ? 0.85 : 1.12) : config.voicePitch,
-      rate: config.voiceRate,
+  const handleTestVoice = (overridePreset?: AgentPresetId) => {
+    unlockAudioAndSpeech();
+    const targetPreset = overridePreset ?? config.preset;
+    const p = AGENT_PRESETS[targetPreset];
+    void speakText({
+      text: p.sampleLine,
+      preset: targetPreset,
+      gender: overridePreset ? p.defaultGender : config.voiceGender,
+      voiceUri: overridePreset ? '' : config.voiceUri,
+      pitch: overridePreset ? p.defaultPitch : config.voicePitch,
+      rate: overridePreset ? p.defaultRate : config.voiceRate,
       volume: config.voiceVolume,
-      engine: eng,
-      voicePackId: activePackId || undefined,
-      audioPackMode: config.audioPackMode,
-      externalTtsUrl: config.externalTtsUrl,
-      onnxSpeakerId: activePackId ? (config.onnxSpeakerIds?.[activePackId] ?? 0) : 0,
+      provider: config.voiceProvider,
+      cloudVoiceId: resolveCloudVoiceIdForPreset(config, targetPreset),
       onStart: () => setPreviewMood('talking'),
       onEnd: () => setPreviewMood('idle'),
       onError: () => setPreviewMood('warning'),
@@ -382,7 +415,7 @@ export function AgentSettingsPanel({
                         : 'border-[color:var(--ng-border)] hover:border-amber-400/50'
                     }`}
                   >
-                    <div className="font-display text-xs font-bold text-warm-900 dark:text-white">{p.title}</div>
+                    <div className="font-display text-xs font-bold text-warm-900 dark:text-white">{p.badge} {p.title}</div>
                     <div className="text-[11px] text-warm-600 dark:text-amber-200/70 mt-0.5 leading-snug">
                       {p.subtitle}
                     </div>
@@ -537,11 +570,19 @@ export function AgentSettingsPanel({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
+                  onClick={() => void handleTestSpeakers()}
+                  className="ng-knowledge-button px-3 py-1.5 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <Volume2 size={13} aria-hidden="true" />
+                  Проверка динамиков (Web Audio)
+                </button>
+                <button
+                  type="button"
                   onClick={() => handleTestVoice()}
                   className="ng-bio-btn px-3 py-1.5 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
                 >
                   <Volume2 size={13} aria-hidden="true" />
-                  Тест голоса
+                  Тест голоса персонажа
                 </button>
                 <button
                   type="button"
@@ -554,6 +595,18 @@ export function AgentSettingsPanel({
                 </button>
               </div>
             </div>
+
+            {chimeFeedback && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  chimeFeedback.ok
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
+                    : 'border-rose-500/40 bg-rose-500/10 text-rose-900 dark:text-rose-200'
+                }`}
+              >
+                {chimeFeedback.text}
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
               <label className="flex items-center justify-between gap-2 rounded-lg border border-[color:var(--ng-border)] px-3 py-2 cursor-pointer">
@@ -576,24 +629,22 @@ export function AgentSettingsPanel({
                   onChange={(e) => {
                     const enabled = e.target.checked;
                     if (!enabled) stopSpeaking();
-                    else unlockSpeechSynthesis();
+                    else unlockAudioAndSpeech();
                     onUpdateConfig((prev) => ({ ...prev, ttsMuted: !enabled }));
                   }}
                   className="w-4 h-4 accent-emerald-500 cursor-pointer"
                 />
               </label>
               <select
-                value={config.ttsEngine}
-                aria-label="Движок озвучки"
-                onChange={(e) => onUpdateConfig((prev) => ({ ...prev, ttsEngine: e.target.value as AgentTtsEngine }))}
+                value={config.voiceProvider}
+                aria-label="Режим озвучки"
+                onChange={(e) => onUpdateConfig((prev) => ({ ...prev, voiceProvider: e.target.value as AgentVoiceProvider }))}
                 className="ng-knowledge-input w-full text-xs"
               >
-                <option value="auto">Авто (Браузер → Gemini TTS)</option>
-                <option value="zip_onnx">ZIP ONNX / Piper (в браузере)</option>
-                <option value="zip_audiopack">ZIP Аудио-пак (фразы)</option>
-                <option value="external_tts">Внешний RVC / TTS-сервер</option>
-                <option value="browser">Только браузер (TTS)</option>
-                <option value="server">Gemini HD TTS (сервер)</option>
+                <option value="hybrid">Гибрид (Cloud → Браузер)</option>
+                <option value="web_speech">Только браузер (0 мс)</option>
+                <option value="fish_audio">Fish Audio (через сервер)</option>
+                <option value="elevenlabs">ElevenLabs (через сервер)</option>
               </select>
             </div>
 
@@ -608,7 +659,7 @@ export function AgentSettingsPanel({
                         ...prev,
                         voiceGender: g,
                         voiceUri: '',
-                        voicePitch: g === 'male' ? 0.85 : 1.12,
+                        voicePitch: g === 'male' ? 0.78 : 1.12,
                       }))
                     }
                     className={`flex-1 py-2 rounded-lg border font-semibold cursor-pointer ${
@@ -624,17 +675,17 @@ export function AgentSettingsPanel({
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => handleTestVoice('female')}
+                  onClick={() => handleTestVoice('bro')}
                   className="flex-1 ng-knowledge-button text-xs py-1.5 justify-center"
                 >
-                  Тест Ж
+                  💪 Билли
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleTestVoice('male')}
+                  onClick={() => handleTestVoice('waifu')}
                   className="flex-1 ng-knowledge-button text-xs py-1.5 justify-center"
                 >
-                  Тест М
+                  🎀 Пикми
                 </button>
               </div>
             </div>
@@ -648,15 +699,11 @@ export function AgentSettingsPanel({
                   className="ng-knowledge-input w-full text-xs"
                 >
                   <option value="">Автоподбор ({config.voiceGender === 'male' ? 'Мужской' : 'Женский'} ru-RU)</option>
-                  {voices.map((v) => {
-                    const g = classifyVoiceGender(v);
-                    const tag = g === 'male' ? 'М' : g === 'female' ? 'Ж' : '·';
-                    return (
-                      <option key={v.voiceURI} value={v.voiceURI}>
-                        [{tag}] {v.name} ({v.lang})
-                      </option>
-                    );
-                  })}
+                  {voices.map((v) => (
+                    <option key={v.voiceURI} value={v.voiceURI}>
+                      {v.name} ({v.lang})
+                    </option>
+                  ))}
                 </select>
               </label>
               <button
@@ -677,7 +724,7 @@ export function AgentSettingsPanel({
                 </div>
                 <input
                   type="range"
-                  min={0.1}
+                  min={0.05}
                   max={1}
                   step={0.05}
                   value={config.voiceVolume}
@@ -692,8 +739,8 @@ export function AgentSettingsPanel({
                 </div>
                 <input
                   type="range"
-                  min={0.6}
-                  max={1.5}
+                  min={0.7}
+                  max={1.3}
                   step={0.02}
                   value={config.voicePitch}
                   onChange={(e) => onUpdateConfig((prev) => ({ ...prev, voicePitch: Number(e.target.value) }))}
@@ -707,8 +754,8 @@ export function AgentSettingsPanel({
                 </div>
                 <input
                   type="range"
-                  min={0.7}
-                  max={1.4}
+                  min={0.8}
+                  max={1.3}
                   step={0.02}
                   value={config.voiceRate}
                   onChange={(e) => onUpdateConfig((prev) => ({ ...prev, voiceRate: Number(e.target.value) }))}
@@ -717,99 +764,152 @@ export function AgentSettingsPanel({
               </label>
             </div>
 
-            {/* Live Voice Diagnostics & Exact Latency Profiler */}
-            {(() => {
-              const counts = voiceCounts;
-              const sel = selectedVoiceInfo;
-              const totalCount = Math.max(diag.totalVoices, counts.total);
-              const ruCount = Math.max(diag.ruVoicesCount, counts.ru);
-              const isErr = diag.status === 'error';
-              const isFallback = diag.status === 'fallback' || diag.fallbackActive;
-              const isSpeaking = diag.status === 'speaking';
-              const isOk = diag.status === 'completed';
-              const engineLabel =
-                diag.engineUsed === 'zip_onnx' ? 'ONNX/WASM (Worker)'
-                  : diag.engineUsed === 'zip_audiopack' ? 'Аудио-пак'
-                    : diag.engineUsed === 'external_tts' ? 'Внешний RVC/TTS'
-                      : diag.engineUsed === 'server' ? 'Gemini TTS (prefetch)'
-                        : diag.engineUsed === 'browser' ? 'Браузер'
-                          : 'ожидание';
+            {/* Live step-by-step trace */}
+            <div
+              className={`rounded-xl border p-3 text-[11px] font-mono space-y-1.5 ${
+                voiceStatus.phase === 'error' || voiceStatus.phase === 'blocked'
+                  ? 'border-rose-500/45 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+                  : voiceStatus.phase === 'playing'
+                    ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
+                    : 'border-[color:var(--ng-border)] bg-black/[0.03] dark:bg-white/[0.03] text-warm-700 dark:text-amber-100/80'
+              }`}
+            >
+              <div className="font-sans font-semibold text-xs">Трассировка звука (живой статус)</div>
+              <div className="leading-relaxed break-words">{voiceStatus.traceLine}</div>
+              {voiceStatus.lastError && (
+                <div className="flex items-start gap-1.5 pt-1 text-rose-700 dark:text-rose-300 font-sans text-xs">
+                  <AlertTriangle size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{voiceStatus.lastError}</span>
+                </div>
+              )}
+            </div>
 
-              return (
-                <>
-                  <div
-                    className={`rounded-xl border p-3 text-[11px] font-mono space-y-1.5 ${
-                      isErr
-                        ? 'border-rose-500/50 bg-rose-500/10 text-rose-800 dark:text-rose-200'
-                        : isFallback
-                          ? 'border-amber-500/50 bg-amber-500/10 text-amber-900 dark:text-amber-200'
-                          : isSpeaking
-                            ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
-                            : isOk
-                              ? 'border-sky-500/40 bg-sky-500/10 text-sky-900 dark:text-sky-200'
-                              : 'border-[color:var(--ng-border)] bg-black/[0.03] dark:bg-white/[0.03] text-warm-700 dark:text-amber-100/80'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 font-sans font-semibold text-xs">
-                      <span>Живая диагностика голоса</span>
-                      <span className="font-mono text-[10px] opacity-85">
-                        Движок: {engineLabel} · {diag.status}
-                      </span>
-                    </div>
-                    <div className="rounded-lg border border-black/10 dark:border-white/10 bg-black/[0.03] dark:bg-black/25 px-2.5 py-1.5 text-[10px] tabular-nums">
-                      Подготовка/Кэш: <strong>{diag.prepMs} мс</strong>
-                      {' | '}Синтез/Запрос TTS: <strong>{diag.synthesisMs} мс</strong>
-                      {' | '}Старт звука: <strong>{diag.startMs} мс</strong>
-                      {' | '}Движок: <strong>{engineLabel}</strong>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 leading-snug">
-                      <div>
-                        SpeechSynthesis API: <strong>{isTtsSupported() ? 'Поддерживается' : 'Нет'}</strong>
-                      </div>
-                      <div>
-                        Найдено голосов: <strong>{totalCount} (RU: {ruCount})</strong>
-                      </div>
-                      {diag.activePackName !== '—' && (
-                        <div className="sm:col-span-2 truncate">
-                          Активный .zip пакет: <strong>{diag.activePackName}</strong>
-                        </div>
-                      )}
-                      <div className="sm:col-span-2 truncate">
-                        Активный голос: <strong>{diag.engineUsed === 'browser' ? sel.label : diag.activeVoiceName}</strong>
-                        {' | '}Громкость: <strong>{Math.round(config.voiceVolume * 100)}%</strong>
-                        {' | '}Pitch <strong>{sel.effectivePitch}</strong> / Rate <strong>{sel.effectiveRate}</strong>
-                      </div>
-                      {sel.singleVoiceAdaptation && diag.engineUsed === 'browser' && (
-                        <div className="sm:col-span-2 text-amber-700 dark:text-amber-300 font-sans text-[11px]">
-                          В системе нет отдельных М/Ж русских голосов — применена адаптация тона ({config.voiceGender === 'male' ? 'ниже' : 'выше'}).
-                        </div>
-                      )}
-                      <div className="sm:col-span-2">
-                        Последнее событие: <strong>{diag.lastEvent}</strong>
-                      </div>
-                    </div>
-                    {diag.lastError && (
-                      <div className="flex items-start gap-1.5 pt-1 text-rose-700 dark:text-rose-300 font-sans text-xs">
-                        <AlertTriangle size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
-                        <span>{diag.lastError}</span>
-                      </div>
-                    )}
-                    {totalCount === 0 && !diag.lastError && config.ttsEngine === 'browser' && (
-                      <div className="text-amber-700 dark:text-amber-300 font-sans text-[11px]">
-                        Браузер вернул 0 голосов. Переключите движок на «Авто» или «Gemini HD TTS (сервер)».
-                      </div>
-                    )}
+            {/* Instant Reaction Clips (IndexedDB, max 2 MB each) */}
+            <div className="rounded-xl border border-[color:var(--ng-border)] p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-display text-xs font-bold text-warm-900 dark:text-amber-50">
+                    Мгновенные реакции персонажа ({AGENT_PRESETS[config.preset].badge} {AGENT_PRESETS[config.preset].title})
                   </div>
-
-                  {/* ZIP Voice Pack Library & Auto-Importer */}
-                  <VoicePackLibrary
-                    config={config}
-                    onUpdateConfig={onUpdateConfig}
-                    onPreviewMood={(m) => setPreviewMood(m)}
+                  <div className="text-[11px] text-warm-600 dark:text-amber-200/70">
+                    Короткие .mp3 / .wav / .ogg до 2 МБ — хранятся локально в IndexedDB, старт &lt; 10 мс.
+                  </div>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                  <span>Включить</span>
+                  <input
+                    type="checkbox"
+                    checked={config.reactionClipsEnabled}
+                    onChange={(e) => onUpdateConfig((prev) => ({ ...prev, reactionClipsEnabled: e.target.checked }))}
+                    className="w-4 h-4 accent-emerald-500 cursor-pointer"
                   />
-                </>
-              );
-            })()}
+                </label>
+              </div>
+              {clipError && (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-800 dark:text-rose-200">
+                  {clipError}
+                </div>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                {REACTION_CLIP_SLOTS.map((slot) => {
+                  const meta = clips[slot.id];
+                  return (
+                    <div
+                      key={slot.id}
+                      className="rounded-lg border border-[color:var(--ng-border)] p-2.5 flex flex-col gap-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-warm-900 dark:text-amber-50">{slot.label}</div>
+                          <div className="text-[10px] text-warm-600 dark:text-amber-200/65 truncate">
+                            {meta ? `${meta.fileName} (${formatClipSize(meta.sizeBytes)})` : slot.hint}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <label className="ng-knowledge-button px-2 py-1 text-[11px] cursor-pointer inline-flex items-center gap-1">
+                          <Upload size={11} aria-hidden="true" />
+                          {meta ? 'Заменить' : 'Загрузить'}
+                          <input
+                            type="file"
+                            accept=".mp3,.wav,.ogg,audio/mpeg,audio/wav,audio/ogg"
+                            className="sr-only"
+                            onChange={(e) => {
+                              void handleUploadClip(slot.id, e.target.files?.[0]);
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                        {meta && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                unlockAudioAndSpeech();
+                                void playReactionClip(config.preset, slot.id, config.voiceVolume);
+                              }}
+                              className="ng-knowledge-button px-2 py-1 text-[11px] cursor-pointer inline-flex items-center gap-1"
+                            >
+                              <Volume2 size={11} aria-hidden="true" />
+                              Пуск
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void deleteReactionClip(config.preset, slot.id)}
+                              className="ng-knowledge-button px-2 py-1 text-[11px] text-rose-500 cursor-pointer inline-flex items-center gap-1"
+                            >
+                              <Trash2 size={11} aria-hidden="true" />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Optional Cloud Voice API IDs (server-side keys only — never input keys in UI) */}
+            <div className="rounded-xl border border-[color:var(--ng-border)] p-3.5 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-display text-xs font-bold text-warm-900 dark:text-amber-50">
+                  Облачный Voice API (опционально)
+                </div>
+                <div className="flex flex-wrap gap-2 text-[10px] font-mono">
+                  <span className={cloudStatus.fishAudioConfigured ? 'text-emerald-600 dark:text-emerald-300' : 'text-warm-500 dark:text-amber-200/55'}>
+                    Fish Audio: {cloudStatus.fishAudioConfigured ? 'ключ задан' : 'нет ключа'}
+                  </span>
+                  <span className={cloudStatus.elevenlabsConfigured ? 'text-emerald-600 dark:text-emerald-300' : 'text-warm-500 dark:text-amber-200/55'}>
+                    ElevenLabs: {cloudStatus.elevenlabsConfigured ? 'ключ задан' : 'нет ключа'}
+                  </span>
+                </div>
+              </div>
+              <p className="text-[11px] text-warm-600 dark:text-amber-200/70">
+                API-ключи задаются только на сервере (<code>FISH_AUDIO_API_KEY</code>, <code>ELEVENLABS_API_KEY</code>). Здесь указываются только публичные Voice ID.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-[11px] text-warm-700 dark:text-amber-100/80">💪 Voice ID для Билли</span>
+                  <input
+                    type="text"
+                    value={config.billyVoiceId}
+                    onChange={(e) => onUpdateConfig((prev) => ({ ...prev, billyVoiceId: e.target.value.slice(0, 80) }))}
+                    placeholder="Публичный ID голоса"
+                    className="ng-knowledge-input w-full text-xs font-mono"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-warm-700 dark:text-amber-100/80">🎀 Voice ID для Пикми</span>
+                  <input
+                    type="text"
+                    value={config.pickmeVoiceId}
+                    onChange={(e) => onUpdateConfig((prev) => ({ ...prev, pickmeVoiceId: e.target.value.slice(0, 80) }))}
+                    placeholder="Публичный ID голоса"
+                    className="ng-knowledge-input w-full text-xs font-mono"
+                  />
+                </label>
+              </div>
+            </div>
           </section>
 
           {/* 4. Permissions */}

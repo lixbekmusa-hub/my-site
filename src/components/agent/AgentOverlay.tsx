@@ -50,21 +50,16 @@ import {
   type AgentActionHandlers,
 } from '../../agent/siteActions';
 import {
-  feedStreamingSpeechDelta,
-  finishStreamingSpeech,
-  isSttSupported,
-  playVoicePackReaction,
-  resetStreamingSpeech,
+  isSpeechRecognitionSupported,
+  playReactionClip,
   speakText,
-  startSpeechRecognition,
+  startListening as startSpeechRec,
   stopSpeaking,
-  unlockSpeechSynthesis,
+  unlockAudioAndSpeech,
+  type RecognitionHandle,
   type SpeakOptions,
-  type SttController,
 } from '../../agent/speechService';
-import { resolveVoicePackIdForPreset } from '../../agent/agentConfig';
-import { warmupOnnxPack } from '../../agent/onnxTtsEngine';
-import { getVoicePackById, hydrateVoicePacks } from '../../agent/voicePackDb';
+import { resolveCloudVoiceIdForPreset } from '../../agent/agentConfig';
 import type { NavSection } from '../Sidebar';
 import type { ThemeId } from '../../context/SettingsContext';
 import { CompanionAvatar } from './CompanionAvatar';
@@ -198,13 +193,14 @@ export function AgentOverlay({
   const [listening, setListening] = useState(false);
   const [interimText, setInterimText] = useState('');
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [blockedReplays, setBlockedReplays] = useState<Record<string, () => void>>({});
   const [speaking, setSpeaking] = useState(false);
   const [mood, setMood] = useState<AgentMood>('idle');
   const [correctingMsgId, setCorrectingMsgId] = useState<string | null>(null);
   const [correctionText, setCorrectionText] = useState('');
   const [promoteAlias, setPromoteAlias] = useState(true);
 
-  const sttRef = useRef<SttController | null>(null);
+  const sttRef = useRef<RecognitionHandle | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -232,42 +228,19 @@ export function AgentOverlay({
 
   useEffect(() => {
     if (!open) {
-      sttRef.current?.abort();
+      sttRef.current?.stop();
       sttRef.current = null;
       setListening(false);
-      resetStreamingSpeech();
       stopSpeaking();
       setSpeaking(false);
       return;
     }
     const id = window.setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 80);
-    // Warm up active ONNX model lazily off the main thread when chat opens
-    if (config.ttsEngine === 'zip_onnx') {
-      const pid = resolveVoicePackIdForPreset(config, config.preset);
-      if (pid) {
-        void hydrateVoicePacks().then(() => {
-          const pack = getVoicePackById(pid);
-          if (pack && pack.type === 'onnx') {
-            void warmupOnnxPack(pack).catch(() => {});
-          }
-        });
-      }
-    }
-    // Play subtle greeting reaction clip if user has a ZIP audio-pack active
-    if (config.autoSpeak && !config.ttsMuted && config.ttsEngine === 'zip_audiopack') {
-      const pid = resolveVoicePackIdForPreset(config, config.preset);
-      if (pid) {
-        void playVoicePackReaction('greeting', {
-          voicePackId: pid,
-          volume: config.voiceVolume,
-          rate: config.voiceRate,
-          onStart: () => setSpeaking(true),
-          onEnd: () => setSpeaking(false),
-        });
-      }
+    if (config.reactionClipsEnabled && !config.ttsMuted) {
+      void playReactionClip(config.preset, 'greeting', config.voiceVolume);
     }
     return () => window.clearTimeout(id);
-  }, [open, config]);
+  }, [open, config.preset, config.reactionClipsEnabled, config.ttsMuted, config.voiceVolume]);
 
   const stopListening = useCallback(() => {
     sttRef.current?.stop();
@@ -275,36 +248,49 @@ export function AgentOverlay({
     setListening(false);
   }, []);
 
-  const buildSpeakOptions = useCallback((reactionCategory?: SpeakOptions['reactionCategory']): SpeakOptions => {
-    const resolvedPackId = resolveVoicePackIdForPreset(config, config.preset);
-    return {
+  const buildSpeakOptions = useCallback(
+    (text: string, msgId?: string): SpeakOptions => ({
+      text,
       gender: config.voiceGender,
       preset: config.preset,
       voiceUri: config.voiceUri,
       pitch: config.voicePitch,
       rate: config.voiceRate,
       volume: config.voiceVolume,
-      engine: config.ttsEngine,
-      voicePackId: resolvedPackId || undefined,
-      audioPackMode: config.audioPackMode,
-      externalTtsUrl: config.externalTtsUrl,
-      onnxSpeakerId: resolvedPackId ? (config.onnxSpeakerIds?.[resolvedPackId] ?? 0) : 0,
-      reactionCategory,
-      onStart: () => setSpeaking(true),
+      provider: config.voiceProvider,
+      cloudVoiceId: resolveCloudVoiceIdForPreset(config, config.preset),
+      onStart: () => {
+        setSpeaking(true);
+        if (msgId) {
+          setBlockedReplays((prev) => {
+            if (!(msgId in prev)) return prev;
+            const next = { ...prev };
+            delete next[msgId];
+            return next;
+          });
+        }
+      },
       onEnd: () => setSpeaking(false),
+      onBlocked: (replay, reason) => {
+        setSpeaking(false);
+        setVoiceError(reason);
+        if (msgId) {
+          setBlockedReplays((prev) => ({ ...prev, [msgId]: replay }));
+        }
+      },
       onError: (msg) => {
         setSpeaking(false);
         setVoiceError(msg);
       },
-    };
-  }, [config]);
+    }),
+    [config],
+  );
 
   const speakReply = useCallback(
-    (text: string, force = false, reactionCategory?: SpeakOptions['reactionCategory']) => {
+    (text: string, force = false, msgId?: string) => {
       if (!force && (!config.autoSpeak || config.ttsMuted)) return;
       setVoiceError(null);
-      resetStreamingSpeech();
-      speakText(text, buildSpeakOptions(reactionCategory));
+      void speakText(buildSpeakOptions(text, msgId));
     },
     [buildSpeakOptions, config.autoSpeak, config.ttsMuted],
   );
@@ -362,8 +348,7 @@ export function AgentOverlay({
       const text = (rawText ?? input).trim();
       if (!text || sending) return;
       // CRITICAL: unlock TTS/HTMLAudio synchronously inside the user gesture before any await!
-      unlockSpeechSynthesis();
-      resetStreamingSpeech();
+      unlockAudioAndSpeech();
       if (!rawText) setInput('');
       setVoiceError(null);
       setInterimText('');
@@ -424,12 +409,10 @@ export function AgentOverlay({
 
         setMessages((prev) => [...prev, assistantMsg]);
         setMood(decision.instantMood ?? 'happy');
-        // Play instant "confirm" clip for Tier 0 when using a ZIP audio-pack
-        speakReply(
-          decision.instantReply,
-          false,
-          config.ttsEngine === 'zip_audiopack' ? 'confirm' : undefined,
-        );
+        if (config.reactionClipsEnabled && !config.ttsMuted) {
+          void playReactionClip(config.preset, 'success', config.voiceVolume);
+        }
+        speakReply(decision.instantReply, false, assistantMsgId);
         return;
       }
 
@@ -442,27 +425,9 @@ export function AgentOverlay({
           : 'Быстрый ответ…',
       );
 
-      // Short "thinking" reaction clip during Tier 2 deep calculation if audio-pack has one
-      if (decision.tier === 2 && config.autoSpeak && !config.ttsMuted && config.ttsEngine === 'zip_audiopack') {
-        const pid = resolveVoicePackIdForPreset(config, config.preset);
-        if (pid) {
-          void playVoicePackReaction('thinking', {
-            voicePackId: pid,
-            volume: config.voiceVolume,
-            rate: config.voiceRate,
-          });
-        }
-      }
-
       const controller = new AbortController();
       abortRef.current = controller;
       const callStart = performance.now();
-      const canStreamTts =
-        config.autoSpeak &&
-        !config.ttsMuted &&
-        decision.tier === 1 &&
-        (config.ttsEngine === 'auto' || config.ttsEngine === 'browser');
-      const speakOpts = buildSpeakOptions();
 
       try {
         const snapshot = await buildSiteContextSnapshot({
@@ -500,9 +465,6 @@ export function AgentOverlay({
               setStatusText(stage === 'responding' ? `Формирую ответ… ${sec}с` : `Думаю… ${sec}с`);
             }
           },
-          onReplyDelta: canStreamTts
-            ? (prefix) => feedStreamingSpeechDelta(prefix, speakOpts)
-            : undefined,
         });
 
         const evaluatedActions = applyPermissionGate(res.actions);
@@ -533,13 +495,8 @@ export function AgentOverlay({
         setMessages((prev) => [...prev, assistantMsg]);
         setMood(res.mood);
 
-        // Voice output: Streaming TTS finishes remaining tail for Tier 1; Tier 2 speaks concise spokenSummary!
         if (config.autoSpeak && !config.ttsMuted) {
-          if (canStreamTts) {
-            finishStreamingSpeech(res.reply, speakOpts);
-          } else {
-            speakReply(res.spokenSummary || res.reply);
-          }
+          speakReply(res.spokenSummary || res.reply, false, assistantMsgId);
         }
 
         // Auto-execute allowed actions
@@ -588,22 +545,24 @@ export function AgentOverlay({
 
   const startListening = useCallback(() => {
     setVoiceError(null);
-    unlockSpeechSynthesis();
-    resetStreamingSpeech();
+    unlockAudioAndSpeech();
     stopSpeaking();
     setSpeaking(false);
-    if (!isSttSupported()) {
+    if (!isSpeechRecognitionSupported()) {
       setVoiceError('Браузер не поддерживает голосовой ввод (Web Speech API). Напишите текстом.');
       return;
     }
     setInterimText('');
     setListening(true);
-    const ctrl = startSpeechRecognition({
-      onInterim: (t) => setInterimText(t),
-      onFinal: (finalText) => {
-        setInterimText('');
-        setInput('');
-        void handleSend(finalText);
+    const ctrl = startSpeechRec({
+      onTranscript: (text, isFinal) => {
+        if (isFinal) {
+          setInterimText('');
+          setInput('');
+          void handleSend(text);
+        } else {
+          setInterimText(text);
+        }
       },
       onError: (msg) => setVoiceError(msg),
       onEnd: () => {
@@ -660,6 +619,9 @@ export function AgentOverlay({
 
   const handleThumbsUp = (msgId: string) => {
     recordPositiveFeedback();
+    if (config.reactionClipsEnabled && !config.ttsMuted) {
+      void playReactionClip(config.preset, 'praise', config.voiceVolume);
+    }
     setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, feedback: 'up' } : m)));
   };
 
@@ -800,10 +762,9 @@ export function AgentOverlay({
                 onClick={() => {
                   const next = !config.ttsMuted;
                   if (next) {
-                    resetStreamingSpeech();
                     stopSpeaking();
                   } else {
-                    unlockSpeechSynthesis();
+                    unlockAudioAndSpeech();
                   }
                   onUpdateConfig((prev) => ({ ...prev, ttsMuted: next }));
                 }}
@@ -820,7 +781,6 @@ export function AgentOverlay({
                 title="Очистить диалог"
                 aria-label="Очистить диалог"
                 onClick={() => {
-                  resetStreamingSpeech();
                   stopSpeaking();
                   setMessages((prev) => prev.slice(0, 1));
                 }}
@@ -885,14 +845,23 @@ export function AgentOverlay({
                         <button
                           type="button"
                           onClick={() => {
-                            unlockSpeechSynthesis();
-                            speakReply(msg.spokenSummary || msg.text, true);
+                            unlockAudioAndSpeech();
+                            const replay = blockedReplays[msg.id];
+                            if (replay) {
+                              replay();
+                            } else {
+                              speakReply(msg.spokenSummary || msg.text, true, msg.id);
+                            }
                           }}
                           title="Озвучить этот ответ"
-                          className="text-amber-200/65 hover:text-emerald-300 inline-flex items-center gap-1 cursor-pointer"
+                          className={`inline-flex items-center gap-1 cursor-pointer ${
+                            blockedReplays[msg.id]
+                              ? 'px-2 py-0.5 rounded border border-amber-400/50 bg-amber-500/15 text-amber-200 font-semibold'
+                              : 'text-amber-200/65 hover:text-emerald-300'
+                          }`}
                         >
                           <Volume2 size={11} aria-hidden="true" />
-                          Озвучить
+                          {blockedReplays[msg.id] ? 'Нажмите, чтобы воспроизвести ответ' : 'Озвучить'}
                         </button>
 
                         {showFeedback && (
