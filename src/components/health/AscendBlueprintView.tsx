@@ -12,7 +12,9 @@ import {
   HUD_CONTOURS,
   LM,
   ZONE_ANCHORS,
+  computeProjectionTransform,
   expandLandmarks,
+  projectLandmarkToCanvas,
   type Biometrics3D,
   type DeficiencyZoneId,
   type Point3D,
@@ -248,11 +250,89 @@ export function AscendBlueprintView({
   const [showVectors, setShowVectors] = useState(true);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const mapOverlayRef = useRef<HTMLCanvasElement | null>(null);
+  const [mapLayout, setMapLayout] = useState({ natW: 0, natH: 0, viewW: 0, viewH: 0 });
 
   useEffect(() => {
     setSelectedZone(zones[0]?.zone ?? null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audit.id]);
+
+  // Keep interactive zone map container size synced for pixel-exact marker projection
+  useEffect(() => {
+    const el = mapContainerRef.current;
+    if (!el) return;
+    const sync = () => {
+      const rect = el.getBoundingClientRect();
+      setMapLayout((prev) =>
+        prev.viewW === Math.round(rect.width) && prev.viewH === Math.round(rect.height)
+          ? prev
+          : { ...prev, viewW: Math.round(rect.width), viewH: Math.round(rect.height) },
+      );
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [photoUrl, zones.length]);
+
+  const mapTransform = useMemo(() => {
+    if (mapLayout.natW <= 0 || mapLayout.natH <= 0 || mapLayout.viewW <= 0 || mapLayout.viewH <= 0) {
+      return null;
+    }
+    return computeProjectionTransform({
+      videoW: mapLayout.natW,
+      videoH: mapLayout.natH,
+      viewW: mapLayout.viewW,
+      viewH: mapLayout.viewH,
+      isMirrored: false,
+      fit: 'contain',
+    });
+  }, [mapLayout]);
+
+  // Draw pixel-accurate contour overlay onto saved photo map
+  useEffect(() => {
+    const canvas = mapOverlayRef.current;
+    if (!canvas || !mapTransform || !pts) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const { viewW, viewH } = mapLayout;
+    if (viewW <= 0 || viewH <= 0) return;
+    canvas.width = Math.round(viewW * dpr);
+    canvas.height = Math.round(viewH * dpr);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, viewW, viewH);
+
+    const drawChain = (indices: readonly number[], color: string, width: number, close = false) => {
+      ctx.beginPath();
+      indices.forEach((id, i) => {
+        const p = projectLandmarkToCanvas(pts[id], mapTransform);
+        if (i === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      });
+      if (close) ctx.closePath();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.stroke();
+    };
+
+    drawChain(HUD_CONTOURS.jawlineLowerLeft, 'rgba(52, 211, 153, 0.5)', 1.3);
+    drawChain(HUD_CONTOURS.jawlineLowerRight, 'rgba(52, 211, 153, 0.5)', 1.3);
+    drawChain(HUD_CONTOURS.leftEye, 'rgba(56, 189, 248, 0.55)', 1, true);
+    drawChain(HUD_CONTOURS.rightEye, 'rgba(56, 189, 248, 0.55)', 1, true);
+    drawChain(HUD_CONTOURS.noseBridge, 'rgba(254, 240, 138, 0.4)', 1);
+    // Exact iris center dots (468 / 473)
+    for (const id of [LM.IRIS_L, LM.IRIS_R] as const) {
+      if (!pts[id]) continue;
+      const p = projectLandmarkToCanvas(pts[id], mapTransform);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#7DD3FC';
+      ctx.fill();
+    }
+  }, [mapTransform, mapLayout, pts]);
 
   // Load image once for local Canvas morph preview
   useEffect(() => {
@@ -264,6 +344,7 @@ export function AscendBlueprintView({
     el.crossOrigin = 'anonymous';
     el.onload = () => {
       imgRef.current = el;
+      setMapLayout((prev) => ({ ...prev, natW: el.naturalWidth, natH: el.naturalHeight }));
       if (canvasRef.current) {
         renderPotentialPreview(canvasRef.current, el, pts, morphPct / 100, showVectors);
       }
@@ -312,10 +393,32 @@ export function AscendBlueprintView({
               <span className="text-emerald-300/80">{zones.length} зон</span>
             </div>
 
-            <div className="relative rounded-xl overflow-hidden border border-white/10 bg-black aspect-[3/4] max-h-[380px] mx-auto">
-              <img src={photoUrl} alt="Снимок с картой биометрических зон" className="w-full h-full object-cover opacity-90" />
+            <div
+              ref={mapContainerRef}
+              className="relative rounded-xl overflow-hidden border border-white/10 bg-black w-full h-[360px] mx-auto"
+            >
+              <img
+                src={photoUrl}
+                alt="Снимок с картой биометрических зон"
+                onLoad={(e) => {
+                  const img = e.currentTarget;
+                  setMapLayout((prev) => ({
+                    ...prev,
+                    natW: img.naturalWidth,
+                    natH: img.naturalHeight,
+                  }));
+                }}
+                className="absolute inset-0 w-full h-full object-contain opacity-92"
+              />
+              <canvas
+                ref={mapOverlayRef}
+                className="absolute inset-0 w-full h-full pointer-events-none"
+              />
               {zones.map((z) => {
-                const pos = zoneAnchorPos(z.zone, pts);
+                const rawPos = zoneAnchorPos(z.zone, pts);
+                const projected = mapTransform
+                  ? projectLandmarkToCanvas({ x: rawPos.x, y: rawPos.y, z: 0 }, mapTransform)
+                  : null;
                 const pStyle = PRIORITY_STYLE[z.priority];
                 const isSelected = activeZoneItem?.zone === z.zone;
                 return (
@@ -328,8 +431,8 @@ export function AscendBlueprintView({
                       isSelected ? 'scale-125 ring-4 ring-white/25' : 'hover:scale-110'
                     }`}
                     style={{
-                      left: `${Math.max(8, Math.min(92, pos.x * 100))}%`,
-                      top: `${Math.max(8, Math.min(92, pos.y * 100))}%`,
+                      left: projected ? `${projected.x}px` : `${Math.max(8, Math.min(92, rawPos.x * 100))}%`,
+                      top: projected ? `${projected.y}px` : `${Math.max(8, Math.min(92, rawPos.y * 100))}%`,
                       width: isSelected ? 22 : 16,
                       height: isSelected ? 22 : 16,
                       borderColor: '#120E0A',

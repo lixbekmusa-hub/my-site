@@ -48,6 +48,164 @@ export interface FacialThirdsRatio {
   label: string; // e.g. "32% : 34% : 34%"
 }
 
+export interface FaceConnection {
+  start: number;
+  end: number;
+}
+
+export interface OfficialFaceConnectors {
+  tesselation: FaceConnection[];
+  leftEye: FaceConnection[];
+  rightEye: FaceConnection[];
+  leftIris: FaceConnection[];
+  rightIris: FaceConnection[];
+  leftEyebrow: FaceConnection[];
+  rightEyebrow: FaceConnection[];
+  faceOval: FaceConnection[];
+  lips: FaceConnection[];
+}
+
+export interface ProjectionParams {
+  videoW: number;
+  videoH: number;
+  viewW: number;
+  viewH: number;
+  isMirrored: boolean;
+  fit?: 'cover' | 'contain';
+}
+
+export interface ProjectionTransform {
+  scale: number;
+  drawnW: number;
+  drawnH: number;
+  offsetX: number;
+  offsetY: number;
+  isMirrored: boolean;
+}
+
+/**
+ * Single source of truth for projecting normalized MediaPipe coordinates [0..1]
+ * onto a CSS-sized Canvas overlaid on a <video>/<img> using object-fit: cover | contain.
+ */
+export function computeProjectionTransform(params: ProjectionParams): ProjectionTransform {
+  const { videoW, videoH, viewW, viewH, isMirrored, fit = 'cover' } = params;
+  const safeVW = Math.max(1, videoW);
+  const safeVH = Math.max(1, videoH);
+  const scale = fit === 'contain'
+    ? Math.min(viewW / safeVW, viewH / safeVH)
+    : Math.max(viewW / safeVW, viewH / safeVH);
+  const drawnW = safeVW * scale;
+  const drawnH = safeVH * scale;
+  const offsetX = (viewW - drawnW) / 2;
+  const offsetY = (viewH - drawnH) / 2;
+  return { scale, drawnW, drawnH, offsetX, offsetY, isMirrored };
+}
+
+export function projectLandmarkToCanvas(
+  lm: Point3D,
+  tx: ProjectionTransform,
+): { x: number; y: number } {
+  const nx = tx.isMirrored ? 1 - lm.x : lm.x;
+  return {
+    x: nx * tx.drawnW + tx.offsetX,
+    y: lm.y * tx.drawnH + tx.offsetY,
+  };
+}
+
+/**
+ * Scalar One-Euro Filter (Casiez et al., 2012) for jitter-free, low-latency tracking.
+ */
+class OneEuroScalar {
+  private xPrev: number | null = null;
+  private dxPrev = 0;
+
+  constructor(
+    private minCutoff: number,
+    private beta: number,
+    private dCutoff: number,
+  ) {}
+
+  private alpha(cutoff: number, dt: number): number {
+    const tau = 1 / (2 * Math.PI * cutoff);
+    return 1 / (1 + tau / dt);
+  }
+
+  filter(x: number, dt: number): number {
+    if (this.xPrev === null) {
+      this.xPrev = x;
+      this.dxPrev = 0;
+      return x;
+    }
+    const safeDt = Math.max(1 / 240, Math.min(0.2, dt));
+    const dx = (x - this.xPrev) / safeDt;
+    const aD = this.alpha(this.dCutoff, safeDt);
+    const dxHat = aD * dx + (1 - aD) * this.dxPrev;
+    const cutoff = this.minCutoff + this.beta * Math.abs(dxHat);
+    const a = this.alpha(cutoff, safeDt);
+    const xHat = a * x + (1 - a) * this.xPrev;
+    this.xPrev = xHat;
+    this.dxPrev = dxHat;
+    return xHat;
+  }
+
+  reset(): void {
+    this.xPrev = null;
+    this.dxPrev = 0;
+  }
+}
+
+/**
+ * Adaptive One-Euro Filter across all 478 3D face landmarks.
+ * Smooths subtle sensor jitter when stationary while staying locked during fast head turns.
+ */
+export class LandmarksOneEuroFilter {
+  private filters: Array<[OneEuroScalar, OneEuroScalar, OneEuroScalar]> = [];
+  private lastTsMs: number | null = null;
+
+  constructor(
+    private minCutoff = 1.65,
+    private beta = 0.085,
+    private dCutoff = 1.0,
+  ) {}
+
+  filter(raw: readonly Point3D[], tsMs: number): Point3D[] {
+    if (this.lastTsMs !== null && tsMs - this.lastTsMs > 350) {
+      this.reset();
+    }
+    const dt = this.lastTsMs === null ? 1 / 30 : Math.max(1 / 240, (tsMs - this.lastTsMs) / 1000);
+    this.lastTsMs = tsMs;
+
+    if (this.filters.length !== raw.length) {
+      this.filters = raw.map(() => [
+        new OneEuroScalar(this.minCutoff, this.beta, this.dCutoff),
+        new OneEuroScalar(this.minCutoff, this.beta, this.dCutoff),
+        new OneEuroScalar(this.minCutoff, this.beta * 0.5, this.dCutoff),
+      ]);
+    }
+
+    const out = new Array<Point3D>(raw.length);
+    for (let i = 0; i < raw.length; i += 1) {
+      const f = this.filters[i];
+      const p = raw[i];
+      out[i] = {
+        x: f[0].filter(p.x, dt),
+        y: f[1].filter(p.y, dt),
+        z: f[2].filter(p.z, dt),
+      };
+    }
+    return out;
+  }
+
+  reset(): void {
+    this.lastTsMs = null;
+    for (const triplet of this.filters) {
+      triplet[0].reset();
+      triplet[1].reset();
+      triplet[2].reset();
+    }
+  }
+}
+
 export interface Biometrics3D {
   pose: FacePose3D;
   facialThirds: FacialThirdsRatio;
@@ -63,6 +221,7 @@ export interface Biometrics3D {
   cheekWidthRatio: number; // buccal width / Zy-Zy (tracks de-bloat deltas)
   blendshapesTension: BlendshapesTension;
   lightingScore: number; // 0..100
+  brightnessRaw?: number; // 0..255 luma mean
   contrastScore: number; // 0..100
   faceScale: number; // bbox height ratio 0..1
   distanceWarning: string;
@@ -84,7 +243,7 @@ export const LM = {
   NOSE_TIP: 1,
   SN: 2, // subnasale
   POG: 199, // pogonion (anterior chin)
-  ME: 152, // menton
+  ME: 152, // menton (lowest chin edge)
   ZY_L: 234, // viewer left zygion / tragus proxy
   ZY_R: 454, // viewer right zygion / tragus proxy
   GO_L: 172, // left gonion
@@ -99,6 +258,8 @@ export const LM = {
   EN_L: 133, // left eye inner canthus
   EN_R: 362, // right eye inner canthus
   EX_R: 263, // right eye outer canthus (viewer right)
+  IRIS_L: 468, // viewer left iris center (present with 478 landmarks)
+  IRIS_R: 473, // viewer right iris center
   BROW_L: 105,
   BROW_R: 334,
   EYE_TOP_L: 159,
@@ -114,9 +275,13 @@ export const LM = {
   TEMPLE_R: 356,
 } as const;
 
-/** Simplified anatomical contour chains for Cyber-HUD Canvas rendering */
+/** Simplified anatomical contour chains for Cyber-HUD Canvas rendering & fallback overlays */
 export const HUD_CONTOURS = {
   jawline: [234, 93, 132, 58, 172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397, 288, 361, 323, 454],
+  jawlineLowerLeft: [152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234],
+  jawlineLowerRight: [152, 377, 400, 378, 379, 365, 397, 288, 361, 323, 454],
+  noseBridge: [168, 6, 197, 195, 5, 4, 1, 2],
+  noseBase: [98, 97, 2, 326, 327],
   leftEye: [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7, 33],
   rightEye: [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382, 362],
   leftBrow: [70, 63, 105, 66, 107],
@@ -134,7 +299,7 @@ export const ZONE_ANCHORS: Record<
   { indices: readonly number[]; label: string; color: string }
 > = {
   orbital: {
-    indices: [33, 133, 145, 362, 263, 374],
+    indices: [145, 374, 33, 133, 362, 263],
     label: 'Орбиты и глаза',
     color: '#38BDF8',
   },
@@ -164,7 +329,7 @@ export const ZONE_ANCHORS: Record<
     color: '#FACC15',
   },
   asymmetry: {
-    indices: [234, 454, 9],
+    indices: [234, 454, 168],
     label: 'Симметрия осей',
     color: '#F97316',
   },
@@ -265,7 +430,7 @@ export function computeFrameLighting(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-): { lightingScore: number; contrastScore: number } {
+): { lightingScore: number; brightnessRaw: number; contrastScore: number } {
   try {
     const sw = Math.min(64, Math.max(16, Math.round(width / 10)));
     const sh = Math.min(64, Math.max(16, Math.round(height / 10)));
@@ -286,9 +451,9 @@ export function computeFrameLighting(
     const brightnessPenalty = mean < 115 ? (115 - mean) * 0.9 : mean > 175 ? (mean - 175) * 0.85 : 0;
     const lightingScore = Math.round(clamp(100 - brightnessPenalty, 0, 100));
     const contrastScore = Math.round(clamp((stdDev / 64) * 100, 0, 100));
-    return { lightingScore, contrastScore };
+    return { lightingScore, brightnessRaw: Math.round(mean), contrastScore };
   } catch {
-    return { lightingScore: 70, contrastScore: 50 };
+    return { lightingScore: 70, brightnessRaw: 128, contrastScore: 50 };
   }
 }
 
@@ -321,6 +486,7 @@ export function computeBiometrics3D(
   lightingScore: number,
   contrastScore: number,
   angle: ScanAngleMode,
+  brightnessRaw = 128,
 ): Biometrics3D {
   const tr = landmarks[LM.TR];
   const g = landmarks[LM.G];
@@ -469,6 +635,7 @@ export function computeBiometrics3D(
     cheekWidthRatio,
     blendshapesTension: extractBlendshapesTension(blendshapeCategories),
     lightingScore,
+    brightnessRaw,
     contrastScore,
     faceScale,
     distanceWarning,
@@ -491,12 +658,27 @@ export function expandLandmarks(compact: ReadonlyArray<readonly [number, number,
   return compact.map(([x, y, z]) => ({ x, y, z }));
 }
 
-async function createFaceLandmarker(runningMode: 'VIDEO' | 'IMAGE'): Promise<FaceLandmarker> {
+async function createFaceLandmarker(
+  runningMode: 'VIDEO' | 'IMAGE',
+): Promise<{ landmarker: FaceLandmarker; connectors: OfficialFaceConnectors }> {
   const vision = await import('@mediapipe/tasks-vision');
   const filesetResolver = await vision.FilesetResolver.forVisionTasks(WASM_CDN_URL);
 
+  const connectors: OfficialFaceConnectors = {
+    tesselation: vision.FaceLandmarker.FACE_LANDMARKS_TESSELATION,
+    leftEye: vision.FaceLandmarker.FACE_LANDMARKS_LEFT_EYE,
+    rightEye: vision.FaceLandmarker.FACE_LANDMARKS_RIGHT_EYE,
+    leftIris: vision.FaceLandmarker.FACE_LANDMARKS_LEFT_IRIS,
+    rightIris: vision.FaceLandmarker.FACE_LANDMARKS_RIGHT_IRIS,
+    leftEyebrow: vision.FaceLandmarker.FACE_LANDMARKS_LEFT_EYEBROW,
+    rightEyebrow: vision.FaceLandmarker.FACE_LANDMARKS_RIGHT_EYEBROW,
+    faceOval: vision.FaceLandmarker.FACE_LANDMARKS_FACE_OVAL,
+    lips: vision.FaceLandmarker.FACE_LANDMARKS_LIPS,
+  };
+
+  let landmarker: FaceLandmarker;
   try {
-    return await vision.FaceLandmarker.createFromOptions(filesetResolver, {
+    landmarker = await vision.FaceLandmarker.createFromOptions(filesetResolver, {
       baseOptions: {
         modelAssetPath: FACE_LANDMARKER_MODEL_URL,
         delegate: 'GPU',
@@ -511,7 +693,7 @@ async function createFaceLandmarker(runningMode: 'VIDEO' | 'IMAGE'): Promise<Fac
     });
   } catch {
     // Graceful CPU fallback when WebGL delegate isn't available
-    return vision.FaceLandmarker.createFromOptions(filesetResolver, {
+    landmarker = await vision.FaceLandmarker.createFromOptions(filesetResolver, {
       baseOptions: {
         modelAssetPath: FACE_LANDMARKER_MODEL_URL,
         delegate: 'CPU',
@@ -525,9 +707,14 @@ async function createFaceLandmarker(runningMode: 'VIDEO' | 'IMAGE'): Promise<Fac
       minTrackingConfidence: 0.45,
     });
   }
+
+  return { landmarker, connectors };
 }
 
-export async function createVideoFaceLandmarker(): Promise<FaceLandmarker> {
+export async function createVideoFaceLandmarker(): Promise<{
+  landmarker: FaceLandmarker;
+  connectors: OfficialFaceConnectors;
+}> {
   return createFaceLandmarker('VIDEO');
 }
 
@@ -553,22 +740,33 @@ export async function detectStaticFace3D(
     sampleCanvas.height = 64;
     const sctx = sampleCanvas.getContext('2d');
     let lightingScore = 70;
+    let brightnessRaw = 128;
     let contrastScore = 50;
     if (sctx) {
       sctx.drawImage(img, 0, 0, 64, 64);
       const light = computeFrameLighting(sctx, 64, 64);
       lightingScore = light.lightingScore;
+      brightnessRaw = light.brightnessRaw;
       contrastScore = light.contrastScore;
     }
 
-    landmarker = await createFaceLandmarker('IMAGE');
+    const loaded = await createFaceLandmarker('IMAGE');
+    landmarker = loaded.landmarker;
     const result = landmarker.detect(img);
     const face = result.faceLandmarks?.[0];
     if (!face || face.length < 468) return null;
 
     const matrix = result.facialTransformationMatrixes?.[0]?.data;
     const categories = result.faceBlendshapes?.[0]?.categories;
-    const biometrics3D = computeBiometrics3D(face, matrix, categories, lightingScore, contrastScore, angle);
+    const biometrics3D = computeBiometrics3D(
+      face,
+      matrix,
+      categories,
+      lightingScore,
+      contrastScore,
+      angle,
+      brightnessRaw,
+    );
     return {
       biometrics3D,
       landmarks: compactLandmarks(face),
