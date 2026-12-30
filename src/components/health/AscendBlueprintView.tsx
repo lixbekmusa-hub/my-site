@@ -485,7 +485,7 @@ export function AscendBlueprintView({
             <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10.5px] uppercase tracking-wider text-emerald-300/90">
               <span className="inline-flex items-center gap-1.5">
                 <Sliders size={13} aria-hidden="true" />
-                Текущий ↔ Потенциал (De-Bloat & контур)
+                3D-симулятор будущего потенциала
               </span>
               <button
                 type="button"
@@ -523,7 +523,7 @@ export function AscendBlueprintView({
             </div>
 
             <p className="text-[10.5px] font-mono text-amber-200/55 leading-relaxed">
-              Локальная геометрическая визуализация (работает в браузере без нейрогенерации). Не является медицинским прогнозом или гарантией результата.
+              Это 3D-симуляция будущего потенциала (не реальное сравнение чек-инов!). Реальный прогресс между снимками смотрите во вкладке «А · Сравнение ДО и ПОСЛЕ».
             </p>
           </div>
         </div>

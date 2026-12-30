@@ -185,6 +185,102 @@ export const PHASE2_SYSTEM_INSTRUCTION = [
   'Заполни groomingAdvice (hairstyle, beard, eyebrows) строго под 3D-форму лица (FWHR, трети, соотношение челюсть/скулы).',
 ].join('\n');
 
+export const COMPARE_SCHEMA = {
+  type: 'object',
+  properties: {
+    verdict: {
+      type: 'string',
+      enum: ['improved', 'no_change', 'regressed', 'inconclusive'],
+    },
+    headline: {
+      type: 'string',
+      description: 'Краткий честный заголовок итога (1 предложение).',
+    },
+    confidence: {
+      type: 'number',
+      description: 'Уверенность сравнения от 0 до 100 (%). Снижать при разном свете/угле.',
+    },
+    shootingConditions: {
+      type: 'object',
+      properties: {
+        comparable: { type: 'boolean' },
+        lightingDeltaNote: { type: 'string' },
+        poseDeltaNote: { type: 'string' },
+        warning: { type: 'string' },
+      },
+      required: ['comparable', 'lightingDeltaNote', 'poseDeltaNote', 'warning'],
+    },
+    overallScoreBefore: { type: 'number' },
+    overallScoreAfter: { type: 'number' },
+    deltaScore: { type: 'number' },
+    summary: {
+      type: 'string',
+      description: 'Честное резюме прогресса на 2–3 предложения без лести.',
+    },
+    metricsDelta: {
+      type: 'array',
+      description: 'Сравнение 6 шкал: debloat, jawline_ramus, orbital_vector, midface, neck_cervical, dermal_matrix.',
+      items: {
+        type: 'object',
+        properties: {
+          id: {
+            type: 'string',
+            enum: ['debloat', 'jawline_ramus', 'orbital_vector', 'midface', 'neck_cervical', 'dermal_matrix'],
+          },
+          name: { type: 'string' },
+          beforeScore: { type: 'number' },
+          afterScore: { type: 'number' },
+          delta: { type: 'number' },
+          status: { type: 'string', enum: ['improved', 'stable', 'worsened'] },
+          observation: { type: 'string' },
+        },
+        required: ['id', 'name', 'beforeScore', 'afterScore', 'delta', 'status', 'observation'],
+      },
+    },
+    keyChanges: {
+      type: 'array',
+      description: '3–5 конкретных визуальных изменений между кадрами.',
+      items: {
+        type: 'object',
+        properties: {
+          area: { type: 'string' },
+          change: { type: 'string' },
+          likelyCause: { type: 'string' },
+        },
+        required: ['area', 'change', 'likelyCause'],
+      },
+    },
+    nextSteps: {
+      type: 'array',
+      description: '3 практических шага до следующего чек-ина.',
+      items: { type: 'string' },
+    },
+  },
+  required: [
+    'verdict',
+    'headline',
+    'confidence',
+    'shootingConditions',
+    'overallScoreBefore',
+    'overallScoreAfter',
+    'deltaScore',
+    'summary',
+    'metricsDelta',
+    'keyChanges',
+    'nextSteps',
+  ],
+} as const;
+
+export const COMPARE_SYSTEM_INSTRUCTION = [
+  'Ты — строгий эксперт по биометрии лица и честный верификатор прогресса («ДО» vs «ПОСЛЕ»).',
+  'На вход переданы ДВА снимка (первое изображение — ДО / точка отсчёта, второе — ПОСЛЕ / текущий срез), даты, интервал в днях и (при наличии) 3D-метрики MediaPipe для обоих снимков.',
+  'Отвечай исключительно на русском языке строго валидным JSON по схеме. Без Markdown и лести. Это эстетический и бытовой чек-ин, НЕ медицинский диагноз.',
+  'СНАЧАЛА проверь сопоставимость условий съёмки (свет, угол камеры, наклон/поворот головы по pose, фокусное расстояние). Если свет отличается сильно (>25%) или углы >7°, честно снизь confidence, укажи shootingConditions.comparable = false и предупреждение. При критической несопоставимости используй verdict: "inconclusive".',
+  'Затем сравни реальные видимые изменения между ДО и ПОСЛЕ: пастозность/отёчность щёк и век, чёткость угла челюсти, периорбитальная зона, осанка шеи (FHP), текстура/тон кожи, симметрия.',
+  'Если переданы 3D-метрики MediaPipe, опирайся на реальную дельту (cheekWidthRatio, jawToZygomaRatio, symmetryPct, canthalTilt), но обязательно проверяй, не вызвана ли она поворотом головы.',
+  'Выдай честные оценки ДО и ПОСЛЕ (0.0–10.0), deltaScore = after - before, 6 строк metricsDelta, 3–5 ключевых изменений (keyChanges) и 3 конкретных шага до следующего замера (nextSteps).',
+].join('\n');
+
 /**
  * Resilient JSON parser: strips markdown fences, extracts outer JSON object,
  * removes trailing commas, and attempts lightweight bracket closure if truncated.

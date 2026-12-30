@@ -18,6 +18,11 @@ export interface FoodLogEntry {
   carbs: number;
   grams: number;
   timestamp: number;
+  sodiumMg?: number;
+  fiber?: number;
+  sugar?: number;
+  source?: 'catalog' | 'ai-scan';
+  bloatRisk?: 'low' | 'medium' | 'high';
 }
 
 export interface DailyHealthLog {
@@ -186,6 +191,52 @@ export interface FaceAuditRecord {
   photoLimitNote: string;
 }
 
+export type FaceCompareVerdict = 'improved' | 'no_change' | 'regressed' | 'inconclusive';
+
+export interface FaceCompareMetricDelta {
+  id: BiometricMetricId;
+  name: string;
+  beforeScore: number;
+  afterScore: number;
+  delta: number;
+  status: 'improved' | 'stable' | 'worsened';
+  observation: string;
+}
+
+export interface FaceCompareKeyChange {
+  area: string;
+  change: string;
+  likelyCause: string;
+}
+
+export interface FaceCompareRecord {
+  id: string;
+  beforePhotoId: string;
+  afterPhotoId: string;
+  beforeDate: string;
+  afterDate: string;
+  daysBetween: number;
+  angle: 'front' | 'left' | 'right';
+  analyzedAt: string;
+  model: string;
+  verdict: FaceCompareVerdict;
+  headline: string;
+  confidence: number;
+  shootingConditions: {
+    comparable: boolean;
+    lightingDeltaNote: string;
+    poseDeltaNote: string;
+    warning: string;
+  };
+  overallScoreBefore: number;
+  overallScoreAfter: number;
+  deltaScore: number;
+  summary: string;
+  metricsDelta: FaceCompareMetricDelta[];
+  keyChanges: FaceCompareKeyChange[];
+  nextSteps: string[];
+}
+
 export interface HealthState {
   version: 1;
   passport: BodyPassport;
@@ -194,6 +245,8 @@ export interface HealthState {
   measurements: TapeMeasurementEntry[];
   exerciseWeights: Record<string, number>;
   audits: FaceAuditRecord[];
+  comparisons?: FaceCompareRecord[];
+  foodScanHistory?: import('../../services/foodScanService').FoodScanHistoryItem[];
   strictness: 'strict' | 'balanced';
 }
 
@@ -265,6 +318,8 @@ export function loadHealthState(): HealthState {
       measurements: Array.isArray(parsed.measurements) ? parsed.measurements : [],
       exerciseWeights: parsed.exerciseWeights && typeof parsed.exerciseWeights === 'object' ? parsed.exerciseWeights : {},
       audits: Array.isArray(parsed.audits) ? parsed.audits : [],
+      comparisons: Array.isArray(parsed.comparisons) ? parsed.comparisons : [],
+      foodScanHistory: Array.isArray(parsed.foodScanHistory) ? parsed.foodScanHistory : [],
       strictness: parsed.strictness === 'balanced' ? 'balanced' : 'strict',
     };
   } catch {
@@ -289,6 +344,7 @@ export function sumDailyMacros(log: DailyHealthLog): {
   protein: number;
   fat: number;
   carbs: number;
+  sodiumMg: number;
   fTierCount: number;
   cleanCount: number;
 } {
@@ -296,6 +352,7 @@ export function sumDailyMacros(log: DailyHealthLog): {
   let protein = 0;
   let fat = 0;
   let carbs = 0;
+  let sodiumMg = 0;
   let fTierCount = 0;
   let cleanCount = 0;
   for (const item of log.foods) {
@@ -303,6 +360,7 @@ export function sumDailyMacros(log: DailyHealthLog): {
     protein += item.protein;
     fat += item.fat;
     carbs += item.carbs;
+    sodiumMg += item.sodiumMg ?? 0;
     if (item.tier === 'F') fTierCount += 1;
     if (item.tier === 'S' || item.tier === 'A') cleanCount += 1;
   }
@@ -311,6 +369,7 @@ export function sumDailyMacros(log: DailyHealthLog): {
     protein: Math.round(protein * 10) / 10,
     fat: Math.round(fat * 10) / 10,
     carbs: Math.round(carbs * 10) / 10,
+    sodiumMg: Math.round(sodiumMg),
     fTierCount,
     cleanCount,
   };

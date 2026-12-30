@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   Camera,
+  GitCompareArrows,
   Loader2,
   ScanFace,
   SlidersHorizontal,
@@ -14,6 +15,8 @@ import {
   AuditPhaseError,
   analyzeImagePreflight,
   formatAuditMarkdown,
+  formatCompareMarkdown,
+  runFaceCompareAudit,
   runPhase1Audit,
   runPhase2Audit,
   type SseProgressEvent,
@@ -23,6 +26,8 @@ import { optimizeFaceImageDetailed } from '../../utils/imageOptimizer';
 import { todayIsoDate } from '../profile/profileStorage';
 import { ObsidianPanel } from '../ui/ObsidianUI';
 import { BiometricHudVerdict } from './BiometricHudVerdict';
+import { FaceBeforeAfterPanel } from './FaceBeforeAfterPanel';
+import { FaceExpertComparePanel } from './FaceExpertComparePanel';
 import { GeminiApiModal } from './GeminiApiModal';
 import {
   LiveFaceScanner3D,
@@ -38,8 +43,14 @@ import {
   type FaceAngle,
   type FacePhotoRecord,
 } from './healthPhotoDb';
-import { getTodayLog, type FaceAuditRecord, type HealthState } from './healthStorage';
+import {
+  getTodayLog,
+  type FaceAuditRecord,
+  type FaceCompareRecord,
+  type HealthState,
+} from './healthStorage';
 
+type FaceModuleTab = 'compare' | 'expert' | 'oracle';
 type PipelineStepState = 'idle' | 'active' | 'done' | 'error';
 
 interface PipelineTelemetry {
@@ -75,24 +86,35 @@ export function FaceAesthetics({
   onSaveAuditNote,
   onLogHealthAction,
 }: FaceAestheticsProps) {
+  const [activeTab, setActiveTab] = useState<FaceModuleTab>('compare');
   const [photos, setPhotos] = useState<FacePhotoRecord[]>([]);
   const [urls, setUrls] = useState<Record<string, string>>({});
   const [uploadAngle, setUploadAngle] = useState<FaceAngle>('front');
+  const [compareAngle, setCompareAngle] = useState<FaceAngle>('front');
   const [selectedPhotoId, setSelectedPhotoId] = useState<string>('');
   const [beforeId, setBeforeId] = useState<string>('');
   const [afterId, setAfterId] = useState<string>('');
-  const [sliderPos, setSliderPos] = useState<number>(50);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scannerMode, setScannerMode] = useState<ScannerMode>('quick');
+
+  // Single-photo Cyber-Oracle audit state
   const [analyzing, setAnalyzing] = useState(false);
   const [retryingPhase2, setRetryingPhase2] = useState(false);
   const [telemetry, setTelemetry] = useState<PipelineTelemetry>(INITIAL_TELEMETRY);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState('');
   const [noteMessage, setNoteMessage] = useState('');
+
+  // Expert Before vs After AI comparison state
+  const [comparing, setComparing] = useState(false);
+  const [compareElapsedSec, setCompareElapsedSec] = useState(0);
+  const [compareProgress, setCompareProgress] = useState<SseProgressEvent | null>(null);
+  const [compareError, setCompareError] = useState('');
+
   const fileRef = useRef<HTMLInputElement>(null);
   const auditAbortRef = useRef<AbortController | null>(null);
+  const compareAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!analyzing) {
@@ -106,21 +128,42 @@ export function FaceAesthetics({
     return () => window.clearInterval(timer);
   }, [analyzing]);
 
+  useEffect(() => {
+    if (!comparing) {
+      setCompareElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    const timer = window.setInterval(() => {
+      setCompareElapsedSec(Math.floor((Date.now() - start) / 1000));
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [comparing]);
+
   const today = getTodayLog(state, todayIsoDate());
   const latestAudit = state.audits[0];
+  const comparisons = state.comparisons ?? [];
+
+  const syncCompareDefaults = useCallback((list: FacePhotoRecord[], angle: FaceAngle) => {
+    const filtered = list.filter((p) => p.angle === angle).sort((a, b) => a.createdAt - b.createdAt);
+    if (filtered.length >= 2) {
+      setBeforeId((prev) => (filtered.some((p) => p.id === prev) ? prev : filtered[0].id));
+      setAfterId((prev) => (filtered.some((p) => p.id === prev) ? prev : filtered[filtered.length - 1].id));
+    } else if (filtered.length === 1) {
+      setBeforeId(filtered[0].id);
+      setAfterId(filtered[0].id);
+    } else {
+      setBeforeId('');
+      setAfterId('');
+    }
+  }, []);
 
   const reloadPhotos = async () => {
     try {
       const list = await listFacePhotos();
       setPhotos(list);
       if (list.length > 0 && !selectedPhotoId) setSelectedPhotoId(list[0].id);
-      if (list.length >= 2) {
-        if (!beforeId) setBeforeId(list[list.length - 1].id);
-        if (!afterId) setAfterId(list[0].id);
-      } else if (list.length === 1) {
-        if (!beforeId) setBeforeId(list[0].id);
-        if (!afterId) setAfterId(list[0].id);
-      }
+      syncCompareDefaults(list, compareAngle);
     } catch {
       setError('Не удалось прочитать локальное хранилище фото IndexedDB.');
     }
@@ -130,6 +173,10 @@ export function FaceAesthetics({
     void reloadPhotos();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    syncCompareDefaults(photos, compareAngle);
+  }, [compareAngle, photos, syncCompareDefaults]);
 
   useEffect(() => {
     const nextUrls: Record<string, string> = {};
@@ -146,8 +193,27 @@ export function FaceAesthetics({
     () => photos.find((p) => p.id === selectedPhotoId) ?? photos[0],
     [photos, selectedPhotoId],
   );
-  const beforePhoto = useMemo(() => photos.find((p) => p.id === beforeId), [photos, beforeId]);
-  const afterPhoto = useMemo(() => photos.find((p) => p.id === afterId), [photos, afterId]);
+
+  const anglePhotos = useMemo(
+    () => photos.filter((p) => p.angle === compareAngle).sort((a, b) => a.createdAt - b.createdAt),
+    [photos, compareAngle],
+  );
+  const beforePhoto = useMemo(
+    () => anglePhotos.find((p) => p.id === beforeId) ?? anglePhotos[0],
+    [anglePhotos, beforeId],
+  );
+  const afterPhoto = useMemo(
+    () => anglePhotos.find((p) => p.id === afterId) ?? anglePhotos[anglePhotos.length - 1],
+    [anglePhotos, afterId],
+  );
+  const daysBetween = useMemo(() => {
+    if (!beforePhoto || !afterPhoto) return 0;
+    return Math.max(0, Math.round(Math.abs(afterPhoto.createdAt - beforePhoto.createdAt) / 86_400_000));
+  }, [beforePhoto, afterPhoto]);
+
+  const handlePhotoEnriched = useCallback((updated: FacePhotoRecord) => {
+    setPhotos((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+  }, []);
 
   const handleUpload = async (file: File) => {
     setError('');
@@ -174,16 +240,11 @@ export function FaceAesthetics({
       const next = await listFacePhotos();
       setPhotos(next);
       setSelectedPhotoId(record.id);
-      if (next.length === 1) {
-        setBeforeId(record.id);
-        setAfterId(record.id);
-      } else {
-        setAfterId(record.id);
-        if (!beforeId) setBeforeId(next[next.length - 1].id);
-      }
+      setCompareAngle(uploadAngle);
+      setAfterId(record.id);
       onLogHealthAction?.(`Чек-ин лица: ${ANGLE_META[uploadAngle].label}`);
 
-      // Non-blocking fallback: run static MediaPipe 3D analysis on uploaded photo
+      // Non-blocking static MediaPipe 3D extraction for instant alignment & fast audits
       void detectStaticFace3D(file, uploadAngle).then(async (detected) => {
         if (!detected) return;
         const enriched: FacePhotoRecord = {
@@ -193,10 +254,9 @@ export function FaceAesthetics({
         };
         try {
           await saveFacePhoto(enriched);
-          const refreshed = await listFacePhotos();
-          setPhotos(refreshed);
+          handlePhotoEnriched(enriched);
         } catch {
-          // Ignore enrichment save failure; photo itself is already persisted
+          // Ignore enrichment failure
         }
       });
     } catch {
@@ -232,8 +292,8 @@ export function FaceAesthetics({
       setPhotos(next);
       if (frontId) {
         setSelectedPhotoId(frontId);
+        setCompareAngle('front');
         setAfterId(frontId);
-        if (!beforeId && next.length > 1) setBeforeId(next[next.length - 1].id);
       }
       onLogHealthAction?.(`3D-скан сохранён (${frames.length} ракурс.)`);
       setNoteMessage(`3D-скан завершён: сохранено ${frames.length} кадр(ов) с 478 точками.`);
@@ -248,11 +308,17 @@ export function FaceAesthetics({
       const next = await listFacePhotos();
       setPhotos(next);
       if (selectedPhotoId === id) setSelectedPhotoId(next[0]?.id ?? '');
-      if (beforeId === id) setBeforeId(next[0]?.id ?? '');
-      if (afterId === id) setAfterId(next[0]?.id ?? '');
+      if (beforeId === id) setBeforeId('');
+      if (afterId === id) setAfterId('');
     } catch {
       setError('Не удалось удалить снимок.');
     }
+  };
+
+  const swapPair = () => {
+    if (!beforePhoto || !afterPhoto) return;
+    setBeforeId(afterPhoto.id);
+    setAfterId(beforePhoto.id);
   };
 
   const collectHealthContext7d = () => {
@@ -277,15 +343,89 @@ export function FaceAesthetics({
 
   const formatStreamProgress = (ev: SseProgressEvent): string => {
     const sec = (ev.elapsedMs / 1000).toFixed(1);
-    const stageText =
-      ev.stage === 'generating'
-        ? `поток активен · ${sec}s · ~${ev.approxTokens} tok`
-        : ev.stage === 'thinking'
-          ? `thinking/keep-alive · ${sec}s${ev.thoughtTicks ? ` · шагов мысли: ${ev.thoughtTicks}` : ''}`
-          : `подключение SSE… ${sec}s`;
-    return stageText;
+    return ev.stage === 'generating'
+      ? `поток активен · ${sec}s · ~${ev.approxTokens} tok`
+      : ev.stage === 'thinking'
+        ? `thinking/keep-alive · ${sec}s${ev.thoughtTicks ? ` · шагов мысли: ${ev.thoughtTicks}` : ''}`
+        : `подключение SSE… ${sec}s`;
   };
 
+  // --- Panel B: AI Expert Comparison (Before vs After) ---
+  const handleRunCompare = async (goalContext: string) => {
+    if (!beforePhoto || !afterPhoto || beforePhoto.id === afterPhoto.id || comparing) return;
+    setCompareError('');
+    setCompareProgress(null);
+    setComparing(true);
+
+    const controller = new AbortController();
+    compareAbortRef.current = controller;
+
+    try {
+      const [optB, optA] = await Promise.all([
+        optimizeFaceImageDetailed(beforePhoto.blob, { maxSize: 1200, quality: 0.85 }),
+        optimizeFaceImageDetailed(afterPhoto.blob, { maxSize: 1200, quality: 0.85 }),
+      ]);
+
+      let bBio = beforePhoto.biometrics3D;
+      let aBio = afterPhoto.biometrics3D;
+      if (!bBio) {
+        const det = await detectStaticFace3D(beforePhoto.blob, beforePhoto.angle);
+        if (det) {
+          bBio = det.biometrics3D;
+          const upd = { ...beforePhoto, biometrics3D: det.biometrics3D, landmarks: det.landmarks };
+          void saveFacePhoto(upd).then(() => handlePhotoEnriched(upd)).catch(() => {});
+        }
+      }
+      if (!aBio) {
+        const det = await detectStaticFace3D(afterPhoto.blob, afterPhoto.angle);
+        if (det) {
+          aBio = det.biometrics3D;
+          const upd = { ...afterPhoto, biometrics3D: det.biometrics3D, landmarks: det.landmarks };
+          void saveFacePhoto(upd).then(() => handlePhotoEnriched(upd)).catch(() => {});
+        }
+      }
+
+      const beforeDate = new Date(beforePhoto.createdAt).toISOString().slice(0, 10);
+      const afterDate = new Date(afterPhoto.createdAt).toISOString().slice(0, 10);
+
+      const res = await runFaceCompareAudit({
+        beforePhotoId: beforePhoto.id,
+        afterPhotoId: afterPhoto.id,
+        beforeDate,
+        afterDate,
+        daysBetween,
+        angle: compareAngle,
+        beforeImageBase64: optB.base64,
+        beforeMimeType: optB.mimeType,
+        afterImageBase64: optA.base64,
+        afterMimeType: optA.mimeType,
+        beforeBiometrics3D: bBio,
+        afterBiometrics3D: aBio,
+        goalContext,
+        strictness: state.strictness,
+        signal: controller.signal,
+        onProgress: setCompareProgress,
+      });
+
+      onUpdateState((prev) => ({
+        ...prev,
+        comparisons: [res.record, ...(prev.comparisons ?? []).slice(0, 19)],
+      }));
+      onLogHealthAction?.(`Сверение ДО/ПОСЛЕ: ${res.record.deltaScore >= 0 ? '+' : ''}${res.record.deltaScore.toFixed(1)}`);
+    } catch (err: unknown) {
+      const msg = err instanceof AuditPhaseError
+        ? `${err.code}: ${err.message}`
+        : err instanceof Error
+          ? err.message
+          : 'Ошибка сверения ДО vs ПОСЛЕ.';
+      setCompareError(msg);
+    } finally {
+      compareAbortRef.current = null;
+      setComparing(false);
+    }
+  };
+
+  // --- Panel C: Single-photo 2-phase Cyber-Oracle Audit ---
   const executePhase2 = async (
     targetRecord: FaceAuditRecord,
     imageBase64: string,
@@ -361,11 +501,7 @@ export function FaceAesthetics({
         ...prev,
         audits: prev.audits.map((item) =>
           item.id === targetRecord.id
-            ? {
-                ...item,
-                phase2Status: 'failed',
-                phase2Error: msg,
-              }
+            ? { ...item, phase2Status: 'failed', phase2Error: msg }
             : item,
         ),
       }));
@@ -392,7 +528,6 @@ export function FaceAesthetics({
     auditAbortRef.current = controller;
 
     try {
-      // Phase 0: client optimization + brightness/contrast preflight
       let base64: string;
       let mimeType: string;
       let width = 0;
@@ -401,10 +536,7 @@ export function FaceAesthetics({
       let dataUrl = '';
 
       try {
-        const optimized = await optimizeFaceImageDetailed(selectedPhoto.blob, {
-          maxSize: 1200,
-          quality: 0.86,
-        });
+        const optimized = await optimizeFaceImageDetailed(selectedPhoto.blob, { maxSize: 1200, quality: 0.86 });
         base64 = optimized.base64;
         mimeType = optimized.mimeType;
         width = optimized.width;
@@ -416,15 +548,8 @@ export function FaceAesthetics({
         mimeType = selectedPhoto.mimeType;
       }
 
-      const preflight = await analyzeImagePreflight(
-        dataUrl,
-        width,
-        height,
-        bytes,
-        collectHealthContext7d(),
-      );
+      const preflight = await analyzeImagePreflight(dataUrl, width, height, bytes, collectHealthContext7d());
 
-      // Ensure 3D biometrics exist (use saved 3D scan or run static MediaPipe fallback)
       let bio3D = selectedPhoto.biometrics3D;
       if (!bio3D) {
         setTelemetry((prev) => ({
@@ -439,11 +564,10 @@ export function FaceAesthetics({
             biometrics3D: detected.biometrics3D,
             landmarks: detected.landmarks,
           };
-          void saveFacePhoto(updatedPhoto).then(() => reloadPhotos()).catch(() => {});
+          void saveFacePhoto(updatedPhoto).then(() => handlePhotoEnriched(updatedPhoto)).catch(() => {});
         }
       }
 
-      // Optional paired profile frame from same weekKey for better gonial/FHP assessment
       let profilePayload: { base64: string; mimeType: string } | undefined;
       if (selectedPhoto.angle === 'front') {
         const companionProfile = photos.find(
@@ -454,7 +578,7 @@ export function FaceAesthetics({
             const profOpt = await optimizeFaceImageDetailed(companionProfile.blob, { maxSize: 960, quality: 0.8 });
             profilePayload = { base64: profOpt.base64, mimeType: profOpt.mimeType };
           } catch {
-            // Optional profile image failure shouldn't block audit
+            // Optional profile
           }
         }
       }
@@ -468,7 +592,6 @@ export function FaceAesthetics({
         p1: { state: 'active', detail: bio3D ? 'Запуск ускоренного SSE (thinking: low)…' : 'Запуск SSE-потока Фазы 1…' },
       }));
 
-      // Phase 1: Biometric Scoring & Landmarks (saved immediately upon completion!)
       const p1 = await runPhase1Audit({
         photoId: selectedPhoto.id,
         weekKey: selectedPhoto.weekKey,
@@ -490,7 +613,6 @@ export function FaceAesthetics({
         },
       });
 
-      // Immediately persist Phase 1 checkpoint so user sees Radar & Scores right away!
       onUpdateState((prev) => ({
         ...prev,
         audits: [p1.record, ...prev.audits.slice(0, 29)],
@@ -505,7 +627,6 @@ export function FaceAesthetics({
       }));
       onLogHealthAction?.(`AI-аудит Фаза 1: ${p1.record.overallScore.toFixed(1)}/10 (${p1.record.tier})`);
 
-      // Phase 2: Deep Corrective Physiology & Protocols (failure won't erase Phase 1!)
       await executePhase2(p1.record, base64, mimeType, controller, profilePayload);
     } catch (err: unknown) {
       const msg = err instanceof AuditPhaseError
@@ -555,10 +676,6 @@ export function FaceAesthetics({
     }
   };
 
-  const cancelAudit = () => {
-    auditAbortRef.current?.abort();
-  };
-
   const togglePlanTask = (auditId: string, taskIndex: number) => {
     onUpdateState((prev) => ({
       ...prev,
@@ -597,6 +714,12 @@ export function FaceAesthetics({
     }
   };
 
+  const saveCompareToNotes = async (comp: FaceCompareRecord) => {
+    if (!onSaveAuditNote) return;
+    const title = `Сверение ДО vs ПОСЛЕ (${comp.beforeDate} → ${comp.afterDate})`;
+    await onSaveAuditNote(title, formatCompareMarkdown(comp));
+  };
+
   return (
     <div className="space-y-6">
       {/* Live salty-night sync warning */}
@@ -604,12 +727,12 @@ export function FaceAesthetics({
         <div className="flex items-start gap-3 rounded-2xl border border-rose-500/45 bg-rose-500/10 px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
           <AlertTriangle size={18} className="shrink-0 mt-0.5 text-rose-500" aria-hidden="true" />
           <div>
-            <strong>Синхронизация с модулем питания:</strong> отмечено «Ел солёное на ночь». Утром высокий риск отёка под глазами и сглаженных скул — учтите это перед чек-ином и обязательно выполните утренний де-паффинг.
+            <strong>Синхронизация с модулем питания:</strong> отмечено «Ел солёное на ночь». Утром высокий риск отёка под глазами и сглаженных скул — учтите это перед чек-ином.
           </div>
         </div>
       )}
 
-      {/* Upload + Check-in Grid */}
+      {/* 1. Check-ins Manager */}
       <ObsidianPanel padding="md" className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -618,7 +741,7 @@ export function FaceAesthetics({
               Еженедельные чек-ины (IndexedDB)
             </h2>
             <p className="text-xs text-warm-600 dark:text-amber-200/70">
-              Снимки хранятся локально как Blob в базе `netguard_health_photos`, не занимая localStorage.
+              Снимки и 478 3D-точек хранятся локально в базе `netguard_health_photos`.
             </p>
           </div>
           <button
@@ -693,9 +816,15 @@ export function FaceAesthetics({
           />
         </div>
 
+        {noteMessage && (
+          <div role="status" className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-200">
+            {noteMessage}
+          </div>
+        )}
+
         {photos.length === 0 ? (
           <div className="rounded-xl border border-dashed border-warm-300 dark:border-emerald-500/25 p-8 text-center text-sm text-warm-600 dark:text-amber-200/70">
-            Снимков пока нет. Выберите ракурс (Фас / Профиль) и загрузите фото для старта сравнения и AI-аудита.
+            Снимков пока нет. Запустите «3D Live-сканер» или загрузите фото, чтобы начать сравнение и AI-аудит.
           </div>
         ) : (
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
@@ -753,197 +882,250 @@ export function FaceAesthetics({
         )}
       </ObsidianPanel>
 
-      {/* AI Cyber-Oracle Audit Terminal */}
-      <ObsidianPanel padding="md" className="space-y-4 border-emerald-500/30">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="font-display text-lg font-bold text-warm-900 dark:text-white inline-flex items-center gap-2">
-              <ScanFace className="w-5 h-5 text-emerald-500" aria-hidden="true" />
-              AI-Агент «Cyber-Oracle»
-            </h2>
-            <p className="text-xs text-warm-600 dark:text-amber-200/70">
-              Честный аудит отёчности, угла челюсти, осанки шеи и кожи. Режим:{' '}
-              <strong className="text-emerald-700 dark:text-emerald-300">
-                {state.strictness === 'strict' ? 'жёсткий' : 'сбалансированный'}
-              </strong>.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {analyzing && (
-              <button
-                type="button"
-                onClick={cancelAudit}
-                className="ng-knowledge-button px-3 py-2 text-xs font-semibold cursor-pointer"
-              >
-                Отмена
-              </button>
-            )}
+      {/* Clear Independent Navigation Tabs (A / B / C) */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+        {(
+          [
+            {
+              id: 'compare',
+              label: 'А · Сравнение ДО и ПОСЛЕ',
+              sub: 'Реальные фото + авто-выравнивание + 3D-дельта',
+              Icon: SlidersHorizontal,
+            },
+            {
+              id: 'expert',
+              label: 'Б · Сверение эксперта от ИИ',
+              sub: 'Честный вердикт gemini-helium по 2 фото',
+              Icon: GitCompareArrows,
+            },
+            {
+              id: 'oracle',
+              label: 'В · Cyber-Oracle (1 фото)',
+              sub: 'Одиночный аудит + симулятор потенциала',
+              Icon: ScanFace,
+            },
+          ] as const
+        ).map(({ id, label, sub, Icon }) => {
+          const active = activeTab === id;
+          return (
             <button
+              key={id}
               type="button"
-              disabled={!selectedPhoto || analyzing}
-              onClick={() => void launchAudit()}
-              className="ng-bio-btn px-4 py-2.5 text-xs font-bold cursor-pointer inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              onClick={() => setActiveTab(id)}
+              className={`text-left rounded-2xl border p-3.5 transition-all cursor-pointer flex items-start gap-3 ${
+                active
+                  ? 'border-emerald-400 bg-[#120E0A] text-[#FFFBEB] shadow-[0_0_24px_-8px_rgba(16,185,129,0.5)]'
+                  : 'border-warm-300/70 dark:border-white/10 bg-warm-50/70 dark:bg-[#16110C] text-warm-800 dark:text-amber-100/75 hover:border-amber-400/50'
+              }`}
             >
-              {analyzing ? (
-                <Loader2 size={15} className="animate-spin" aria-hidden="true" />
-              ) : (
-                <Sparkles size={15} aria-hidden="true" />
-              )}
-              <span>
-                {analyzing
-                  ? `Сканирование… ${elapsedSec} с`
-                  : 'Запустить глубокий AI-анализ фото'}
-              </span>
-            </button>
-          </div>
-        </div>
-
-        {(analyzing || telemetry.p0.state !== 'idle') && (
-          <div role="status" className="rounded-xl border border-amber-500/40 bg-[#120E0A] p-3.5 flex flex-col sm:flex-row sm:items-start gap-4">
-            {selectedPhoto && urls[selectedPhoto.id] && (
-              <div className="relative w-20 h-24 rounded-lg overflow-hidden border border-emerald-400/60 shrink-0 bg-black">
-                <img src={urls[selectedPhoto.id]} alt="Сканируемый снимок" className="w-full h-full object-cover opacity-80" />
-                {analyzing && <div className="ng-scan-laser" aria-hidden="true" />}
-              </div>
-            )}
-            <div className="space-y-2 flex-1 min-w-0 font-mono text-[11px]">
-              <div className="flex flex-wrap items-center justify-between gap-2 uppercase tracking-wider">
-                <span className="text-emerald-300 font-bold">
-                  {analyzing ? `SSE PIPELINE ACTIVE · ${elapsedSec}s (Idle timeout 45s)` : 'PIPELINE TELEMETRY'}
-                </span>
-                <span className="text-[10px] text-amber-300/75">
-                  gemini-helium · thinking: {selectedPhoto?.biometrics3D ? 'low (3D fast)' : 'medium'} · keep-alive 4s
-                </span>
-              </div>
-
-              <div className="space-y-1 text-amber-100/90">
-                {[
-                  { label: 'Фаза 0', info: telemetry.p0 },
-                  { label: 'Фаза 1', info: telemetry.p1 },
-                  { label: 'Фаза 2', info: telemetry.p2 },
-                ].map(({ label, info }) => {
-                  const icon =
-                    info.state === 'done'
-                      ? '✓'
-                      : info.state === 'active'
-                        ? '⟳'
-                        : info.state === 'error'
-                          ? '✕'
-                          : '·';
-                  const color =
-                    info.state === 'done'
-                      ? 'text-emerald-300'
-                      : info.state === 'active'
-                        ? 'text-[#FEF08A]'
-                        : info.state === 'error'
-                          ? 'text-rose-300'
-                          : 'text-amber-200/45';
-                  return (
-                    <div key={label} className={`flex items-start gap-2 ${color}`}>
-                      <span className="shrink-0 w-5">[{icon}]</span>
-                      <span className="font-bold shrink-0">{label}:</span>
-                      <span className="min-w-0 break-words">{info.detail}</span>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {telemetry.retryNote && (
-                <div className="text-[10.5px] text-amber-300 pt-1 border-t border-white/10">
-                  {telemetry.retryNote}
+              <Icon size={18} className={`shrink-0 mt-0.5 ${active ? 'text-emerald-400' : 'text-amber-500'}`} aria-hidden="true" />
+              <div className="space-y-0.5 min-w-0">
+                <div className={`font-display text-xs sm:text-sm font-extrabold ${active ? 'text-[#FEF08A]' : ''}`}>
+                  {label}
                 </div>
-              )}
-            </div>
-          </div>
-        )}
+                <div className={`text-[11px] leading-snug ${active ? 'text-amber-100/75' : 'text-warm-600 dark:text-amber-200/55'}`}>
+                  {sub}
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
 
-        {error && (
-          <div role="alert" className="rounded-xl border border-rose-500/45 bg-rose-500/10 px-3.5 py-2.5 text-xs font-mono text-rose-800 dark:text-rose-200">
-            {error}
-          </div>
-        )}
-        {noteMessage && (
-          <div role="status" className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-200">
-            {noteMessage}
-          </div>
-        )}
-
-        {latestAudit ? (
-          <BiometricHudVerdict
-            audit={latestAudit}
-            previousAudit={state.audits[1]}
-            photoUrl={urls[latestAudit.photoId]}
-            landmarks={photos.find((p) => p.id === latestAudit.photoId)?.landmarks}
-            onSaveToNotes={onSaveAuditNote ? saveAuditToNotes : undefined}
-            onToggleProtocolStep={togglePlanTask}
-            onRetryPhase2={(target) => void handleRetryPhase2(target)}
-            retryingPhase2={retryingPhase2}
-          />
-        ) : (
-          <p className="text-xs text-warm-600 dark:text-amber-200/70">
-            Выберите загруженный снимок выше и запустите 2-фазный биометрический сканер. Прошлые аудиты сохраняются автоматически (история: {state.audits.length}).
-          </p>
-        )}
-      </ObsidianPanel>
-
-      {/* Before / After Comparison Slider */}
-      {photos.length >= 2 && beforePhoto && afterPhoto && (
-        <ObsidianPanel padding="md" className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* SECTION A: Real Before / After Comparison */}
+      {activeTab === 'compare' && (
+        <ObsidianPanel padding="md" className="space-y-4 border-amber-500/30">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="font-display text-lg font-bold text-warm-900 dark:text-white">
-                Сравнение «До / После»
+                А · Сравнение ДО и ПОСЛЕ (Прогресс по снимкам)
               </h2>
               <p className="text-xs text-warm-600 dark:text-amber-200/70">
-                Перетаскивайте ползунок, чтобы сравнить динамику между двумя неделями.
+                Сравнение двух реальных чек-инов из IndexedDB с выравниванием по зрачкам и мгновенной 3D-дельтой.
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <select
-                aria-label="Снимок До"
-                value={beforeId}
-                onChange={(e) => setBeforeId(e.target.value)}
-                className="ng-knowledge-input !w-auto !py-1.5 text-xs font-mono"
+            <button
+              type="button"
+              onClick={() => setActiveTab('expert')}
+              className="ng-bio-btn px-3 py-1.5 text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <GitCompareArrows size={13} aria-hidden="true" />
+              Перейти к сверению ИИ
+            </button>
+          </div>
+
+          <FaceBeforeAfterPanel
+            photos={photos}
+            urls={urls}
+            selectedAngle={compareAngle}
+            onChangeAngle={setCompareAngle}
+            beforeId={beforeId}
+            afterId={afterId}
+            onChangeBeforeId={setBeforeId}
+            onChangeAfterId={setAfterId}
+            onSwapPair={swapPair}
+            onPhotoEnriched={handlePhotoEnriched}
+          />
+        </ObsidianPanel>
+      )}
+
+      {/* SECTION B: AI Expert Comparison */}
+      {activeTab === 'expert' && (
+        <ObsidianPanel padding="md" className="space-y-4 border-emerald-500/30">
+          <div>
+            <h2 className="font-display text-lg font-bold text-warm-900 dark:text-white inline-flex items-center gap-2">
+              <GitCompareArrows className="w-5 h-5 text-emerald-500" aria-hidden="true" />
+              Б · Сверение эксперта от ИИ (ДО vs ПОСЛЕ)
+            </h2>
+            <p className="text-xs text-warm-600 dark:text-amber-200/70">
+              `gemini-helium` анализирует оба выбранных снимка, проверяет сопоставимость света/ракурса и выносит честный вердикт прогресса.
+            </p>
+          </div>
+
+          <FaceExpertComparePanel
+            beforePhoto={beforePhoto}
+            afterPhoto={afterPhoto}
+            daysBetween={daysBetween}
+            urls={urls}
+            comparisons={comparisons}
+            running={comparing}
+            elapsedSec={compareElapsedSec}
+            progress={compareProgress}
+            error={compareError}
+            onRunCompare={(goal) => void handleRunCompare(goal)}
+            onCancel={() => compareAbortRef.current?.abort()}
+            onSaveToNotes={onSaveAuditNote ? saveCompareToNotes : undefined}
+          />
+        </ObsidianPanel>
+      )}
+
+      {/* SECTION C: Single-Photo Cyber-Oracle Audit + 3D Potential Simulator */}
+      {activeTab === 'oracle' && (
+        <ObsidianPanel padding="md" className="space-y-4 border-emerald-500/30">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-lg font-bold text-warm-900 dark:text-white inline-flex items-center gap-2">
+                <ScanFace className="w-5 h-5 text-emerald-500" aria-hidden="true" />
+                В · AI-Агент «Cyber-Oracle» (Одиночный аудит)
+              </h2>
+              <p className="text-xs text-warm-600 dark:text-amber-200/70">
+                Глубокий 2-фазный аудит одного выбранного фото + 3D-симулятор будущего потенциала. Режим:{' '}
+                <strong className="text-emerald-700 dark:text-emerald-300">
+                  {state.strictness === 'strict' ? 'жёсткий' : 'сбалансированный'}
+                </strong>.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {analyzing && (
+                <button
+                  type="button"
+                  onClick={() => auditAbortRef.current?.abort()}
+                  className="ng-knowledge-button px-3 py-2 text-xs font-semibold cursor-pointer"
+                >
+                  Отмена
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={!selectedPhoto || analyzing}
+                onClick={() => void launchAudit()}
+                className="ng-bio-btn px-4 py-2.5 text-xs font-bold cursor-pointer inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                {photos.map((p) => (
-                  <option key={p.id} value={p.id}>До: {p.label}</option>
-                ))}
-              </select>
-              <select
-                aria-label="Снимок После"
-                value={afterId}
-                onChange={(e) => setAfterId(e.target.value)}
-                className="ng-knowledge-input !w-auto !py-1.5 text-xs font-mono"
-              >
-                {photos.map((p) => (
-                  <option key={p.id} value={p.id}>После: {p.label}</option>
-                ))}
-              </select>
+                {analyzing ? (
+                  <Loader2 size={15} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles size={15} aria-hidden="true" />
+                )}
+                <span>
+                  {analyzing
+                    ? `Сканирование… ${elapsedSec} с`
+                    : 'Запустить глубокий AI-анализ фото'}
+                </span>
+              </button>
             </div>
           </div>
 
-          <div className="ng-compare-frame mx-auto max-w-[420px]">
-            {urls[afterPhoto.id] && (
-              <img src={urls[afterPhoto.id]} alt={`После: ${afterPhoto.label}`} className="ng-compare-img" />
-            )}
-            <div className="ng-compare-overlay" style={{ clipPath: `inset(0 ${100 - sliderPos}% 0 0)` }}>
-              {urls[beforePhoto.id] && (
-                <img src={urls[beforePhoto.id]} alt={`До: ${beforePhoto.label}`} className="ng-compare-img" />
+          {(analyzing || telemetry.p0.state !== 'idle') && (
+            <div role="status" className="rounded-xl border border-amber-500/40 bg-[#120E0A] p-3.5 flex flex-col sm:flex-row sm:items-start gap-4">
+              {selectedPhoto && urls[selectedPhoto.id] && (
+                <div className="relative w-20 h-24 rounded-lg overflow-hidden border border-emerald-400/60 shrink-0 bg-black">
+                  <img src={urls[selectedPhoto.id]} alt="Сканируемый снимок" className="w-full h-full object-cover opacity-80" />
+                  {analyzing && <div className="ng-scan-laser" aria-hidden="true" />}
+                </div>
               )}
+              <div className="space-y-2 flex-1 min-w-0 font-mono text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-2 uppercase tracking-wider">
+                  <span className="text-emerald-300 font-bold">
+                    {analyzing ? `SSE PIPELINE ACTIVE · ${elapsedSec}s (Idle timeout 45s)` : 'PIPELINE TELEMETRY'}
+                  </span>
+                  <span className="text-[10px] text-amber-300/75">
+                    gemini-helium · thinking: {selectedPhoto?.biometrics3D ? 'low (3D fast)' : 'medium'} · keep-alive 4s
+                  </span>
+                </div>
+
+                <div className="space-y-1 text-amber-100/90">
+                  {[
+                    { label: 'Фаза 0', info: telemetry.p0 },
+                    { label: 'Фаза 1', info: telemetry.p1 },
+                    { label: 'Фаза 2', info: telemetry.p2 },
+                  ].map(({ label, info }) => {
+                    const icon =
+                      info.state === 'done'
+                        ? '✓'
+                        : info.state === 'active'
+                          ? '⟳'
+                          : info.state === 'error'
+                            ? '✕'
+                            : '·';
+                    const color =
+                      info.state === 'done'
+                        ? 'text-emerald-300'
+                        : info.state === 'active'
+                          ? 'text-[#FEF08A]'
+                          : info.state === 'error'
+                            ? 'text-rose-300'
+                            : 'text-amber-200/45';
+                    return (
+                      <div key={label} className={`flex items-start gap-2 ${color}`}>
+                        <span className="shrink-0 w-5">[{icon}]</span>
+                        <span className="font-bold shrink-0">{label}:</span>
+                        <span className="min-w-0 break-words">{info.detail}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {telemetry.retryNote && (
+                  <div className="text-[10.5px] text-amber-300 pt-1 border-t border-white/10">
+                    {telemetry.retryNote}
+                  </div>
+                )}
+              </div>
             </div>
-            <div className="ng-compare-divider" style={{ left: `${sliderPos}%` }} aria-hidden="true" />
-            <span className="ng-compare-badge left-2.5">ДО · {beforePhoto.weekKey}</span>
-            <span className="ng-compare-badge right-2.5">ПОСЛЕ · {afterPhoto.weekKey}</span>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              value={sliderPos}
-              aria-label="Позиция шторки сравнения До и После"
-              onChange={(e) => setSliderPos(Number(e.target.value))}
-              className="ng-compare-range"
+          )}
+
+          {error && (
+            <div role="alert" className="rounded-xl border border-rose-500/45 bg-rose-500/10 px-3.5 py-2.5 text-xs font-mono text-rose-800 dark:text-rose-200">
+              {error}
+            </div>
+          )}
+
+          {latestAudit ? (
+            <BiometricHudVerdict
+              audit={latestAudit}
+              previousAudit={state.audits[1]}
+              photoUrl={urls[latestAudit.photoId]}
+              landmarks={photos.find((p) => p.id === latestAudit.photoId)?.landmarks}
+              onSaveToNotes={onSaveAuditNote ? saveAuditToNotes : undefined}
+              onToggleProtocolStep={togglePlanTask}
+              onRetryPhase2={(target) => void handleRetryPhase2(target)}
+              retryingPhase2={retryingPhase2}
             />
-          </div>
+          ) : (
+            <p className="text-xs text-warm-600 dark:text-amber-200/70">
+              Выберите загруженный снимок выше и запустите 2-фазный биометрический сканер. Прошлые аудиты сохраняются автоматически (история: {state.audits.length}).
+            </p>
+          )}
         </ObsidianPanel>
       )}
 

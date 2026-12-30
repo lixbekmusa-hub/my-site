@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Camera,
   Droplets,
   Plus,
   RotateCcw,
   Search,
+  Sparkles,
   Trash2,
   Utensils,
 } from 'lucide-react';
@@ -29,6 +31,7 @@ interface FoodTierListProps {
   state: HealthState;
   onUpdateState: (updater: (prev: HealthState) => HealthState) => void;
   onLogHealthAction?: (label: string) => void;
+  onOpenScanner?: () => void;
 }
 
 type MacroFilter = 'all' | 'protein' | 'low-edema' | 'low-gi';
@@ -112,7 +115,7 @@ function BioRing({
   );
 }
 
-export function FoodTierList({ state, onUpdateState, onLogHealthAction }: FoodTierListProps) {
+export function FoodTierList({ state, onUpdateState, onLogHealthAction, onOpenScanner }: FoodTierListProps) {
   const [activeTier, setActiveTier] = useState<FoodTier | 'ALL'>('ALL');
   const [query, setQuery] = useState('');
   const [macroFilter, setMacroFilter] = useState<MacroFilter>('all');
@@ -187,6 +190,33 @@ export function FoodTierList({ state, onUpdateState, onLogHealthAction }: FoodTi
 
   return (
     <div className="space-y-6">
+      {onOpenScanner && (
+        <ObsidianPanel padding="sm" className="border-amber-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center shrink-0">
+              <Camera size={18} className="text-amber-600 dark:text-amber-300" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <div className="font-display text-sm font-bold text-warm-900 dark:text-white inline-flex items-center gap-1.5">
+                <span>AI-Едамер: сканер еды и БЖУ</span>
+                <Sparkles size={13} className="text-amber-500 shrink-0" aria-hidden="true" />
+              </div>
+              <p className="text-xs text-warm-600 dark:text-amber-200/70 truncate">
+                Сфоткайте тарелку или опишите словами — разбор по граммам, маслу, натрию и риску отёка.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenScanner}
+            className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#120E0A] font-display font-bold text-xs cursor-pointer inline-flex items-center justify-center gap-1.5 shrink-0 shadow-[0_0_20px_-6px_rgba(245,158,11,0.65)] transition-colors"
+          >
+            <Camera size={14} aria-hidden="true" />
+            Сканировать блюдо
+          </button>
+        </ObsidianPanel>
+      )}
+
       {/* Daily Bio-Vital Rings + Water Tracker */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <ObsidianPanel padding="md" className="lg:col-span-7 space-y-4">
@@ -253,6 +283,11 @@ export function FoodTierList({ state, onUpdateState, onLogHealthAction }: FoodTi
                         {entry.tier}
                       </span>
                       <span className="truncate text-warm-900 dark:text-amber-50">{entry.name}</span>
+                      {entry.source === 'ai-scan' && (
+                        <span className="font-mono text-[9px] font-bold text-amber-700 dark:text-amber-300 shrink-0">
+                          AI
+                        </span>
+                      )}
                     </div>
                     <div className="flex items-center gap-2.5 shrink-0 font-mono text-[11px] text-warm-600 dark:text-amber-200/75 tabular-nums">
                       <span>{entry.kcal} ккал</span>
@@ -307,6 +342,13 @@ export function FoodTierList({ state, onUpdateState, onLogHealthAction }: FoodTi
                 <div className="text-xs text-warm-600 dark:text-amber-200/70 tabular-nums">
                   Осталось: {Math.max(0, state.passport.waterTargetMl - today.waterMl)} мл
                 </div>
+                {macros.sodiumMg > 0 && (
+                  <div className={`text-[11px] font-mono tabular-nums mt-0.5 ${
+                    macros.sodiumMg >= 2300 ? 'text-rose-600 dark:text-rose-300 font-semibold' : 'text-warm-500 dark:text-amber-200/65'
+                  }`}>
+                    Натрий (AI-сканы): ~{macros.sodiumMg} мг
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-wrap gap-2">

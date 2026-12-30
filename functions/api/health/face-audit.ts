@@ -5,6 +5,8 @@
  */
 import { GoogleGenAI } from '@google/genai';
 import {
+  COMPARE_SCHEMA,
+  COMPARE_SYSTEM_INSTRUCTION,
   DEEP_AUDIT_MODEL,
   PHASE1_SCHEMA,
   PHASE1_SYSTEM_INSTRUCTION,
@@ -27,11 +29,22 @@ const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const HEARTBEAT_MS = 4000;
 
 interface AuditBody {
+  mode?: unknown;
   phase?: unknown;
   imageBase64?: unknown;
   mimeType?: unknown;
   profileImageBase64?: unknown;
   profileMimeType?: unknown;
+  beforeImageBase64?: unknown;
+  beforeMimeType?: unknown;
+  afterImageBase64?: unknown;
+  afterMimeType?: unknown;
+  beforeBiometrics3D?: unknown;
+  afterBiometrics3D?: unknown;
+  beforeDate?: unknown;
+  afterDate?: unknown;
+  daysBetween?: unknown;
+  goalContext?: unknown;
   angle?: unknown;
   strictness?: unknown;
   saltyNight?: unknown;
@@ -92,6 +105,37 @@ function buildPhasePrompt(body: AuditBody, phase: 1 | 2): string {
   ].filter(Boolean).join('\n');
 }
 
+function buildComparePrompt(body: AuditBody): string {
+  const angle = typeof body.angle === 'string' ? body.angle : 'front';
+  const angleLabel = angle === 'left' ? 'профиль слева' : angle === 'right' ? 'профиль справа' : 'фас (анфас)';
+  const beforeDate = typeof body.beforeDate === 'string' ? body.beforeDate : 'не указана';
+  const afterDate = typeof body.afterDate === 'string' ? body.afterDate : 'не указана';
+  const days = typeof body.daysBetween === 'number' && Number.isFinite(body.daysBetween) ? Math.max(0, Math.round(body.daysBetween)) : null;
+  const beforeBio = body.beforeBiometrics3D && typeof body.beforeBiometrics3D === 'object'
+    ? `3D-данные ДО: ${JSON.stringify(body.beforeBiometrics3D)}`
+    : '3D-данные ДО: отсутствуют.';
+  const afterBio = body.afterBiometrics3D && typeof body.afterBiometrics3D === 'object'
+    ? `3D-данные ПОСЛЕ: ${JSON.stringify(body.afterBiometrics3D)}`
+    : '3D-данные ПОСЛЕ: отсутствуют.';
+  const goal = typeof body.goalContext === 'string' && body.goalContext.trim()
+    ? `Контекст/цель: ${body.goalContext.trim()}`
+    : '';
+  const modeText = body.strictness === 'balanced'
+    ? 'Режим: сбалансированное экспертное сверение.'
+    : 'Режим: строгая честная верификация без лести.';
+
+  return [
+    `Задача: сравнить Первое фото (ДО: ${beforeDate}) и Второе фото (ПОСЛЕ: ${afterDate}).`,
+    days !== null ? `Интервал между снимками: ${days} дн.` : '',
+    `Ракурс: ${angleLabel}.`,
+    modeText,
+    goal,
+    beforeBio,
+    afterBio,
+    'Выполни честное экспертное сверение изменений и условий съёмки.',
+  ].filter(Boolean).join('\n');
+}
+
 export async function onRequestPost(context: PagesContext): Promise<Response> {
   const apiKey = context.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
@@ -108,24 +152,72 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     return jsonResponse({ error: 'Некорректное тело запроса JSON.' }, 400);
   }
 
+  const isCompare = body.mode === 'compare';
   const phase: 1 | 2 = body.phase === 2 ? 2 : 1;
-  const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
-  const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
 
-  if (!imageBase64) {
-    return jsonResponse({ error: 'Фото не передано. Выберите снимок из еженедельного чек-ина.' }, 400);
-  }
-  if (!ALLOWED_MIME_TYPES.has(mimeType)) {
-    return jsonResponse({ error: 'Поддерживаются только изображения JPEG, PNG или WebP.' }, 400);
-  }
-  if (imageBase64.length > 8_500_000) {
-    return jsonResponse({ error: 'Фото слишком большое (лимит ~6 МБ).' }, 413);
-  }
+  let inputBlocks: Array<{ type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }>;
+  let systemInstruction: string;
+  let schema: Record<string, unknown>;
+  let maxOutputTokens: number;
+  let thinkingLevel: 'low' | 'medium';
 
-  const systemInstruction = phase === 1 ? PHASE1_SYSTEM_INSTRUCTION : PHASE2_SYSTEM_INSTRUCTION;
-  const schema = phase === 1 ? PHASE1_SCHEMA : PHASE2_SCHEMA;
-  const userPrompt = buildPhasePrompt(body, phase);
-  const maxOutputTokens = phase === 1 ? 2500 : 3000;
+  if (isCompare) {
+    const beforeB64 = typeof body.beforeImageBase64 === 'string' ? body.beforeImageBase64.trim() : '';
+    const beforeMime = typeof body.beforeMimeType === 'string' ? body.beforeMimeType.trim().toLowerCase() : '';
+    const afterB64 = typeof body.afterImageBase64 === 'string' ? body.afterImageBase64.trim() : '';
+    const afterMime = typeof body.afterMimeType === 'string' ? body.afterMimeType.trim().toLowerCase() : '';
+
+    if (!beforeB64 || !afterB64) {
+      return jsonResponse({ error: 'Для сверения нужны оба снимка (ДО и ПОСЛЕ).' }, 400);
+    }
+    if (!ALLOWED_MIME_TYPES.has(beforeMime) || !ALLOWED_MIME_TYPES.has(afterMime)) {
+      return jsonResponse({ error: 'Поддерживаются только изображения JPEG, PNG или WebP.' }, 400);
+    }
+    if (beforeB64.length > 8_500_000 || afterB64.length > 8_500_000) {
+      return jsonResponse({ error: 'Один из снимков слишком большой (лимит ~6 МБ).' }, 413);
+    }
+
+    systemInstruction = COMPARE_SYSTEM_INSTRUCTION;
+    schema = COMPARE_SCHEMA as unknown as Record<string, unknown>;
+    maxOutputTokens = 2800;
+    const hasBothBio = Boolean(
+      body.beforeBiometrics3D && typeof body.beforeBiometrics3D === 'object' &&
+      body.afterBiometrics3D && typeof body.afterBiometrics3D === 'object',
+    );
+    thinkingLevel = hasBothBio ? 'low' : 'medium';
+    inputBlocks = [
+      { type: 'image', mime_type: beforeMime, data: beforeB64 },
+      { type: 'image', mime_type: afterMime, data: afterB64 },
+      { type: 'text', text: buildComparePrompt(body) },
+    ];
+  } else {
+    const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+    const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
+
+    if (!imageBase64) {
+      return jsonResponse({ error: 'Фото не передано. Выберите снимок из еженедельного чек-ина.' }, 400);
+    }
+    if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+      return jsonResponse({ error: 'Поддерживаются только изображения JPEG, PNG или WebP.' }, 400);
+    }
+    if (imageBase64.length > 8_500_000) {
+      return jsonResponse({ error: 'Фото слишком большое (лимит ~6 МБ).' }, 413);
+    }
+
+    systemInstruction = phase === 1 ? PHASE1_SYSTEM_INSTRUCTION : PHASE2_SYSTEM_INSTRUCTION;
+    schema = (phase === 1 ? PHASE1_SCHEMA : PHASE2_SCHEMA) as unknown as Record<string, unknown>;
+    maxOutputTokens = phase === 1 ? 2500 : 3000;
+    const profileBase64 = typeof body.profileImageBase64 === 'string' ? body.profileImageBase64.trim() : '';
+    const profileMime = typeof body.profileMimeType === 'string' ? body.profileMimeType.trim().toLowerCase() : 'image/jpeg';
+    const hasBio3D = Boolean(body.biometrics3D && typeof body.biometrics3D === 'object');
+    thinkingLevel = phase === 1 && hasBio3D ? 'low' : 'medium';
+
+    inputBlocks = [{ type: 'image', mime_type: mimeType, data: imageBase64 }];
+    if (profileBase64 && ALLOWED_MIME_TYPES.has(profileMime) && profileBase64.length <= 4_500_000) {
+      inputBlocks.push({ type: 'image', mime_type: profileMime, data: profileBase64 });
+    }
+    inputBlocks.push({ type: 'text', text: buildPhasePrompt(body, phase) });
+  }
 
   const ai = new GoogleGenAI({
     apiKey,
@@ -188,19 +280,6 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           model: DEEP_AUDIT_MODEL,
         }));
       }, HEARTBEAT_MS);
-
-      const profileBase64 = typeof body.profileImageBase64 === 'string' ? body.profileImageBase64.trim() : '';
-      const profileMime = typeof body.profileMimeType === 'string' ? body.profileMimeType.trim().toLowerCase() : 'image/jpeg';
-      const hasBio3D = Boolean(body.biometrics3D && typeof body.biometrics3D === 'object');
-      const thinkingLevel = phase === 1 && hasBio3D ? 'low' : 'medium';
-
-      const inputBlocks: Array<{ type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }> = [
-        { type: 'image', mime_type: mimeType, data: imageBase64 },
-      ];
-      if (profileBase64 && ALLOWED_MIME_TYPES.has(profileMime) && profileBase64.length <= 4_500_000) {
-        inputBlocks.push({ type: 'image', mime_type: profileMime, data: profileBase64 });
-      }
-      inputBlocks.push({ type: 'text', text: userPrompt });
 
       try {
         const aiStream = await ai.interactions.create({

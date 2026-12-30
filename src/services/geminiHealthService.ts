@@ -11,6 +11,10 @@ import type {
   DeficiencyZoneItem,
   FaceAuditPlanTask,
   FaceAuditRecord,
+  FaceCompareKeyChange,
+  FaceCompareMetricDelta,
+  FaceCompareRecord,
+  FaceCompareVerdict,
   GroomingAdvice,
   MorphologyBreakdown,
   SystemDiagnosticItem,
@@ -861,5 +865,213 @@ export function formatAuditMarkdown(audit: FaceAuditRecord): string {
     '',
     'Теги: #health #craniofacial #biometrics #face-audit #debloat',
   );
+  return lines.join('\n');
+}
+
+interface CompareRawPayload {
+  verdict?: string;
+  headline?: string;
+  confidence?: number;
+  shootingConditions?: {
+    comparable?: boolean;
+    lightingDeltaNote?: string;
+    poseDeltaNote?: string;
+    warning?: string;
+  };
+  overallScoreBefore?: number;
+  overallScoreAfter?: number;
+  deltaScore?: number;
+  summary?: string;
+  metricsDelta?: Array<{
+    id?: string;
+    name?: string;
+    beforeScore?: number;
+    afterScore?: number;
+    delta?: number;
+    status?: string;
+    observation?: string;
+  }>;
+  keyChanges?: Array<{
+    area?: string;
+    change?: string;
+    likelyCause?: string;
+  }>;
+  nextSteps?: string[];
+}
+
+const VALID_COMPARE_VERDICTS = new Set<FaceCompareVerdict>([
+  'improved',
+  'no_change',
+  'regressed',
+  'inconclusive',
+]);
+
+export async function runFaceCompareAudit(input: {
+  beforePhotoId: string;
+  afterPhotoId: string;
+  beforeDate: string;
+  afterDate: string;
+  daysBetween: number;
+  angle: FaceAngle;
+  beforeImageBase64: string;
+  beforeMimeType: string;
+  afterImageBase64: string;
+  afterMimeType: string;
+  beforeBiometrics3D?: Biometrics3D;
+  afterBiometrics3D?: Biometrics3D;
+  goalContext?: string;
+  strictness: 'strict' | 'balanced';
+  signal?: AbortSignal;
+  onProgress?: (ev: SseProgressEvent) => void;
+}): Promise<{ record: FaceCompareRecord; durationMs: number; bytes: number; approxTokens: number }> {
+  const result = await streamAuditPhase<CompareRawPayload>(
+    1,
+    {
+      mode: 'compare',
+      angle: input.angle,
+      strictness: input.strictness,
+      beforeDate: input.beforeDate,
+      afterDate: input.afterDate,
+      daysBetween: input.daysBetween,
+      beforeImageBase64: input.beforeImageBase64,
+      beforeMimeType: input.beforeMimeType,
+      afterImageBase64: input.afterImageBase64,
+      afterMimeType: input.afterMimeType,
+      beforeBiometrics3D: input.beforeBiometrics3D,
+      afterBiometrics3D: input.afterBiometrics3D,
+      goalContext: input.goalContext,
+    },
+    { signal: input.signal, onProgress: input.onProgress },
+  );
+
+  const raw = result.data;
+  const verdict: FaceCompareVerdict = VALID_COMPARE_VERDICTS.has(raw.verdict as FaceCompareVerdict)
+    ? (raw.verdict as FaceCompareVerdict)
+    : 'inconclusive';
+
+  const beforeScore = clampScore(raw.overallScoreBefore);
+  const afterScore = clampScore(raw.overallScoreAfter);
+  const deltaScore = Math.round(((typeof raw.deltaScore === 'number' && Number.isFinite(raw.deltaScore)) ? raw.deltaScore : afterScore - beforeScore) * 10) / 10;
+
+  const metricsDelta: FaceCompareMetricDelta[] = Array.isArray(raw.metricsDelta)
+    ? raw.metricsDelta
+        .filter((m) => VALID_METRIC_IDS.has(m?.id as BiometricMetricId))
+        .map((m) => {
+          const id = m.id as BiometricMetricId;
+          const b = clampScore(m.beforeScore);
+          const a = clampScore(m.afterScore);
+          const d = Math.round(((typeof m.delta === 'number' && Number.isFinite(m.delta)) ? m.delta : a - b) * 10) / 10;
+          const status = m.status === 'improved' || m.status === 'stable' || m.status === 'worsened'
+            ? m.status
+            : d > 0.15 ? 'improved' : d < -0.15 ? 'worsened' : 'stable';
+          return {
+            id,
+            name: m.name?.trim() || DEFAULT_METRIC_NAMES[id],
+            beforeScore: b,
+            afterScore: a,
+            delta: d,
+            status,
+            observation: m.observation?.trim() || '—',
+          };
+        })
+    : [];
+
+  const keyChanges: FaceCompareKeyChange[] = Array.isArray(raw.keyChanges)
+    ? raw.keyChanges
+        .filter((k) => typeof k?.area === 'string' && typeof k?.change === 'string')
+        .map((k) => ({
+          area: k.area!.trim(),
+          change: k.change!.trim(),
+          likelyCause: k.likelyCause?.trim() || '—',
+        }))
+    : [];
+
+  const nextSteps = Array.isArray(raw.nextSteps)
+    ? raw.nextSteps.filter((s): s is string => typeof s === 'string' && Boolean(s.trim())).map((s) => s.trim())
+    : [];
+
+  const record: FaceCompareRecord = {
+    id: crypto.randomUUID(),
+    beforePhotoId: input.beforePhotoId,
+    afterPhotoId: input.afterPhotoId,
+    beforeDate: input.beforeDate,
+    afterDate: input.afterDate,
+    daysBetween: input.daysBetween,
+    angle: input.angle,
+    analyzedAt: result.analyzedAt,
+    model: result.model,
+    verdict,
+    headline: raw.headline?.trim() || 'Сверение ДО/ПОСЛЕ завершено.',
+    confidence: clampConfidence(raw.confidence),
+    shootingConditions: {
+      comparable: raw.shootingConditions?.comparable !== false,
+      lightingDeltaNote: raw.shootingConditions?.lightingDeltaNote?.trim() || '—',
+      poseDeltaNote: raw.shootingConditions?.poseDeltaNote?.trim() || '—',
+      warning: raw.shootingConditions?.warning?.trim() || '',
+    },
+    overallScoreBefore: beforeScore,
+    overallScoreAfter: afterScore,
+    deltaScore,
+    summary: raw.summary?.trim() || '—',
+    metricsDelta,
+    keyChanges,
+    nextSteps,
+  };
+
+  return {
+    record,
+    durationMs: result.durationMs,
+    bytes: result.bytes,
+    approxTokens: result.approxTokens,
+  };
+}
+
+export function formatCompareMarkdown(comp: FaceCompareRecord): string {
+  const verdictLabel =
+    comp.verdict === 'improved'
+      ? 'Есть реальный прогресс'
+      : comp.verdict === 'regressed'
+        ? 'Заметен откат'
+        : comp.verdict === 'no_change'
+          ? 'Без существенных изменений'
+          : 'Недостаточно сопоставимо';
+
+  const lines = [
+    `# Сверение ДО vs ПОСЛЕ · ${comp.beforeDate} → ${comp.afterDate} (${comp.daysBetween} дн.)`,
+    '',
+    `Итог: **${verdictLabel}** · Балл: **${comp.overallScoreBefore.toFixed(1)} → ${comp.overallScoreAfter.toFixed(1)} (${comp.deltaScore >= 0 ? '+' : ''}${comp.deltaScore.toFixed(1)})** · Уверенность: **${comp.confidence}%**`,
+    '',
+    `> ${comp.headline}`,
+    '',
+    comp.summary,
+  ];
+
+  if (comp.shootingConditions.warning) {
+    lines.push('', `> ⚠️ Условия съёмки: ${comp.shootingConditions.warning}`);
+  }
+
+  if (comp.metricsDelta.length > 0) {
+    lines.push(
+      '',
+      '## Дельта по шкалам',
+      ...comp.metricsDelta.map(
+        (m) => `- **${m.name}**: ${m.beforeScore.toFixed(1)} → ${m.afterScore.toFixed(1)} (${m.delta >= 0 ? '+' : ''}${m.delta.toFixed(1)}) — ${m.observation}`,
+      ),
+    );
+  }
+
+  if (comp.keyChanges.length > 0) {
+    lines.push(
+      '',
+      '## Ключевые изменения',
+      ...comp.keyChanges.map((k) => `- **${k.area}**: ${k.change} *(Причина: ${k.likelyCause})*`),
+    );
+  }
+
+  if (comp.nextSteps.length > 0) {
+    lines.push('', '## Следующие шаги', ...comp.nextSteps.map((s) => `- ${s}`));
+  }
+
+  lines.push('', '> Оценка носит эстетический и бытовой характер и не является медицинским диагнозом.');
   return lines.join('\n');
 }

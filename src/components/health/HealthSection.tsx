@@ -1,9 +1,10 @@
 import { useMemo, useState } from 'react';
-import { Dna, Droplets, Flame, Salad, Scale, ScanFace, Zap } from 'lucide-react';
+import { Camera, Dna, Droplets, Flame, Salad, Scale, ScanFace, Zap } from 'lucide-react';
 import { todayIsoDate } from '../profile/profileStorage';
 import { ObsidianPanel } from '../ui/ObsidianUI';
 import { BodyMetrics } from './BodyMetrics';
 import { FaceAesthetics } from './FaceAesthetics';
+import { FoodScanner } from './FoodScanner';
 import { FoodTierList } from './FoodTierList';
 import {
   computeWaterStreak,
@@ -13,10 +14,11 @@ import {
 } from './healthStorage';
 import { WorkoutProtocols } from './WorkoutProtocols';
 
-export type HealthTabId = 'food' | 'body' | 'face' | 'training';
+export type HealthTabId = 'food' | 'scanner' | 'body' | 'face' | 'training';
 
 const TABS: Array<{ id: HealthTabId; label: string; icon: typeof Salad }> = [
   { id: 'food', label: 'Продукты и БЖУ', icon: Salad },
+  { id: 'scanner', label: 'Едамер (AI-Сканер)', icon: Camera },
   { id: 'body', label: 'Тело и Метрики', icon: Scale },
   { id: 'face', label: 'Лицо и AI-Аудит', icon: ScanFace },
   { id: 'training', label: 'Техника и Тренировки', icon: Zap },
@@ -128,6 +130,15 @@ export function HealthSection({
           state={state}
           onUpdateState={onUpdateState}
           onLogHealthAction={onLogHealthAction}
+          onOpenScanner={() => setActiveTab('scanner')}
+        />
+      )}
+      {activeTab === 'scanner' && (
+        <FoodScanner
+          state={state}
+          onUpdateState={onUpdateState}
+          onLogHealthAction={onLogHealthAction}
+          onOpenDailyLog={() => setActiveTab('food')}
         />
       )}
       {activeTab === 'body' && (
