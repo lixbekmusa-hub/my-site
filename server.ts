@@ -35,8 +35,10 @@ import {
   type AgentChatRequestPayload,
 } from './functions/api/agent/agentSchemas.ts';
 import {
-  handleCloudTtsStatusRequest,
-  handleCloudTtsSynthesize,
+  TTS_MODEL,
+  pickGeminiTtsVoice,
+  sanitizeTtsText,
+  type AgentTtsRequestPayload,
 } from './functions/api/agent/tts.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -83,6 +85,22 @@ function getGeminiClient(): GoogleGenAI | null {
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
+}
+
+let serverAudioAi: GoogleGenAI | null = null;
+let serverAudioAiKey = '';
+
+function getAudioGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  if (serverAudioAi && serverAudioAiKey === apiKey) return serverAudioAi;
+  serverAudioAiKey = apiKey;
+  serverAudioAi = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+  return serverAudioAi;
 }
 
 function formatSse(event: string, data: unknown): string {
@@ -888,26 +906,72 @@ async function startServer() {
     void handleAgentChat(req, res);
   });
 
-  app.get('/api/agent/tts/status', async (_req, res) => {
-    const out = await handleCloudTtsStatusRequest({
-      FISH_AUDIO_API_KEY: process.env.FISH_AUDIO_API_KEY,
-      ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
-    });
-    res.status(out.status);
-    res.setHeader('content-type', out.headers.get('content-type') || 'application/json; charset=utf-8');
-    res.setHeader('cache-control', 'no-store');
-    res.send(await out.text());
-  });
-
   app.post('/api/agent/tts', async (req, res) => {
-    const out = await handleCloudTtsSynthesize(req.body, {
-      FISH_AUDIO_API_KEY: process.env.FISH_AUDIO_API_KEY,
-      ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
-    });
-    res.status(out.status);
-    res.setHeader('content-type', out.headers.get('content-type') || 'application/json; charset=utf-8');
-    res.setHeader('cache-control', 'no-store');
-    res.send(await out.text());
+    const audioAi = getAudioGeminiClient();
+    if (!audioAi) {
+      res.status(503).json({
+        error: 'Серверный TTS недоступен: переменная GEMINI_API_KEY не задана на сервере.',
+        code: 'NO_API_KEY',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as AgentTtsRequestPayload;
+    const text = sanitizeTtsText(body.text);
+    if (!text) {
+      res.status(400).json({ error: 'Передайте непустой текст для озвучки.' });
+      return;
+    }
+
+    const { voice, style } = pickGeminiTtsVoice(body.gender, body.preset);
+    const startedAt = Date.now();
+    try {
+      const interaction = await audioAi.interactions.create({
+        model: TTS_MODEL,
+        input: [
+          {
+            type: 'text',
+            text,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'ru-RU',
+              voice,
+            },
+          ],
+        },
+        store: false,
+      });
+
+      const audio = interaction.output_audio;
+      if (!audio?.data) {
+        res.status(502).json({
+          error: 'Модель озвучки не вернула аудиоданные.',
+          code: 'EMPTY_AUDIO',
+        });
+        return;
+      }
+
+      res.json({
+        audioBase64: audio.data,
+        mimeType: audio.mime_type || 'audio/wav',
+        model: TTS_MODEL,
+        voice,
+        durationMs: Date.now() - startedAt,
+      });
+    } catch (err: unknown) {
+      const info = extractGeminiError(err);
+      res.status(info.status).json({ error: info.message, code: info.code || 'TTS_ERROR' });
+    }
   });
 
   if (!IS_PROD) {

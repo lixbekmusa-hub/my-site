@@ -56,12 +56,8 @@ import {
   executeAgentAction,
   type AgentActionHandlers,
 } from './agent/siteActions';
-import {
-  cleanupLegacyVoiceCaches,
-  playReactionClip,
-  speakText,
-  unlockAudioAndSpeech,
-} from './agent/speechService';
+import { speakText, unlockSpeechSynthesis } from './agent/speechService';
+import { resolveVoicePackIdForPreset } from './agent/agentConfig';
 import { AgentOverlay } from './components/agent/AgentOverlay';
 import { ChibiCompanion } from './components/agent/ChibiCompanion';
 
@@ -145,7 +141,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    cleanupLegacyVoiceCaches();
     void ensureHealthFolders().catch(() => {
       // IndexedDB may be unavailable in restricted contexts.
     });
@@ -156,23 +151,20 @@ export default function App() {
     setProactiveTip(tip);
     setAgentMood(tip.mood);
     if (agentConfig.proactiveSpeak && !agentConfig.ttsMuted) {
-      if (agentConfig.reactionClipsEnabled && agentConfig.voiceProvider === 'hybrid') {
-        void playReactionClip(agentConfig.preset, 'tip', agentConfig.voiceVolume);
-      }
-      const cloudVoiceId =
-        agentConfig.preset === 'bro'
-          ? agentConfig.billyVoiceId
-          : agentConfig.preset === 'waifu'
-            ? agentConfig.pickmeVoiceId
-            : '';
+      const pid = resolveVoicePackIdForPreset(agentConfig, agentConfig.preset);
       speakText(tip.text, {
         gender: agentConfig.voiceGender,
-        provider: agentConfig.voiceProvider,
-        cloudVoiceId: cloudVoiceId || undefined,
+        preset: agentConfig.preset,
         voiceUri: agentConfig.voiceUri,
         pitch: agentConfig.voicePitch,
         rate: agentConfig.voiceRate,
         volume: agentConfig.voiceVolume,
+        engine: agentConfig.ttsEngine,
+        voicePackId: pid || undefined,
+        audioPackMode: agentConfig.audioPackMode,
+        externalTtsUrl: agentConfig.externalTtsUrl,
+        onnxSpeakerId: pid ? (agentConfig.onnxSpeakerIds?.[pid] ?? 0) : 0,
+        reactionCategory: agentConfig.ttsEngine === 'zip_audiopack' ? 'proactive' : undefined,
       });
     }
   }, [agentConfig]);
@@ -763,9 +755,8 @@ export default function App() {
           holdToAiEnabled={agentConfig.holdToAiEnabled}
           holdDurationMs={agentConfig.holdDurationMs}
           onHoldStartSfx={() => playSound('click')}
-          onUserGestureUnlock={unlockAudioAndSpeech}
           onHoldToAi={() => {
-            unlockAudioAndSpeech();
+            unlockSpeechSynthesis();
             setProactiveTip(null);
             setAgentOpen(true);
             if (agentConfig.autoListenOnHold) {
@@ -781,7 +772,6 @@ export default function App() {
           proactiveTip={proactiveTip}
           agentOpen={agentOpen}
           onOpenAgent={() => {
-            unlockAudioAndSpeech();
             setProactiveTip(null);
             setAgentOpen(true);
           }}

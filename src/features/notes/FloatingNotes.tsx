@@ -35,7 +35,6 @@ interface FloatingNotesProps {
   holdDurationMs?: number;
   onHoldToAi?: () => void;
   onHoldStartSfx?: () => void;
-  onUserGestureUnlock?: () => void;
 }
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
@@ -93,7 +92,6 @@ export function FloatingNotes({
   holdDurationMs = 500,
   onHoldToAi,
   onHoldStartSfx,
-  onUserGestureUnlock,
 }: FloatingNotesProps) {
   const [bounds, setBounds] = useState(measureBounds);
   const [anchor, setAnchor] = useState(readAnchor);
@@ -348,7 +346,6 @@ export function FloatingNotes({
           data-dragging={dragPoint !== null}
           style={{ transform: `translate3d(${position.x}px, ${position.y}px, 0)` }}
           onPointerDown={(event) => {
-            onUserGestureUnlock?.();
             orbDrag.handlers.onPointerDown(event);
             if (event.isPrimary && event.button === 0) {
               holdOriginRef.current = { x: event.clientX, y: event.clientY };
@@ -366,7 +363,6 @@ export function FloatingNotes({
             orbDrag.handlers.onPointerMove(event);
           }}
           onPointerUp={(event) => {
-            onUserGestureUnlock?.();
             cancelHold();
             orbDrag.handlers.onPointerUp(event);
           }}

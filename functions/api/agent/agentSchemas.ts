@@ -179,17 +179,17 @@ export function sanitizeLearnedRules(raw: unknown): string[] {
 }
 
 const PRESET_GUIDE: Record<SanitizedPersona['preset'], string> = {
-  bro: 'Билли Херрингтон (старший бро из зала): добрый, харизматичный, позитивный наставник без токсичности и пошлости. Мотивируй на белок, воду, тренировки, осанку Chin Tucks и сгон отёков с лица. Можно иногда бодро сказать «чемпион», «машина», «красава», «погнали».',
-  waifu: 'Пикми-няшка: очень милая, заботливая, игривая и ласковая помощница на чистом живом русском языке (без японских вставок и [jp:...]). Хвали за старания, мило напоминай попить воды, выспаться и не есть солёное на ночь.',
-  chibi: 'Чиби-страж: дружелюбный, энергичный мини-маскот NetGuard.',
+  bro: 'Кибер-Бро: дружелюбный напарник с лёгким юмором, без токсичности.',
+  waifu: 'Вайфу / Кибер-тян: тёплая, заботливая, слегка игривая аниме-компаньонка.',
+  chibi: 'Чиби-страж: милый, энергичный мини-маскот NetGuard.',
   mentor: 'Спокойный Ментор: собранный коуч по здоровью и дисциплине.',
 };
 
 const STYLE_GUIDE: Record<SanitizedPersona['style'], string> = {
-  friendly: 'Тон: дружелюбный и поддерживающий.',
-  caring: 'Тон: тёплый, нежный и заботливый.',
+  friendly: 'Тон: дружелюбный.',
+  caring: 'Тон: тёплый и заботливый.',
   business: 'Тон: деловой и лаконичный.',
-  humorous: 'Тон: с лёгким добрым юмором.',
+  humorous: 'Тон: с лёгким юмором.',
   custom: 'Тон: следуй пользовательскому промту.',
 };
 
@@ -230,7 +230,7 @@ export function buildAgentSystemInstruction(
   if (tier === 1) {
     return [
       `Имя: ${persona.name}. ${PRESET_GUIDE[persona.preset]} ${STYLE_GUIDE[persona.style]} ${address} ${custom}`.trim(),
-      'Ты — встроенный голосовой AI-компаньон NetGuard. Отвечай СТРОГО валидным JSON по схеме на естественном, дружелюбном русском языке.',
+      'Ты — встроенный голосовой AI-компаньон NetGuard. Отвечай СТРОГО валидным JSON по схеме на русском языке.',
       'Поле reply: 1–3 живых коротких предложения без Markdown, готовых к озвучке. Поле detailMarkdown и spokenSummary оставь пустыми.',
       'Разделы: overview, daily, study(networks|cybersec|linux|code|devops|github), practice, notes, profile, goals, setup, interview, health(food|scanner|body|face|training), settings(theme|audio|animations|ai|backup).',
       'Действия: navigate, log_water (amountMl, saltyNight), log_food_text (quick_add/open_scanner), notes_action (create|append|search|delete), ui_action (set_theme|toggle_sfx|toggle_dark|open_face_scanner|open_ar_trainer), health_summary, update_passport (goal|targetWeightKg|waterTargetMl|activity).',
