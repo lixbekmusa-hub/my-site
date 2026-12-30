@@ -23,6 +23,14 @@ import {
   sanitizeFoodContext,
   type FoodScanRequestPayload,
 } from './functions/api/health/foodSchemas.ts';
+import {
+  AGENT_CHAT_SCHEMA,
+  AGENT_MODEL,
+  buildAgentContextPrompt,
+  buildAgentSystemInstruction,
+  sanitizePersona,
+  type AgentChatRequestPayload,
+} from './functions/api/agent/agentSchemas.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
@@ -146,6 +154,175 @@ function buildComparePrompt(body: FaceAuditRequestBody): string {
     afterBio,
     'Выполни честное экспертное сверение изменений и условий съёмки.',
   ].filter(Boolean).join('\n');
+}
+
+async function handleAgentChat(req: Request, res: Response): Promise<void> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      error: 'API-ключ Gemini не настроен на сервере. Проверьте параметр GEMINI_API_KEY в Settings > Secrets.',
+    });
+    return;
+  }
+
+  const body = (req.body ?? {}) as AgentChatRequestPayload;
+  const message = typeof body.message === 'string' ? body.message.trim() : '';
+  if (!message) {
+    res.status(400).json({ error: 'Введите сообщение или продиктуйте команду.' });
+    return;
+  }
+
+  const persona = sanitizePersona(body.persona);
+  const systemInstruction = buildAgentSystemInstruction(persona);
+  const promptText = buildAgentContextPrompt(message, body.history, body.siteContext);
+  const wantsSse = (req.headers.accept ?? '').includes('text/event-stream');
+
+  if (!wantsSse) {
+    const startedAt = Date.now();
+    try {
+      const interaction = await ai.interactions.create({
+        model: AGENT_MODEL,
+        system_instruction: systemInstruction,
+        input: promptText,
+        generation_config: {
+          thinking_level: 'minimal',
+          max_output_tokens: 1800,
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: AGENT_CHAT_SCHEMA as unknown as Record<string, unknown>,
+        },
+        store: false,
+      });
+
+      const parsed = repairAndParseJson(interaction.output_text ?? '');
+      if (!parsed.ok) {
+        res.status(502).json({ error: `Ошибка структуры ответа ИИ: ${parsed.error}` });
+        return;
+      }
+
+      res.json({
+        data: parsed.value,
+        repaired: parsed.repaired,
+        model: AGENT_MODEL,
+        durationMs: Date.now() - startedAt,
+      });
+    } catch (err: unknown) {
+      const info = extractGeminiError(err);
+      res.status(info.status).json({ error: info.message, code: info.code });
+    }
+    return;
+  }
+
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+
+  let closed = false;
+  const safeWrite = (chunk: string) => {
+    if (closed || res.writableEnded) return;
+    res.write(chunk);
+  };
+
+  const startedAt = Date.now();
+  let accumulated = '';
+  let lastDeltaEmit = 0;
+
+  safeWrite(formatSse('status', {
+    stage: 'thinking',
+    elapsedMs: 0,
+    model: AGENT_MODEL,
+  }));
+
+  const heartbeat = setInterval(() => {
+    safeWrite(': keepalive\n\n');
+    safeWrite(formatSse('status', {
+      stage: accumulated.length > 0 ? 'responding' : 'thinking',
+      elapsedMs: Date.now() - startedAt,
+      bytes: accumulated.length,
+      model: AGENT_MODEL,
+    }));
+  }, HEARTBEAT_MS);
+
+  const onClose = () => {
+    if (!res.writableEnded) {
+      closed = true;
+      clearInterval(heartbeat);
+    }
+  };
+  res.on('close', onClose);
+
+  try {
+    const aiStream = await ai.interactions.create({
+      model: AGENT_MODEL,
+      system_instruction: systemInstruction,
+      input: promptText,
+      generation_config: {
+        thinking_level: 'minimal',
+        max_output_tokens: 1800,
+      },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: AGENT_CHAT_SCHEMA as unknown as Record<string, unknown>,
+      },
+      stream: true,
+      store: false,
+    });
+
+    for await (const event of aiStream) {
+      if (closed) break;
+      if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+        accumulated += event.delta.text;
+        const now = Date.now();
+        if (now - lastDeltaEmit >= 200) {
+          lastDeltaEmit = now;
+          safeWrite(formatSse('delta', {
+            stage: 'responding',
+            elapsedMs: now - startedAt,
+            bytes: accumulated.length,
+          }));
+        }
+      }
+    }
+
+    if (closed) return;
+    const parsed = repairAndParseJson(accumulated);
+    if (!parsed.ok) {
+      safeWrite(formatSse('error', {
+        status: 502,
+        code: 'JSON_PARSE_ERROR',
+        message: `Ошибка разбора ответа агента: ${parsed.error}`,
+        retryable: true,
+      }));
+      return;
+    }
+
+    safeWrite(formatSse('complete', {
+      data: parsed.value,
+      repaired: parsed.repaired,
+      model: AGENT_MODEL,
+      durationMs: Date.now() - startedAt,
+    }));
+  } catch (err: unknown) {
+    const info = extractGeminiError(err);
+    safeWrite(formatSse('error', {
+      status: info.status,
+      code: info.code,
+      message: info.message,
+      retryable: info.retryable,
+    }));
+  } finally {
+    clearInterval(heartbeat);
+    res.off('close', onClose);
+    if (!closed && !res.writableEnded) {
+      res.end();
+    }
+  }
 }
 
 async function handleFoodScan(req: Request, res: Response): Promise<void> {
@@ -676,6 +853,10 @@ async function startServer() {
 
   app.post('/api/health/food-scan', (req, res) => {
     void handleFoodScan(req, res);
+  });
+
+  app.post('/api/agent/chat', (req, res) => {
+    void handleAgentChat(req, res);
   });
 
   if (!IS_PROD) {

@@ -1823,3 +1823,71 @@ html[data-anim-level="balanced"] .obsidian-card-interactive:hover {
   animation: none;
 }
 
+/* AI Companion micro-animations */
+.ng-agent-blink {
+  animation: ng-blink 4.4s ease-in-out infinite;
+}
+@keyframes ng-blink {
+  0%, 92%, 100% { transform: scaleY(1); }
+  95% { transform: scaleY(0.1); }
+}
+
+.ng-agent-talk-mouth {
+  animation: ng-talk 0.28s ease-in-out infinite alternate;
+}
+@keyframes ng-talk {
+  0% { transform: scaleY(0.45); }
+  100% { transform: scaleY(1.25); }
+}
+
+.ng-agent-float {
+  animation: ng-float 3.4s ease-in-out infinite;
+}
+@keyframes ng-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-5px); }
+}
+
+.ng-agent-spin-slow {
+  animation: ng-spin 12s linear infinite;
+  transform-origin: center;
+}
+@keyframes ng-spin {
+  to { transform: rotate(360deg); }
+}
+
+.ng-orb-charge-ring {
+  position: absolute;
+  inset: -8px;
+  width: 64px;
+  height: 64px;
+  pointer-events: none;
+  transform: rotate(-90deg);
+}
+
+.ng-voice-bar {
+  animation: ng-voice-wave 0.75s ease-in-out infinite alternate;
+}
+@keyframes ng-voice-wave {
+  0% { transform: scaleY(0.3); }
+  100% { transform: scaleY(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ng-agent-blink,
+  .ng-agent-talk-mouth,
+  .ng-agent-float,
+  .ng-agent-spin-slow,
+  .ng-voice-bar {
+    animation: none;
+  }
+}
+[data-motion="off"] .ng-agent-blink,
+[data-motion="off"] .ng-agent-talk-mouth,
+[data-motion="off"] .ng-agent-float,
+[data-motion="off"] .ng-agent-spin-slow,
+[data-motion="off"] .ng-voice-bar {
+  animation: none;
+}
+
+

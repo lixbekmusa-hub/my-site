@@ -1,6 +1,6 @@
 import { usePortalRoute, type PortalRoute } from './navigation/portalRoute';
 import { PortalMotion, usePortalMotion } from './components/PortalMotion';
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { CodeDrawer } from './components/CodeDrawer';
 import { Sidebar, type NavSection } from './components/Sidebar';
@@ -42,6 +42,23 @@ import { SettingsSection } from './components/settings/SettingsSection';
 import { useSettings } from './context/SettingsContext';
 import { todayIsoDate } from './components/profile/profileStorage';
 import { logActivity } from './services/dailyTrackerService';
+import {
+  getProactiveRangeMs,
+  isWithinQuietHours,
+  loadAgentConfig,
+  saveAgentConfig,
+  type AgentConfig,
+  type AgentMood,
+} from './agent/agentConfig';
+import { buildLocalProactiveTip, type ProactiveTip } from './agent/agentService';
+import {
+  dispatchSettingsTab,
+  executeAgentAction,
+  type AgentActionHandlers,
+} from './agent/siteActions';
+import { speakText } from './agent/speechService';
+import { AgentOverlay } from './components/agent/AgentOverlay';
+import { ChibiCompanion } from './components/agent/ChibiCompanion';
 
 const KnowledgeBase = lazy(() => import('./features/notes/KnowledgeBase'));
 
@@ -87,21 +104,107 @@ export default function App() {
   const { route, navigate } = usePortalRoute();
   const section = route.section;
   const motion = usePortalMotion(section);
-  const { showNoteBall, playSound, setAnimationsLevel } = useSettings();
+  const {
+    theme,
+    setTheme,
+    soundEnabled,
+    setSoundEnabled,
+    showNoteBall,
+    playSound,
+    setAnimationsLevel,
+  } = useSettings();
   const [lastStudyTab, setLastStudyTab] = useState<StudyTabId>('networks');
   const [practiceTab, setPracticeTab] = useState<PracticeTabId>('packet-tracer');
   const [codeDrawerOpen, setCodeDrawerOpen] = useState(false);
   const [state, setState] = useState<SavedState>(loadInitialState);
   const [profile, setProfile] = useState<ProfileData>(loadProfileData);
   const [healthState, setHealthState] = useState<HealthState>(loadHealthState);
+  const healthStateRef = useRef<HealthState>(healthState);
+  healthStateRef.current = healthState;
   const [zipBusy, setZipBusy] = useState(false);
   const [focusNotesSearch, setFocusNotesSearch] = useState(false);
+
+  // AI Companion state
+  const [agentConfig, setAgentConfig] = useState<AgentConfig>(loadAgentConfig);
+  const [agentOpen, setAgentOpen] = useState(false);
+  const [autoListenTrigger, setAutoListenTrigger] = useState(0);
+  const [agentMood, setAgentMood] = useState<AgentMood>('idle');
+  const [proactiveTip, setProactiveTip] = useState<ProactiveTip | null>(null);
+
+  const handleUpdateAgentConfig = useCallback((updater: (prev: AgentConfig) => AgentConfig) => {
+    setAgentConfig((prev) => {
+      const next = updater(prev);
+      saveAgentConfig(next);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     void ensureHealthFolders().catch(() => {
       // IndexedDB may be unavailable in restricted contexts.
     });
   }, []);
+
+  const triggerProactiveTip = useCallback(() => {
+    const tip = buildLocalProactiveTip(agentConfig, healthStateRef.current);
+    setProactiveTip(tip);
+    setAgentMood(tip.mood);
+    if (agentConfig.proactiveSpeak && !agentConfig.ttsMuted) {
+      speakText(tip.text, {
+        gender: agentConfig.voiceGender,
+        voiceUri: agentConfig.voiceUri,
+        pitch: agentConfig.voicePitch,
+        rate: agentConfig.voiceRate,
+      });
+    }
+  }, [agentConfig]);
+
+  // Proactive Companion Engine
+  useEffect(() => {
+    if (!agentConfig.proactiveEnabled || agentConfig.displayMode === 'off') return;
+    if (agentConfig.mutedTodayDate === todayIsoDate()) return;
+    if (agentOpen) return;
+
+    let timerId: number | null = null;
+    const scheduleNext = () => {
+      const [minMs, maxMs] = getProactiveRangeMs(agentConfig.proactiveFrequency);
+      const delay = minMs + Math.random() * Math.max(0, maxMs - minMs);
+      timerId = window.setTimeout(() => {
+        if (
+          document.visibilityState === 'visible' &&
+          !isWithinQuietHours(agentConfig) &&
+          agentConfig.mutedTodayDate !== todayIsoDate()
+        ) {
+          triggerProactiveTip();
+        }
+        scheduleNext();
+      }, delay);
+    };
+
+    scheduleNext();
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [agentConfig, agentOpen, triggerProactiveTip]);
+
+  // Global Alt+Space shortcut to toggle AI Companion
+  useEffect(() => {
+    if (codeDrawerOpen || motion.intro) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+      if (event.code !== 'Space') return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      if (!agentOpen && document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      setAgentOpen((prev) => !prev);
+      setProactiveTip(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [agentOpen, codeDrawerOpen, motion.intro]);
 
   const handleUpdateHealthState = (updater: (prev: HealthState) => HealthState) => {
     setHealthState((prev) => {
@@ -253,6 +356,51 @@ export default function App() {
     setPracticeTab(tab);
     goTo({ section: 'practice' });
   };
+
+  const agentActionHandlers = useMemo<AgentActionHandlers>(() => ({
+    navigate: (destination) => {
+      goTo(destination);
+    },
+    getHealthState: () => healthStateRef.current,
+    updateHealthState: handleUpdateHealthState,
+    setTheme,
+    setSoundEnabled,
+    setDarkMode: (dark) => {
+      setState((prev) => ({ ...prev, darkMode: dark }));
+    },
+    onLogActivity: (label) => {
+      const isWater = label.toLowerCase().includes('вода');
+      logActivity(
+        isWater ? 'hydration' : 'health',
+        label,
+        'AI-Компаньон NetGuard',
+        isWater ? 10 : 20,
+      );
+      setProfile((prev) => recordDailyActivity(prev, 'checks', label));
+    },
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [setTheme, setSoundEnabled]);
+
+  const handleOpenAgentSettings = useCallback(() => {
+    setAgentOpen(false);
+    navigate({ section: 'settings' });
+    dispatchSettingsTab('agents');
+  }, [navigate]);
+
+  const handleExecuteProactiveTip = useCallback(async (tip: ProactiveTip) => {
+    setProactiveTip(null);
+    if (!tip.suggestedAction) {
+      setAgentOpen(true);
+      return;
+    }
+    try {
+      await executeAgentAction(tip.suggestedAction, agentActionHandlers);
+      playSound('success');
+      setAgentMood('happy');
+    } catch {
+      playSound('alert');
+    }
+  }, [agentActionHandlers, playSound]);
 
   useEffect(() => {
     if (route.section === 'study') setLastStudyTab(route.tab);
@@ -501,6 +649,13 @@ export default function App() {
             totalLessonsCount={totalLessonsCount}
             doneLessonsCount={doneLessonsCount}
             onDataRestored={() => window.location.reload()}
+            agentConfig={agentConfig}
+            onUpdateAgentConfig={handleUpdateAgentConfig}
+            onOpenAgent={() => {
+              setProactiveTip(null);
+              setAgentOpen(true);
+            }}
+            onTriggerProactiveTip={triggerProactiveTip}
           />
         )}
 
@@ -586,9 +741,54 @@ export default function App() {
           draft={lessonIdentity ? lessonDraft : generalDraft}
           title={lessonIdentity?.title ?? GENERAL_NOTE.title}
           lessonId={lessonIdentity?.lessonId}
-          blocked={codeDrawerOpen || motion.intro}
+          blocked={codeDrawerOpen || motion.intro || agentOpen}
+          holdToAiEnabled={agentConfig.holdToAiEnabled}
+          holdDurationMs={agentConfig.holdDurationMs}
+          onHoldStartSfx={() => playSound('click')}
+          onHoldToAi={() => {
+            setProactiveTip(null);
+            setAgentOpen(true);
+            if (agentConfig.autoListenOnHold) {
+              setAutoListenTrigger((n) => n + 1);
+            }
+          }}
         />
       )}
+      {agentConfig.displayMode !== 'off' && (
+        <ChibiCompanion
+          config={agentConfig}
+          mood={agentMood}
+          proactiveTip={proactiveTip}
+          agentOpen={agentOpen}
+          onOpenAgent={() => {
+            setProactiveTip(null);
+            setAgentOpen(true);
+          }}
+          onMoveChibi={(pos) => handleUpdateAgentConfig((prev) => ({ ...prev, chibiPosition: pos }))}
+          onDismissTip={() => setProactiveTip(null)}
+          onExecuteTipAction={(tip) => {
+            void handleExecuteProactiveTip(tip);
+          }}
+          onMuteToday={() => {
+            setProactiveTip(null);
+            handleUpdateAgentConfig((prev) => ({ ...prev, mutedTodayDate: todayIsoDate() }));
+          }}
+        />
+      )}
+      <AgentOverlay
+        open={agentOpen}
+        autoListenTrigger={autoListenTrigger}
+        config={agentConfig}
+        currentSection={section}
+        theme={theme}
+        darkMode={state.darkMode}
+        soundEnabled={soundEnabled}
+        handlers={agentActionHandlers}
+        onUpdateConfig={handleUpdateAgentConfig}
+        onClose={() => setAgentOpen(false)}
+        onOpenSettings={handleOpenAgentSettings}
+        onMoodChange={setAgentMood}
+      />
       <CodeDrawer
         open={codeDrawerOpen}
         onClose={() => setCodeDrawerOpen(false)}

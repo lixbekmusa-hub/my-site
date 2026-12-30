@@ -7,6 +7,7 @@ import { onRequestGet as handleFetchMeta } from '../functions/api/fetch-meta.ts'
 import { onRequestGet as handleHealthStatus } from '../functions/api/health/status.ts';
 import { onRequestPost as handleFaceAudit } from '../functions/api/health/face-audit.ts';
 import { onRequestPost as handleFoodScan } from '../functions/api/health/food-scan.ts';
+import { onRequestPost as handleAgentChat } from '../functions/api/agent/chat.ts';
 import { onRequestGet as handleAiStatus } from '../functions/api/ai/status.ts';
 import { onRequestPost as handleAiPing } from '../functions/api/ai/ping.ts';
 
@@ -55,6 +56,11 @@ export default {
     if (pathname === '/api/health/food-scan') {
       if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
       return handleFoodScan({ request, env });
+    }
+
+    if (pathname === '/api/agent/chat') {
+      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
+      return handleAgentChat({ request, env });
     }
 
     if (pathname === '/api/ai/status') {

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Camera, Dna, Droplets, Flame, Salad, Scale, ScanFace, Zap } from 'lucide-react';
 import { todayIsoDate } from '../profile/profileStorage';
 import { ObsidianPanel } from '../ui/ObsidianUI';
@@ -38,6 +38,29 @@ export function HealthSection({
   onSaveHealthNote,
 }: HealthSectionProps) {
   const [activeTab, setActiveTab] = useState<HealthTabId>('food');
+  const [scannerPrefill, setScannerPrefill] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    const onNavTab = (event: Event) => {
+      const detail = (event as CustomEvent<{ tab?: string; prefillFoodText?: string }>).detail;
+      if (!detail?.tab) return;
+      const normalized = detail.tab === 'food-scan' ? 'scanner' : detail.tab;
+      if (
+        normalized === 'food' ||
+        normalized === 'scanner' ||
+        normalized === 'body' ||
+        normalized === 'face' ||
+        normalized === 'training'
+      ) {
+        setActiveTab(normalized);
+      }
+      if (typeof detail.prefillFoodText === 'string' && detail.prefillFoodText.trim()) {
+        setScannerPrefill(detail.prefillFoodText.trim());
+      }
+    };
+    window.addEventListener('netguard:navigate-health-tab', onNavTab);
+    return () => window.removeEventListener('netguard:navigate-health-tab', onNavTab);
+  }, []);
 
   const today = getTodayLog(state, todayIsoDate());
   const macros = useMemo(() => sumDailyMacros(today), [today]);
@@ -139,6 +162,7 @@ export function HealthSection({
           onUpdateState={onUpdateState}
           onLogHealthAction={onLogHealthAction}
           onOpenDailyLog={() => setActiveTab('food')}
+          initialDescription={scannerPrefill}
         />
       )}
       {activeTab === 'body' && (

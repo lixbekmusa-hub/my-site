@@ -40,6 +40,7 @@ interface FoodScannerProps {
   onUpdateState: (updater: (prev: HealthState) => HealthState) => void;
   onLogHealthAction?: (label: string) => void;
   onOpenDailyLog?: () => void;
+  initialDescription?: string;
 }
 
 const TIER_COLORS: Record<FoodTier, { text: string; border: string; bg: string; label: string }> = {
@@ -90,9 +91,16 @@ export function FoodScanner({
   onUpdateState,
   onLogHealthAction,
   onOpenDailyLog,
+  initialDescription,
 }: FoodScannerProps) {
   const [image, setImage] = useState<CompressedFoodImage | null>(null);
-  const [description, setDescription] = useState('');
+  const [description, setDescription] = useState(initialDescription ?? '');
+
+  useEffect(() => {
+    if (typeof initialDescription === 'string' && initialDescription.trim()) {
+      setDescription(initialDescription.trim());
+    }
+  }, [initialDescription]);
   const [cuisine, setCuisine] = useState<FoodCuisine | undefined>(undefined);
   const [plateSize, setPlateSize] = useState<FoodPlateSize | undefined>(undefined);
   const [oilLevel, setOilLevel] = useState<FoodOilLevel | undefined>(undefined);

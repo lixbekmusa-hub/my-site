@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import type { AgentConfig } from '../../agent/agentConfig';
 import { Bot, Database, Palette, SlidersHorizontal, Volume2, Zap } from 'lucide-react';
 import { FlightTitle } from '../PortalMotion';
 import { useSettings } from '../../context/SettingsContext';
@@ -16,6 +17,10 @@ interface SettingsSectionProps {
   totalLessonsCount: number;
   doneLessonsCount: number;
   onDataRestored: () => void;
+  agentConfig?: AgentConfig;
+  onUpdateAgentConfig?: (updater: (prev: AgentConfig) => AgentConfig) => void;
+  onOpenAgent?: () => void;
+  onTriggerProactiveTip?: () => void;
 }
 
 const TABS: Array<{ id: SettingsTabId; label: string; icon: typeof Palette }> = [
@@ -32,9 +37,32 @@ export function SettingsSection({
   totalLessonsCount,
   doneLessonsCount,
   onDataRestored,
+  agentConfig,
+  onUpdateAgentConfig,
+  onOpenAgent,
+  onTriggerProactiveTip,
 }: SettingsSectionProps) {
   const { playSound } = useSettings();
   const [activeTab, setActiveTab] = useState<SettingsTabId>('theme');
+
+  useEffect(() => {
+    const onNavTab = (event: Event) => {
+      const detail = (event as CustomEvent<{ tab?: string }>).detail;
+      if (!detail?.tab) return;
+      if (detail.tab === 'agents' || detail.tab === 'ai') {
+        setActiveTab('ai');
+      } else if (
+        detail.tab === 'theme' ||
+        detail.tab === 'audio' ||
+        detail.tab === 'animations' ||
+        detail.tab === 'backup'
+      ) {
+        setActiveTab(detail.tab);
+      }
+    };
+    window.addEventListener('netguard:navigate-settings-tab', onNavTab);
+    return () => window.removeEventListener('netguard:navigate-settings-tab', onNavTab);
+  }, []);
 
   return (
     <div className="space-y-6">
@@ -93,7 +121,14 @@ export function SettingsSection({
             onSyncMotionOff={onSyncMotionOff}
           />
         )}
-        {activeTab === 'ai' && <AiAgentsSettings />}
+        {activeTab === 'ai' && (
+          <AiAgentsSettings
+            agentConfig={agentConfig}
+            onUpdateAgentConfig={onUpdateAgentConfig}
+            onOpenAgent={onOpenAgent}
+            onTriggerProactiveTip={onTriggerProactiveTip}
+          />
+        )}
         {activeTab === 'backup' && (
           <BackupManager
             totalLessonsCount={totalLessonsCount}

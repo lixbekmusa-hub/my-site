@@ -5,6 +5,15 @@ import {
   type AiPersonaId,
   type AiProviderId,
 } from '../../context/SettingsContext';
+import type { AgentConfig } from '../../agent/agentConfig';
+import { AgentSettingsPanel } from '../agent/AgentSettingsPanel';
+
+export interface AiAgentsSettingsProps {
+  agentConfig?: AgentConfig;
+  onUpdateAgentConfig?: (updater: (prev: AgentConfig) => AgentConfig) => void;
+  onOpenAgent?: () => void;
+  onTriggerProactiveTip?: () => void;
+}
 
 interface ProviderStatusInfo {
   configured: boolean;
@@ -81,7 +90,12 @@ const PERSONAS: Array<{
   },
 ];
 
-export function AiAgentsSettings() {
+export function AiAgentsSettings({
+  agentConfig,
+  onUpdateAgentConfig,
+  onOpenAgent,
+  onTriggerProactiveTip,
+}: AiAgentsSettingsProps = {}) {
   const {
     aiPersona,
     setAiPersona,
@@ -184,6 +198,15 @@ export function AiAgentsSettings() {
           В целях безопасности API-ключи не вводятся в интерфейсе и не сохраняются в браузерном <code className="font-mono">localStorage</code>. Все ключи задаются только на стороне сервера через переменные окружения (<code className="font-mono">GEMINI_API_KEY</code>, <code className="font-mono">OPENAI_API_KEY</code>, <code className="font-mono">DEEPSEEK_API_KEY</code>, <code className="font-mono">GROQ_API_KEY</code>) и проверяются через защищённый прокси <code className="font-mono">/api/ai/ping</code>.
         </p>
       </div>
+
+      {agentConfig && onUpdateAgentConfig && onOpenAgent && onTriggerProactiveTip && (
+        <AgentSettingsPanel
+          config={agentConfig}
+          onUpdateConfig={onUpdateAgentConfig}
+          onOpenAgent={onOpenAgent}
+          onTriggerProactiveTip={onTriggerProactiveTip}
+        />
+      )}
 
       <div className="obsidian-panel p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">

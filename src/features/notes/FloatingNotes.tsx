@@ -31,6 +31,10 @@ interface FloatingNotesProps {
   title: string;
   lessonId?: string;
   blocked: boolean;
+  holdToAiEnabled?: boolean;
+  holdDurationMs?: number;
+  onHoldToAi?: () => void;
+  onHoldStartSfx?: () => void;
 }
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
@@ -79,10 +83,26 @@ function arrowDelta(event: KeyboardEvent<HTMLButtonElement>): Point | undefined 
   }
 }
 
-export function FloatingNotes({ draft, title, lessonId, blocked }: FloatingNotesProps) {
+export function FloatingNotes({
+  draft,
+  title,
+  lessonId,
+  blocked,
+  holdToAiEnabled = false,
+  holdDurationMs = 500,
+  onHoldToAi,
+  onHoldStartSfx,
+}: FloatingNotesProps) {
   const [bounds, setBounds] = useState(measureBounds);
   const [anchor, setAnchor] = useState(readAnchor);
   const [dragPoint, setDragPoint] = useState<Point | null>(null);
+  const [holdProgress, setHoldProgress] = useState(0);
+  const holdTimerRef = useRef<number | null>(null);
+  const holdRafRef = useRef<number | null>(null);
+  const holdStartRef = useRef<number>(0);
+  const holdTriggeredRef = useRef(false);
+  const holdMovedRef = useRef(false);
+  const holdOriginRef = useRef<Point | null>(null);
   const [open, setOpen] = useState(false);
   const [closing, setClosing] = useState(false);
   const motionDisabled = useMotionDisabled();
@@ -192,20 +212,83 @@ export function FloatingNotes({ draft, title, lessonId, blocked }: FloatingNotes
     setOpen(true);
   }, [anchor, bounds, left, right, travel]);
 
+  const cancelHold = useCallback(() => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    if (holdRafRef.current !== null) {
+      cancelAnimationFrame(holdRafRef.current);
+      holdRafRef.current = null;
+    }
+    holdOriginRef.current = null;
+    setHoldProgress(0);
+  }, []);
+
+  useEffect(() => cancelHold, [cancelHold]);
+
   const orbDrag = usePointerDrag(
     ({ x, y }) => {
-      if (!ballStart.current) return;
+      if (Math.hypot(x, y) >= 8) {
+        holdMovedRef.current = true;
+        cancelHold();
+      }
+      if (!ballStart.current || holdTriggeredRef.current) return;
       setDragPoint({
         x: clamp(ballStart.current.x + x, left, right),
         y: clamp(ballStart.current.y + y, EDGE_GAP, EDGE_GAP + travel),
       });
     },
     ({ x, y }) => {
+      cancelHold();
+      if (holdTriggeredRef.current) {
+        holdTriggeredRef.current = false;
+        return;
+      }
       if (ballStart.current) snap({ x: ballStart.current.x + x, y: ballStart.current.y + y });
     },
-    () => { ballStart.current = position; },
-    show,
+    () => {
+      ballStart.current = position;
+      holdTriggeredRef.current = false;
+      holdMovedRef.current = false;
+    },
+    () => {
+      const wasHeld = holdTriggeredRef.current;
+      cancelHold();
+      if (wasHeld) {
+        holdTriggeredRef.current = false;
+        return;
+      }
+      show();
+    },
   );
+
+  const startHoldTracking = () => {
+    if (!holdToAiEnabled || !onHoldToAi) return;
+    cancelHold();
+    holdTriggeredRef.current = false;
+    holdStartRef.current = performance.now();
+    const duration = Math.max(350, Math.min(900, holdDurationMs));
+
+    const tick = (now: number) => {
+      const elapsed = now - holdStartRef.current;
+      const pct = Math.min(1, elapsed / duration);
+      setHoldProgress(pct);
+      if (pct < 1 && !holdMovedRef.current) {
+        holdRafRef.current = requestAnimationFrame(tick);
+      }
+    };
+    holdRafRef.current = requestAnimationFrame(tick);
+
+    holdTimerRef.current = window.setTimeout(() => {
+      if (holdMovedRef.current) return;
+      holdTriggeredRef.current = true;
+      setHoldProgress(0);
+      holdTimerRef.current = null;
+      onHoldStartSfx?.();
+      onHoldToAi();
+    }, duration);
+  };
 
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
@@ -255,14 +338,45 @@ export function FloatingNotes({ draft, title, lessonId, blocked }: FloatingNotes
           ref={orbRef}
           type="button"
           className="ng-note-orb"
-          aria-label="Открыть заметки"
-          aria-keyshortcuts="Alt+N"
+          aria-label={holdToAiEnabled ? 'Клик — Заметки, удержание — AI-Агент' : 'Открыть заметки'}
+          aria-keyshortcuts={holdToAiEnabled ? 'Alt+N Alt+Space' : 'Alt+N'}
           aria-expanded={false}
           aria-controls={panelId}
-          title="Заметки · Alt+N"
+          title={holdToAiEnabled ? 'Клик — Заметки · Удержание — AI-Агент' : 'Заметки · Alt+N'}
           data-dragging={dragPoint !== null}
           style={{ transform: `translate3d(${position.x}px, ${position.y}px, 0)` }}
-          {...orbDrag.handlers}
+          onPointerDown={(event) => {
+            orbDrag.handlers.onPointerDown(event);
+            if (event.isPrimary && event.button === 0) {
+              holdOriginRef.current = { x: event.clientX, y: event.clientY };
+              startHoldTracking();
+            }
+          }}
+          onPointerMove={(event) => {
+            if (holdOriginRef.current) {
+              const dist = Math.hypot(event.clientX - holdOriginRef.current.x, event.clientY - holdOriginRef.current.y);
+              if (dist >= 8) {
+                holdMovedRef.current = true;
+                cancelHold();
+              }
+            }
+            orbDrag.handlers.onPointerMove(event);
+          }}
+          onPointerUp={(event) => {
+            cancelHold();
+            orbDrag.handlers.onPointerUp(event);
+          }}
+          onPointerCancel={(event) => {
+            cancelHold();
+            orbDrag.handlers.onPointerCancel(event);
+          }}
+          onLostPointerCapture={(event) => {
+            cancelHold();
+            orbDrag.handlers.onLostPointerCapture(event);
+          }}
+          onContextMenu={(event) => {
+            if (holdToAiEnabled) event.preventDefault();
+          }}
           onClick={(event) => { if (event.detail === 0) show(); }}
           onKeyDown={(event) => {
             const delta = arrowDelta(event);
@@ -271,6 +385,30 @@ export function FloatingNotes({ draft, title, lessonId, blocked }: FloatingNotes
             snap({ x: position.x, y: position.y + delta.y }, delta.x < 0 ? 'left' : delta.x > 0 ? 'right' : anchor.edge);
           }}
         >
+          {holdProgress > 0.04 && (
+            <svg className="ng-orb-charge-ring" viewBox="0 0 64 64" aria-hidden="true">
+              <circle
+                cx="32"
+                cy="32"
+                r="28"
+                fill="none"
+                stroke="rgba(16,185,129,0.22)"
+                strokeWidth="3.5"
+              />
+              <circle
+                cx="32"
+                cy="32"
+                r="28"
+                fill="none"
+                stroke="#34D399"
+                strokeWidth="3.5"
+                strokeLinecap="round"
+                strokeDasharray={2 * Math.PI * 28}
+                strokeDashoffset={2 * Math.PI * 28 * (1 - holdProgress)}
+                style={{ filter: 'drop-shadow(0 0 6px rgba(52,211,153,0.9))' }}
+              />
+            </svg>
+          )}
           <NotebookPen className="ng-note-orb-icon" size={21} aria-hidden="true" />
           <span className="ng-note-orb-sparks" aria-hidden="true" />
         </button>
