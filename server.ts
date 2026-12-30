@@ -890,6 +890,7 @@ async function startServer() {
 
   app.get('/api/agent/tts/status', async (_req, res) => {
     const out = await handleCloudTtsStatusRequest({
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
       FISH_AUDIO_API_KEY: process.env.FISH_AUDIO_API_KEY,
       ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
     });
@@ -901,6 +902,7 @@ async function startServer() {
 
   app.post('/api/agent/tts', async (req, res) => {
     const out = await handleCloudTtsSynthesize(req.body, {
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
       FISH_AUDIO_API_KEY: process.env.FISH_AUDIO_API_KEY,
       ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
     });

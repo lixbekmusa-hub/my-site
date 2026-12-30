@@ -4,7 +4,7 @@ export type AgentDisplayMode = 'off' | 'minimal' | 'chibi' | 'full' | 'waifu';
 export type AgentPresetId = 'bro' | 'waifu' | 'chibi' | 'mentor';
 export type AgentCommStyle = 'friendly' | 'caring' | 'business' | 'humorous' | 'custom';
 export type AgentVoiceGender = 'female' | 'male';
-export type AgentVoiceProvider = 'hybrid' | 'web_speech' | 'fish_audio' | 'elevenlabs';
+export type AgentVoiceProvider = 'hybrid' | 'gemini_tts' | 'web_speech' | 'fish_audio' | 'elevenlabs';
 export type AgentSpeedMode = 'auto' | 'fast' | 'accurate';
 export type AgentPermissionPolicy = 'allow' | 'ask' | 'deny';
 export type AgentProactiveFrequency = 'rare' | 'moderate' | 'frequent';
@@ -184,7 +184,13 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
 const VALID_MODES = new Set<AgentDisplayMode>(['off', 'minimal', 'chibi', 'full', 'waifu']);
 const VALID_PRESETS = new Set<AgentPresetId>(['bro', 'waifu', 'chibi', 'mentor']);
 const VALID_STYLES = new Set<AgentCommStyle>(['friendly', 'caring', 'business', 'humorous', 'custom']);
-const VALID_PROVIDERS = new Set<AgentVoiceProvider>(['hybrid', 'web_speech', 'fish_audio', 'elevenlabs']);
+const VALID_PROVIDERS = new Set<AgentVoiceProvider>([
+  'hybrid',
+  'gemini_tts',
+  'web_speech',
+  'fish_audio',
+  'elevenlabs',
+]);
 const VALID_POLICIES = new Set<AgentPermissionPolicy>(['allow', 'ask', 'deny']);
 const VALID_FREQS = new Set<AgentProactiveFrequency>(['rare', 'moderate', 'frequent']);
 const VALID_SPEED_MODES = new Set<AgentSpeedMode>(['auto', 'fast', 'accurate']);
@@ -259,6 +265,10 @@ export function loadAgentConfig(): AgentConfig {
     } else if (rawProvider) {
       issues.push(`неверный провайдер ${rawProvider} → hybrid`);
       voiceProvider = 'hybrid';
+      needsSave = true;
+    } else if (legacyEngine === 'server') {
+      issues.push('старый движок server → gemini_tts');
+      voiceProvider = 'gemini_tts';
       needsSave = true;
     } else if (legacyEngine) {
       issues.push(`старый движок ${legacyEngine} → hybrid`);

@@ -128,6 +128,7 @@ export function AgentSettingsPanel({
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>(() => getVoiceStatus());
   const [cloudStatus, setCloudStatus] = useState<CloudTtsStatus>({
+    geminiConfigured: false,
     fishAudioConfigured: false,
     elevenlabsConfigured: false,
   });
@@ -641,7 +642,8 @@ export function AgentSettingsPanel({
                 onChange={(e) => onUpdateConfig((prev) => ({ ...prev, voiceProvider: e.target.value as AgentVoiceProvider }))}
                 className="ng-knowledge-input w-full text-xs"
               >
-                <option value="hybrid">Гибрид (Cloud → Браузер)</option>
+                <option value="hybrid">Гибрид (Cloud / Gemini → Браузер)</option>
+                <option value="gemini_tts">Gemini HD TTS (сервер)</option>
                 <option value="web_speech">Только браузер (0 мс)</option>
                 <option value="fish_audio">Fish Audio (через сервер)</option>
                 <option value="elevenlabs">ElevenLabs (через сервер)</option>
@@ -876,6 +878,9 @@ export function AgentSettingsPanel({
                   Облачный Voice API (опционально)
                 </div>
                 <div className="flex flex-wrap gap-2 text-[10px] font-mono">
+                  <span className={cloudStatus.geminiConfigured ? 'text-emerald-600 dark:text-emerald-300' : 'text-warm-500 dark:text-amber-200/55'}>
+                    Gemini TTS: {cloudStatus.geminiConfigured ? 'ключ задан' : 'нет ключа'}
+                  </span>
                   <span className={cloudStatus.fishAudioConfigured ? 'text-emerald-600 dark:text-emerald-300' : 'text-warm-500 dark:text-amber-200/55'}>
                     Fish Audio: {cloudStatus.fishAudioConfigured ? 'ключ задан' : 'нет ключа'}
                   </span>

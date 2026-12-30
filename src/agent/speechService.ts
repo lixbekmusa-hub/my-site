@@ -28,6 +28,7 @@ export interface VoiceStatus {
 }
 
 export interface CloudTtsStatus {
+  geminiConfigured: boolean;
   fishAudioConfigured: boolean;
   elevenlabsConfigured: boolean;
 }
@@ -473,19 +474,20 @@ export async function playReactionClip(
 export async function fetchCloudTtsStatus(): Promise<CloudTtsStatus> {
   try {
     const res = await fetch('/api/agent/tts/status', { cache: 'no-store' });
-    if (!res.ok) return { fishAudioConfigured: false, elevenlabsConfigured: false };
+    if (!res.ok) return { geminiConfigured: false, fishAudioConfigured: false, elevenlabsConfigured: false };
     const data = (await res.json()) as Partial<CloudTtsStatus>;
     return {
+      geminiConfigured: Boolean(data.geminiConfigured),
       fishAudioConfigured: Boolean(data.fishAudioConfigured),
       elevenlabsConfigured: Boolean(data.elevenlabsConfigured),
     };
   } catch {
-    return { fishAudioConfigured: false, elevenlabsConfigured: false };
+    return { geminiConfigured: false, fishAudioConfigured: false, elevenlabsConfigured: false };
   }
 }
 
 async function tryCloudTts(
-  provider: 'fish_audio' | 'elevenlabs',
+  provider: 'gemini_tts' | 'fish_audio' | 'elevenlabs',
   voiceId: string,
   text: string,
   volume: number,
@@ -498,13 +500,30 @@ async function tryCloudTts(
   }
 
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), CLOUD_TIMEOUT_MS);
+  const timeoutMs = provider === 'gemini_tts' ? 10000 : CLOUD_TIMEOUT_MS;
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  updateStatus(
+    {
+      speaking: true,
+      engine: 'cloud',
+      phase: 'starting',
+      lastError: null,
+      lastErrorCode: null,
+      selectedVoiceName: provider === 'gemini_tts' ? 'Gemini HD TTS' : provider,
+    },
+    provider === 'gemini_tts' ? 'запрос Gemini HD TTS…' : `запрос ${provider}…`,
+  );
 
   try {
     const res = await fetch('/api/agent/tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider, voiceId, text }),
+      body: JSON.stringify(
+        provider === 'gemini_tts'
+          ? { provider, text, preset: opts.preset, gender: opts.gender }
+          : { provider, voiceId, text },
+      ),
       signal: controller.signal,
     });
 
@@ -772,7 +791,18 @@ export async function speakText(opts: SpeakOptions): Promise<void> {
   const cloudVoiceId = (opts.cloudVoiceId ?? '').trim();
   const volume = opts.volume ?? 1;
 
-  if (cloudVoiceId && (provider === 'fish_audio' || provider === 'elevenlabs' || provider === 'hybrid')) {
+  if (provider === 'gemini_tts') {
+    const geminiRes = await tryCloudTts('gemini_tts', '', cleanText, volume, token, opts, replay);
+    if (geminiRes.played || geminiRes.blocked || token !== currentSpeakToken) return;
+    if (getRussianVoices().length === 0) {
+      const msg = geminiRes.error || 'Gemini HD TTS недоступен, а RU-голосов в браузере нет.';
+      updateStatus({ speaking: false, engine: 'none', phase: 'error', lastError: msg, lastErrorCode: 'GEMINI_TTS_FAILED' }, msg);
+      opts.onError?.(msg);
+      opts.onEnd?.();
+      return;
+    }
+    updateStatus({ lastError: `${geminiRes.error ?? 'ошибка'} → браузер` }, 'fallback → Web Speech');
+  } else if (cloudVoiceId && (provider === 'fish_audio' || provider === 'elevenlabs' || provider === 'hybrid')) {
     const cloudProvider: 'fish_audio' | 'elevenlabs' =
       provider === 'elevenlabs' ? 'elevenlabs' : 'fish_audio';
     const cloudRes = await tryCloudTts(cloudProvider, cloudVoiceId, cleanText, volume, token, opts, replay);
@@ -780,6 +810,10 @@ export async function speakText(opts: SpeakOptions): Promise<void> {
     if (provider !== 'hybrid' && cloudRes.error) {
       updateStatus({ lastError: `${cloudRes.error} → переключение на браузерный голос` }, 'fallback → Web Speech');
     }
+  } else if (provider === 'hybrid' && getRussianVoices().length === 0) {
+    // No OS RU voices (e.g. Firefox in preview iframe or Linux without speech-dispatcher) -> auto Gemini HD TTS
+    const geminiRes = await tryCloudTts('gemini_tts', '', cleanText, volume, token, opts, replay);
+    if (geminiRes.played || geminiRes.blocked || token !== currentSpeakToken) return;
   }
 
   speakWithWebSpeech(cleanText, opts, token, replay, 1);
