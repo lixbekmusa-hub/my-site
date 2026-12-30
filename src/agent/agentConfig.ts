@@ -1,9 +1,14 @@
+import { clampAnimeTuner, DEFAULT_ANIME_TUNER, type AnimeTunerConfig } from './audioDsp';
+
 export const AGENT_CONFIG_STORAGE_KEY = 'netguard_agent_config_v1';
 
 export type AgentDisplayMode = 'off' | 'minimal' | 'chibi' | 'full' | 'waifu';
 export type AgentPresetId = 'bro' | 'waifu' | 'chibi' | 'mentor';
 export type AgentCommStyle = 'friendly' | 'caring' | 'business' | 'humorous' | 'custom';
 export type AgentVoiceGender = 'female' | 'male';
+export type AgentTtsEngine = 'auto' | 'browser' | 'server' | 'edge_neural' | 'zip_onnx' | 'zip_audiopack' | 'external_tts';
+export type AgentAudioPackMode = 'combo' | 'pack_only';
+export type AgentSpeedMode = 'auto' | 'fast' | 'accurate';
 export type AgentPermissionPolicy = 'allow' | 'ask' | 'deny';
 export type AgentProactiveFrequency = 'rare' | 'moderate' | 'frequent';
 
@@ -32,6 +37,16 @@ export interface AgentConfig {
   voiceUri: string; // '' = auto
   voicePitch: number; // 0.6..1.5
   voiceRate: number; // 0.7..1.4
+  voiceVolume: number; // 0.1..1
+  ttsEngine: AgentTtsEngine;
+  activeVoicePackId: string; // '' = none
+  presetVoicePacks: Partial<Record<AgentPresetId, string>>;
+  audioPackMode: AgentAudioPackMode;
+  externalTtsUrl: string;
+  onnxSpeakerIds: Record<string, number>;
+  animeTuner: AnimeTunerConfig;
+  alyaMode: boolean; // RU + optional [jp: ...] interjections for Waifu preset
+  speedMode: AgentSpeedMode;
   autoSpeak: boolean;
   ttsMuted: boolean;
   permissions: Record<AgentPermissionCategory, AgentPermissionPolicy>;
@@ -132,6 +147,16 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   voiceUri: '',
   voicePitch: 1.12,
   voiceRate: 1.02,
+  voiceVolume: 1,
+  ttsEngine: 'auto',
+  activeVoicePackId: '',
+  presetVoicePacks: {},
+  audioPackMode: 'combo',
+  externalTtsUrl: '',
+  onnxSpeakerIds: {},
+  animeTuner: DEFAULT_ANIME_TUNER,
+  alyaMode: false,
+  speedMode: 'auto',
   autoSpeak: true,
   ttsMuted: false,
   permissions: {
@@ -156,6 +181,8 @@ const VALID_PRESETS = new Set<AgentPresetId>(['bro', 'waifu', 'chibi', 'mentor']
 const VALID_STYLES = new Set<AgentCommStyle>(['friendly', 'caring', 'business', 'humorous', 'custom']);
 const VALID_POLICIES = new Set<AgentPermissionPolicy>(['allow', 'ask', 'deny']);
 const VALID_FREQS = new Set<AgentProactiveFrequency>(['rare', 'moderate', 'frequent']);
+const VALID_TTS_ENGINES = new Set<AgentTtsEngine>(['auto', 'browser', 'server', 'edge_neural', 'zip_onnx', 'zip_audiopack', 'external_tts']);
+const VALID_SPEED_MODES = new Set<AgentSpeedMode>(['auto', 'fast', 'accurate']);
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {
   if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
@@ -195,6 +222,16 @@ export function loadAgentConfig(): AgentConfig {
       voiceUri: typeof p.voiceUri === 'string' ? p.voiceUri : '',
       voicePitch: clampNum(p.voicePitch, 0.6, 1.5, DEFAULT_AGENT_CONFIG.voicePitch),
       voiceRate: clampNum(p.voiceRate, 0.7, 1.4, DEFAULT_AGENT_CONFIG.voiceRate),
+      voiceVolume: clampNum(p.voiceVolume, 0.1, 1, DEFAULT_AGENT_CONFIG.voiceVolume),
+      ttsEngine: p.ttsEngine && VALID_TTS_ENGINES.has(p.ttsEngine) ? p.ttsEngine : DEFAULT_AGENT_CONFIG.ttsEngine,
+      activeVoicePackId: typeof p.activeVoicePackId === 'string' ? p.activeVoicePackId : '',
+      presetVoicePacks: p.presetVoicePacks && typeof p.presetVoicePacks === 'object' ? p.presetVoicePacks : {},
+      audioPackMode: p.audioPackMode === 'pack_only' ? 'pack_only' : 'combo',
+      externalTtsUrl: typeof p.externalTtsUrl === 'string' ? p.externalTtsUrl.slice(0, 300) : '',
+      onnxSpeakerIds: p.onnxSpeakerIds && typeof p.onnxSpeakerIds === 'object' ? p.onnxSpeakerIds : {},
+      animeTuner: clampAnimeTuner(p.animeTuner),
+      alyaMode: typeof p.alyaMode === 'boolean' ? p.alyaMode : DEFAULT_AGENT_CONFIG.alyaMode,
+      speedMode: p.speedMode && VALID_SPEED_MODES.has(p.speedMode) ? p.speedMode : DEFAULT_AGENT_CONFIG.speedMode,
       autoSpeak: typeof p.autoSpeak === 'boolean' ? p.autoSpeak : DEFAULT_AGENT_CONFIG.autoSpeak,
       ttsMuted: typeof p.ttsMuted === 'boolean' ? p.ttsMuted : DEFAULT_AGENT_CONFIG.ttsMuted,
       permissions: {
@@ -249,4 +286,15 @@ export function getProactiveRangeMs(freq: AgentProactiveFrequency): [number, num
     default:
       return [15 * 60_000, 32 * 60_000];
   }
+}
+
+/**
+ * Resolves the voice pack bound to a specific character preset (waifu / bro / chibi / mentor),
+ * falling back to the globally selected `activeVoicePackId`.
+ */
+export function resolveVoicePackIdForPreset(config: AgentConfig, preset?: AgentPresetId): string {
+  const key = preset ?? config.preset;
+  const bound = config.presetVoicePacks?.[key];
+  if (typeof bound === 'string' && bound.trim()) return bound;
+  return config.activeVoicePackId || '';
 }

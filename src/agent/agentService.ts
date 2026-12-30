@@ -12,28 +12,46 @@ export interface AgentChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  spokenSummary?: string;
+  detailMarkdown?: string;
+  tier?: 0 | 1 | 2;
+  thinkingLevel?: 'low' | 'medium' | 'high';
+  durationMs?: number;
+  fromLearnedShortcut?: boolean;
   mood?: AgentMood;
   actions?: AgentAction[];
+  userPrompt?: string;
+  feedback?: 'up' | 'down';
   createdAt: number;
 }
 
 export interface AgentReplyPayload {
   reply: string;
+  spokenSummary?: string;
+  detailMarkdown?: string;
   mood: AgentMood;
   actions: AgentAction[];
   durationMs: number;
   model: string;
+  tier: 1 | 2;
+  thinkingLevel: 'low' | 'medium' | 'high';
 }
 
 const VALID_MOODS = new Set<AgentMood>(['idle', 'listening', 'thinking', 'talking', 'happy', 'caring', 'warning']);
 
 function normalizeAgentResponse(
   raw: Record<string, unknown>,
-  meta: { durationMs: number; model: string },
+  meta: { durationMs: number; model: string; tier: 1 | 2; thinkingLevel: 'low' | 'medium' | 'high' },
 ): AgentReplyPayload {
   const reply = typeof raw.reply === 'string' && raw.reply.trim()
     ? raw.reply.trim()
     : 'Готово! Чем ещё помочь?';
+  const spokenSummary = typeof raw.spokenSummary === 'string' && raw.spokenSummary.trim()
+    ? raw.spokenSummary.trim()
+    : undefined;
+  const detailMarkdown = typeof raw.detailMarkdown === 'string' && raw.detailMarkdown.trim()
+    ? raw.detailMarkdown.trim()
+    : undefined;
   const moodRaw = typeof raw.mood === 'string' ? raw.mood : 'happy';
   const mood: AgentMood = VALID_MOODS.has(moodRaw as AgentMood) ? (moodRaw as AgentMood) : 'happy';
 
@@ -48,10 +66,14 @@ function normalizeAgentResponse(
 
   return {
     reply,
+    spokenSummary,
+    detailMarkdown,
     mood,
     actions,
     durationMs: meta.durationMs,
     model: meta.model,
+    tier: meta.tier,
+    thinkingLevel: meta.thinkingLevel,
   };
 }
 
@@ -60,19 +82,27 @@ export async function sendAgentMessage(input: {
   history: AgentChatMessage[];
   config: AgentConfig;
   siteContext: AgentSiteSnapshot;
+  tier?: 1 | 2;
+  thinkingLevel?: 'low' | 'medium' | 'high';
+  learnedRules?: string[];
+  contextModules?: string[];
   signal?: AbortSignal;
   onStatus?: (stage: 'thinking' | 'responding', elapsedMs: number) => void;
+  onReplyDelta?: (replyPrefix: string) => void;
 }): Promise<AgentReplyPayload> {
+  const tier: 1 | 2 = input.tier === 2 ? 2 : 1;
+  const thinkingLevel = input.thinkingLevel ?? (tier === 2 ? 'high' : 'low');
   const controller = new AbortController();
   let abortedBy: 'idle' | 'user' | null = null;
   let idleTimer: number | undefined;
+  const idleTimeoutMs = tier === 2 ? 65_000 : 45_000;
 
   const resetIdle = () => {
     if (idleTimer !== undefined) window.clearTimeout(idleTimer);
     idleTimer = window.setTimeout(() => {
       abortedBy = 'idle';
       controller.abort();
-    }, 45_000);
+    }, idleTimeoutMs);
   };
 
   const onUserAbort = () => {
@@ -83,6 +113,7 @@ export async function sendAgentMessage(input: {
   resetIdle();
 
   try {
+    const histLimit = tier === 2 ? 8 : 4;
     const res = await fetch('/api/agent/chat', {
       method: 'POST',
       headers: {
@@ -92,13 +123,18 @@ export async function sendAgentMessage(input: {
       signal: controller.signal,
       body: JSON.stringify({
         message: input.message,
-        history: input.history.slice(-8).map((m) => ({ role: m.role, text: m.text })),
+        history: input.history.slice(-histLimit).map((m) => ({ role: m.role, text: m.text })),
+        tier,
+        thinkingLevel,
+        learnedRules: input.learnedRules ?? [],
+        contextModules: input.contextModules ?? [],
         persona: {
           name: input.config.agentName,
           userName: input.config.userName,
           preset: input.config.preset,
           style: input.config.commStyle,
           customPrompt: input.config.customPrompt,
+          alyaMode: input.config.preset === 'waifu' && input.config.alyaMode,
         },
         siteContext: input.siteContext,
       }),
@@ -123,6 +159,8 @@ export async function sendAgentMessage(input: {
       return normalizeAgentResponse(plain.data, {
         durationMs: plain.durationMs ?? 0,
         model: plain.model ?? 'gemini-helium',
+        tier,
+        thinkingLevel,
       });
     }
 
@@ -155,6 +193,10 @@ export async function sendAgentMessage(input: {
         const stage = parsed.stage === 'responding' ? 'responding' : 'thinking';
         const elapsedMs = typeof parsed.elapsedMs === 'number' ? parsed.elapsedMs : 0;
         input.onStatus?.(stage, elapsedMs);
+      } else if (eventName === 'reply_delta') {
+        if (typeof parsed.text === 'string' && parsed.text) {
+          input.onReplyDelta?.(parsed.text);
+        }
       } else if (eventName === 'complete') {
         completed = parsed as { data: Record<string, unknown>; durationMs?: number; model?: string };
       } else if (eventName === 'error') {
@@ -182,6 +224,8 @@ export async function sendAgentMessage(input: {
     return normalizeAgentResponse((completed as { data: Record<string, unknown> }).data, {
       durationMs: (completed as { durationMs?: number }).durationMs ?? 0,
       model: (completed as { model?: string }).model ?? 'gemini-helium',
+      tier,
+      thinkingLevel,
     });
   } catch (err: unknown) {
     if (err instanceof DOMException && err.name === 'AbortError') {

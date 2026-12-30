@@ -28,9 +28,19 @@ import {
   AGENT_MODEL,
   buildAgentContextPrompt,
   buildAgentSystemInstruction,
+  extractPartialJsonStringField,
+  sanitizeLearnedRules,
   sanitizePersona,
+  sanitizeTierAndThinking,
   type AgentChatRequestPayload,
 } from './functions/api/agent/agentSchemas.ts';
+import {
+  TTS_MODEL,
+  pickGeminiTtsVoice,
+  sanitizeTtsText,
+  type AgentTtsRequestPayload,
+} from './functions/api/agent/tts.ts';
+import { synthesizeEdgeNeural } from './functions/api/agent/edgeTts.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
@@ -76,6 +86,22 @@ function getGeminiClient(): GoogleGenAI | null {
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
+}
+
+let serverAudioAi: GoogleGenAI | null = null;
+let serverAudioAiKey = '';
+
+function getAudioGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  if (serverAudioAi && serverAudioAiKey === apiKey) return serverAudioAi;
+  serverAudioAiKey = apiKey;
+  serverAudioAi = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+  return serverAudioAi;
 }
 
 function formatSse(event: string, data: unknown): string {
@@ -173,8 +199,10 @@ async function handleAgentChat(req: Request, res: Response): Promise<void> {
   }
 
   const persona = sanitizePersona(body.persona);
-  const systemInstruction = buildAgentSystemInstruction(persona);
-  const promptText = buildAgentContextPrompt(message, body.history, body.siteContext);
+  const { tier, thinkingLevel, maxOutputTokens } = sanitizeTierAndThinking(body.tier, body.thinkingLevel);
+  const learnedRules = sanitizeLearnedRules(body.learnedRules);
+  const systemInstruction = buildAgentSystemInstruction(persona, { tier, learnedRules });
+  const promptText = buildAgentContextPrompt(message, body.history, body.siteContext, tier);
   const wantsSse = (req.headers.accept ?? '').includes('text/event-stream');
 
   if (!wantsSse) {
@@ -185,8 +213,8 @@ async function handleAgentChat(req: Request, res: Response): Promise<void> {
         system_instruction: systemInstruction,
         input: promptText,
         generation_config: {
-          thinking_level: 'minimal',
-          max_output_tokens: 1800,
+          thinking_level: thinkingLevel,
+          max_output_tokens: maxOutputTokens,
         },
         response_format: {
           type: 'text',
@@ -206,6 +234,8 @@ async function handleAgentChat(req: Request, res: Response): Promise<void> {
         data: parsed.value,
         repaired: parsed.repaired,
         model: AGENT_MODEL,
+        tier,
+        thinkingLevel,
         durationMs: Date.now() - startedAt,
       });
     } catch (err: unknown) {
@@ -231,11 +261,14 @@ async function handleAgentChat(req: Request, res: Response): Promise<void> {
   const startedAt = Date.now();
   let accumulated = '';
   let lastDeltaEmit = 0;
+  let lastSentReply = '';
 
   safeWrite(formatSse('status', {
     stage: 'thinking',
     elapsedMs: 0,
     model: AGENT_MODEL,
+    tier,
+    thinkingLevel,
   }));
 
   const heartbeat = setInterval(() => {
@@ -245,6 +278,8 @@ async function handleAgentChat(req: Request, res: Response): Promise<void> {
       elapsedMs: Date.now() - startedAt,
       bytes: accumulated.length,
       model: AGENT_MODEL,
+      tier,
+      thinkingLevel,
     }));
   }, HEARTBEAT_MS);
 
@@ -262,8 +297,8 @@ async function handleAgentChat(req: Request, res: Response): Promise<void> {
       system_instruction: systemInstruction,
       input: promptText,
       generation_config: {
-        thinking_level: 'minimal',
-        max_output_tokens: 1800,
+        thinking_level: thinkingLevel,
+        max_output_tokens: maxOutputTokens,
       },
       response_format: {
         type: 'text',
@@ -279,12 +314,23 @@ async function handleAgentChat(req: Request, res: Response): Promise<void> {
       if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
         accumulated += event.delta.text;
         const now = Date.now();
-        if (now - lastDeltaEmit >= 200) {
+        if (now - lastDeltaEmit >= 160) {
           lastDeltaEmit = now;
+          const replyPrefix = extractPartialJsonStringField(accumulated, 'reply');
+          if (replyPrefix && replyPrefix.length > lastSentReply.length) {
+            lastSentReply = replyPrefix;
+            safeWrite(formatSse('reply_delta', {
+              text: replyPrefix,
+              elapsedMs: now - startedAt,
+              tier,
+            }));
+          }
           safeWrite(formatSse('delta', {
             stage: 'responding',
             elapsedMs: now - startedAt,
             bytes: accumulated.length,
+            tier,
+            thinkingLevel,
           }));
         }
       }
@@ -306,6 +352,8 @@ async function handleAgentChat(req: Request, res: Response): Promise<void> {
       data: parsed.value,
       repaired: parsed.repaired,
       model: AGENT_MODEL,
+      tier,
+      thinkingLevel,
       durationMs: Date.now() - startedAt,
     }));
   } catch (err: unknown) {
@@ -857,6 +905,102 @@ async function startServer() {
 
   app.post('/api/agent/chat', (req, res) => {
     void handleAgentChat(req, res);
+  });
+
+  app.post('/api/agent/tts', async (req, res) => {
+    const body = (req.body ?? {}) as AgentTtsRequestPayload;
+    const text = sanitizeTtsText(body.text);
+    if (!text) {
+      res.status(400).json({ error: 'Передайте непустой текст для озвучки.' });
+      return;
+    }
+
+    const provider =
+      body.provider === 'edge_neural' || body.provider === 'gemini_tts' ? body.provider : 'auto';
+    const lang: 'ru-RU' | 'ja-JP' = body.lang === 'ja-JP' ? 'ja-JP' : 'ru-RU';
+
+    if (provider === 'edge_neural') {
+      try {
+        const edgeRes = await synthesizeEdgeNeural({
+          text,
+          gender: body.gender,
+          pitchPct: body.pitchPct,
+          ratePct: body.ratePct,
+          lang,
+        });
+        res.json({
+          audioBase64: edgeRes.audioBase64,
+          mimeType: edgeRes.mimeType,
+          model: 'edge-neural',
+          provider: 'edge_neural',
+          voice: edgeRes.voice,
+          durationMs: edgeRes.durationMs,
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Edge Neural недоступен.';
+        res.status(503).json({ error: msg, code: 'EDGE_UNAVAILABLE', edgeFailed: true });
+      }
+      return;
+    }
+
+    const audioAi = getAudioGeminiClient();
+    if (!audioAi) {
+      res.status(503).json({
+        error: 'Серверный TTS недоступен: переменная GEMINI_API_KEY не задана на сервере.',
+        code: 'NO_API_KEY',
+      });
+      return;
+    }
+
+    const { voice, style } = pickGeminiTtsVoice(body.gender, body.preset);
+    const startedAt = Date.now();
+    try {
+      const interaction = await audioAi.interactions.create({
+        model: TTS_MODEL,
+        input: [
+          {
+            type: 'text',
+            text,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: lang,
+              voice,
+            },
+          ],
+        },
+        store: false,
+      });
+
+      const audio = interaction.output_audio;
+      if (!audio?.data) {
+        res.status(502).json({
+          error: 'Модель озвучки не вернула аудиоданные.',
+          code: 'EMPTY_AUDIO',
+        });
+        return;
+      }
+
+      res.json({
+        audioBase64: audio.data,
+        mimeType: audio.mime_type || 'audio/wav',
+        model: TTS_MODEL,
+        voice,
+        durationMs: Date.now() - startedAt,
+      });
+    } catch (err: unknown) {
+      const info = extractGeminiError(err);
+      res.status(info.status).json({ error: info.message, code: info.code || 'TTS_ERROR' });
+    }
   });
 
   if (!IS_PROD) {

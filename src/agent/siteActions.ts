@@ -29,7 +29,8 @@ export type AgentActionType =
   | 'log_food_text'
   | 'notes_action'
   | 'ui_action'
-  | 'health_summary';
+  | 'health_summary'
+  | 'update_passport';
 
 export interface AgentAction {
   id: string;
@@ -60,6 +61,10 @@ export interface AgentAction {
   themeId?: ThemeId;
   sfxEnabled?: boolean;
   darkMode?: boolean;
+  goal?: 'cut' | 'maintain' | 'bulk';
+  targetWeightKg?: number;
+  waterTargetMl?: number;
+  activity?: 'low' | 'moderate' | 'high';
 }
 
 const VALID_SECTIONS = new Set<NavSection>([
@@ -104,6 +109,7 @@ export function resolveActionCategory(raw: Partial<AgentAction>): AgentPermissio
     case 'health_summary':
       return 'read_data';
     case 'log_water':
+    case 'update_passport':
       return 'write_health';
     case 'log_food_text':
       return raw.foodMode === 'open_scanner' ? 'navigation' : 'write_health';
@@ -127,7 +133,8 @@ export function normalizeRawAction(raw: Record<string, unknown>, idx: number): A
     type !== 'log_food_text' &&
     type !== 'notes_action' &&
     type !== 'ui_action' &&
-    type !== 'health_summary'
+    type !== 'health_summary' &&
+    type !== 'update_passport'
   ) {
     return null;
   }
@@ -172,16 +179,24 @@ export function normalizeRawAction(raw: Record<string, unknown>, idx: number): A
     themeId: typeof raw.themeId === 'string' && VALID_THEMES.has(raw.themeId as ThemeId) ? (raw.themeId as ThemeId) : undefined,
     sfxEnabled: typeof raw.sfxEnabled === 'boolean' ? raw.sfxEnabled : undefined,
     darkMode: typeof raw.darkMode === 'boolean' ? raw.darkMode : undefined,
+    goal: raw.goal === 'cut' || raw.goal === 'maintain' || raw.goal === 'bulk' ? raw.goal : undefined,
+    targetWeightKg: typeof raw.targetWeightKg === 'number' && Number.isFinite(raw.targetWeightKg) && raw.targetWeightKg > 30 && raw.targetWeightKg < 250
+      ? Math.round(raw.targetWeightKg * 10) / 10
+      : undefined,
+    waterTargetMl: typeof raw.waterTargetMl === 'number' && Number.isFinite(raw.waterTargetMl) && raw.waterTargetMl >= 1000 && raw.waterTargetMl <= 6000
+      ? Math.round(raw.waterTargetMl)
+      : undefined,
+    activity: raw.activity === 'low' || raw.activity === 'moderate' || raw.activity === 'high' ? raw.activity : undefined,
   };
 }
 
 export interface AgentSiteSnapshot {
   currentSection: string;
   todayDate: string;
-  waterMl: number;
-  waterTargetMl: number;
-  saltyNight: boolean;
-  macrosToday: {
+  waterMl?: number;
+  waterTargetMl?: number;
+  saltyNight?: boolean;
+  macrosToday?: {
     kcal: number;
     protein: number;
     fat: number;
@@ -190,16 +205,34 @@ export interface AgentSiteSnapshot {
     targetKcal: number;
     targetProtein: number;
   };
-  morningStepsDone: number;
-  eveningStepsDone: number;
-  workoutDone: boolean;
-  latestFaceScore: number | null;
-  latestFaceTier: string | null;
-  weightKg: number;
-  recentNotesTitles: string[];
-  theme: string;
-  darkMode: boolean;
-  soundEnabled: boolean;
+  bodyPassport?: {
+    heightCm: number;
+    currentWeightKg: number;
+    targetWeightKg: number;
+    bodyFatPercent: number;
+    age: number;
+    somatotype: string;
+    activity: string;
+    goal: string;
+    waterTargetMl: number;
+  };
+  trends?: {
+    daysLogged7d: number;
+    avgKcal7d: number;
+    avgProtein7d: number;
+    avgWaterMl7d: number;
+    recentWeights: Array<{ date: string; weightKg: number }>;
+  };
+  morningStepsDone?: number;
+  eveningStepsDone?: number;
+  workoutDone?: boolean;
+  latestFaceScore?: number | null;
+  latestFaceTier?: string | null;
+  faceHistory?: Array<{ date: string; score: number; tier: string }>;
+  recentNotesTitles?: string[];
+  theme?: string;
+  darkMode?: boolean;
+  soundEnabled?: boolean;
 }
 
 export async function buildSiteContextSnapshot(input: {
@@ -208,31 +241,24 @@ export async function buildSiteContextSnapshot(input: {
   theme: ThemeId;
   darkMode: boolean;
   soundEnabled: boolean;
+  modules?: string[];
+  includeTrends?: boolean;
 }): Promise<AgentSiteSnapshot> {
   const dateKey = todayIsoDate();
-  const today = getTodayLog(input.healthState, dateKey);
-  const macros = sumDailyMacros(today);
-  const targets = computeDailyTargets(input.healthState.passport);
-  const latestAudit = input.healthState.audits[0];
-
-  let recentNotesTitles: string[] = [];
-  try {
-    const lib = await listNotesLibrary();
-    recentNotesTitles = lib.notes
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, 6)
-      .map((n) => n.title);
-  } catch {
-    recentNotesTitles = [];
-  }
-
-  return {
+  const mods = new Set(input.modules ?? ['nutrition', 'body', 'face', 'notes', 'settings']);
+  const snap: AgentSiteSnapshot = {
     currentSection: input.section,
     todayDate: dateKey,
-    waterMl: today.waterMl,
-    waterTargetMl: input.healthState.passport.waterTargetMl,
-    saltyNight: today.saltyNight,
-    macrosToday: {
+  };
+
+  if (mods.has('nutrition')) {
+    const today = getTodayLog(input.healthState, dateKey);
+    const macros = sumDailyMacros(today);
+    const targets = computeDailyTargets(input.healthState.passport);
+    snap.waterMl = today.waterMl;
+    snap.waterTargetMl = input.healthState.passport.waterTargetMl;
+    snap.saltyNight = today.saltyNight;
+    snap.macrosToday = {
       kcal: macros.kcal,
       protein: macros.protein,
       fat: macros.fat,
@@ -240,18 +266,88 @@ export async function buildSiteContextSnapshot(input: {
       sodiumMg: macros.sodiumMg,
       targetKcal: targets.targetKcal,
       targetProtein: targets.proteinG,
-    },
-    morningStepsDone: today.morningStepsDone.length,
-    eveningStepsDone: today.eveningStepsDone.length,
-    workoutDone: today.workoutDone,
-    latestFaceScore: latestAudit ? latestAudit.overallScore : null,
-    latestFaceTier: latestAudit?.tier ? String(latestAudit.tier) : null,
-    weightKg: input.healthState.passport.currentWeightKg,
-    recentNotesTitles,
-    theme: input.theme,
-    darkMode: input.darkMode,
-    soundEnabled: input.soundEnabled,
-  };
+    };
+    snap.morningStepsDone = today.morningStepsDone.length;
+    snap.eveningStepsDone = today.eveningStepsDone.length;
+    snap.workoutDone = today.workoutDone;
+  }
+
+  if (mods.has('body')) {
+    const p = input.healthState.passport;
+    snap.bodyPassport = {
+      heightCm: p.heightCm,
+      currentWeightKg: p.currentWeightKg,
+      targetWeightKg: p.targetWeightKg,
+      bodyFatPercent: p.bodyFatPercent,
+      age: p.age,
+      somatotype: p.somatotype,
+      activity: p.activity,
+      goal: p.goal,
+      waterTargetMl: p.waterTargetMl,
+    };
+
+    if (input.includeTrends) {
+      const logEntries = Object.entries(input.healthState.dailyLogs)
+        .sort(([a], [b]) => b.localeCompare(a))
+        .slice(0, 7);
+      let kcalSum = 0;
+      let protSum = 0;
+      let waterSum = 0;
+      let activeDays = 0;
+      for (const [, log] of logEntries) {
+        const m = sumDailyMacros(log);
+        if (m.kcal > 0 || log.waterMl > 0) {
+          kcalSum += m.kcal;
+          protSum += m.protein;
+          waterSum += log.waterMl;
+          activeDays += 1;
+        }
+      }
+      snap.trends = {
+        daysLogged7d: activeDays,
+        avgKcal7d: activeDays > 0 ? Math.round(kcalSum / activeDays) : 0,
+        avgProtein7d: activeDays > 0 ? Math.round(protSum / activeDays) : 0,
+        avgWaterMl7d: activeDays > 0 ? Math.round(waterSum / activeDays) : 0,
+        recentWeights: input.healthState.weightHistory.slice(0, 6).map((w) => ({
+          date: w.date,
+          weightKg: w.weightKg,
+        })),
+      };
+    }
+  }
+
+  if (mods.has('face')) {
+    const latestAudit = input.healthState.audits[0];
+    snap.latestFaceScore = latestAudit ? latestAudit.overallScore : null;
+    snap.latestFaceTier = latestAudit?.tier ? String(latestAudit.tier) : null;
+    if (input.includeTrends) {
+      snap.faceHistory = input.healthState.audits.slice(0, 5).map((a) => ({
+        date: a.analyzedAt.slice(0, 10),
+        score: a.overallScore,
+        tier: String(a.tier ?? ''),
+      }));
+    }
+  }
+
+  if (mods.has('notes')) {
+    try {
+      const lib = await listNotesLibrary();
+      snap.recentNotesTitles = lib.notes
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, 6)
+        .map((n) => n.title);
+    } catch {
+      snap.recentNotesTitles = [];
+    }
+  }
+
+  if (mods.has('settings')) {
+    snap.theme = input.theme;
+    snap.darkMode = input.darkMode;
+    snap.soundEnabled = input.soundEnabled;
+  }
+
+  return snap;
 }
 
 export interface AgentActionHandlers {
@@ -445,6 +541,34 @@ export async function executeAgentAction(
         return 'Открыл модуль «Лицо и AI-Аудит».';
       }
       return 'Настройка интерфейса обновлена.';
+    }
+
+    case 'update_passport': {
+      const updates: string[] = [];
+      handlers.updateHealthState((prev) => {
+        const nextPassport = { ...prev.passport };
+        if (action.goal) {
+          nextPassport.goal = action.goal;
+          updates.push(`цель: ${action.goal === 'bulk' ? 'набор массы' : action.goal === 'cut' ? 'сушка' : 'поддержание'}`);
+        }
+        if (typeof action.targetWeightKg === 'number') {
+          nextPassport.targetWeightKg = action.targetWeightKg;
+          updates.push(`целевой вес: ${action.targetWeightKg} кг`);
+        }
+        if (typeof action.waterTargetMl === 'number') {
+          nextPassport.waterTargetMl = action.waterTargetMl;
+          updates.push(`цель воды: ${(action.waterTargetMl / 1000).toFixed(2)} л`);
+        }
+        if (action.activity) {
+          nextPassport.activity = action.activity;
+          updates.push(`активность: ${action.activity}`);
+        }
+        return { ...prev, passport: nextPassport };
+      });
+      if (updates.length > 0) {
+        handlers.onLogActivity?.(`Паспорт тела: ${updates.join(', ')}`);
+      }
+      return updates.length > 0 ? `Обновил Паспорт тела (${updates.join(', ')}).` : 'Паспорт тела не изменён.';
     }
 
     case 'health_summary': {

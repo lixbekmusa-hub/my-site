@@ -8,6 +8,7 @@ import { onRequestGet as handleHealthStatus } from '../functions/api/health/stat
 import { onRequestPost as handleFaceAudit } from '../functions/api/health/face-audit.ts';
 import { onRequestPost as handleFoodScan } from '../functions/api/health/food-scan.ts';
 import { onRequestPost as handleAgentChat } from '../functions/api/agent/chat.ts';
+import { onRequestPost as handleAgentTts } from '../functions/api/agent/tts.ts';
 import { onRequestGet as handleAiStatus } from '../functions/api/ai/status.ts';
 import { onRequestPost as handleAiPing } from '../functions/api/ai/ping.ts';
 
@@ -61,6 +62,11 @@ export default {
     if (pathname === '/api/agent/chat') {
       if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
       return handleAgentChat({ request, env });
+    }
+
+    if (pathname === '/api/agent/tts') {
+      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
+      return handleAgentTts({ request, env });
     }
 
     if (pathname === '/api/ai/status') {

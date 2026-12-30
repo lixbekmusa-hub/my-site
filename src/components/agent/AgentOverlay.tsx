@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Brain,
   Check,
+  FlaskConical,
   Loader2,
   Mic,
   MicOff,
@@ -10,21 +12,38 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
+import { parseAlyaSegments } from '../../agent/audioDsp';
 import {
   PERMISSION_LABELS,
   type AgentConfig,
   type AgentMood,
   type AgentPermissionCategory,
 } from '../../agent/agentConfig';
+import { routeAgentRequest } from '../../agent/agentRouter';
 import {
   sendAgentMessage,
   type AgentChatMessage,
 } from '../../agent/agentService';
+import {
+  addLearnedLesson,
+  detectCorrectionMessage,
+  findRelevantLessons,
+  hydrateLearningMemory,
+  recordCorrectionMetric,
+  recordDeniedFeedback,
+  recordPositiveFeedback,
+  recordRunMetric,
+  recordSuccessfulLlmCommand,
+  saveLearnedShortcut,
+} from '../../agent/learningMemory';
 import {
   buildSiteContextSnapshot,
   executeAgentAction,
@@ -32,12 +51,21 @@ import {
   type AgentActionHandlers,
 } from '../../agent/siteActions';
 import {
+  feedStreamingSpeechDelta,
+  finishStreamingSpeech,
   isSttSupported,
+  playVoicePackReaction,
+  resetStreamingSpeech,
   speakText,
   startSpeechRecognition,
   stopSpeaking,
+  unlockSpeechSynthesis,
+  type SpeakOptions,
   type SttController,
 } from '../../agent/speechService';
+import { resolveVoicePackIdForPreset } from '../../agent/agentConfig';
+import { warmupOnnxPack } from '../../agent/onnxTtsEngine';
+import { getVoicePackById, hydrateVoicePacks } from '../../agent/voicePackDb';
 import type { NavSection } from '../Sidebar';
 import type { ThemeId } from '../../context/SettingsContext';
 import { CompanionAvatar } from './CompanionAvatar';
@@ -58,11 +86,86 @@ interface AgentOverlayProps {
 }
 
 const QUICK_PROMPTS = [
+  'Открой заметки и напиши туда: тренировка спины в 19:00',
+  'Выпил 500 мл воды',
+  'Сколько мне нужно есть каждый день в течение месяца чтобы набрать массу?',
   'Сводка здоровья за сегодня',
-  'Открой Едамер и запиши +500 мл воды',
-  'Открой AI-аудит лица',
-  'Включи тёмную тему',
 ];
+
+function formatLatencyBadge(msg: AgentChatMessage): { label: string; cls: string; icon: 'fast' | 'low' | 'high' } | null {
+  if (msg.role !== 'assistant' || msg.tier === undefined) return null;
+  const sec = ((msg.durationMs ?? 0) / 1000);
+  const formatted = sec < 1 ? `${sec.toFixed(2)}s` : `${sec.toFixed(1)}s`;
+  if (msg.tier === 0) {
+    return {
+      label: `${msg.fromLearnedShortcut ? 'Правило · ' : 'Мгновенно · '}${formatted}`,
+      cls: 'text-emerald-300 border-emerald-500/35 bg-emerald-500/10',
+      icon: 'fast',
+    };
+  }
+  if (msg.tier === 2) {
+    return {
+      label: `Глубокий расчёт · ${formatted}`,
+      cls: 'text-sky-300 border-sky-500/35 bg-sky-500/10',
+      icon: 'high',
+    };
+  }
+  return {
+    label: `Быстрый ответ · ${formatted}`,
+    cls: 'text-amber-300 border-amber-500/35 bg-amber-500/10',
+    icon: 'low',
+  };
+}
+
+/**
+ * Safe lightweight JSX renderer for Tier 2 structured calculation cards (no raw HTML injection).
+ */
+function DetailCalculationCard({ text }: { text: string }) {
+  const lines = text.split('\n');
+  return (
+    <div className="mt-2.5 rounded-xl border border-sky-500/30 bg-sky-950/35 p-3 text-xs leading-relaxed space-y-1 text-sky-50/95">
+      {lines.map((rawLine, idx) => {
+        const line = rawLine.trim();
+        if (!line) return <div key={idx} className="h-1" />;
+        if (line.startsWith('### ') || line.startsWith('## ') || line.startsWith('# ')) {
+          return (
+            <div key={idx} className="font-display font-bold text-sky-200 pt-1">
+              {line.replace(/^#{1,3}\s+/, '').replace(/\*\*/g, '')}
+            </div>
+          );
+        }
+        if (line.startsWith('|')) {
+          const cells = line
+            .split('|')
+            .map((c) => c.trim())
+            .filter(Boolean);
+          if (cells.every((c) => /^[-:]+$/.test(c))) return null;
+          return (
+            <div key={idx} className="grid grid-flow-col auto-cols-fr gap-2 font-mono text-[11px] py-0.5 border-b border-white/10">
+              {cells.map((cell, ci) => (
+                <span key={ci} className={ci === 0 ? 'font-semibold text-sky-200' : 'text-amber-100/90'}>
+                  {cell.replace(/\*\*/g, '')}
+                </span>
+              ))}
+            </div>
+          );
+        }
+        if (/^[-*]\s+/.test(line)) {
+          return (
+            <div key={idx} className="pl-2.5 border-l border-sky-400/40 text-amber-50/90">
+              {line.replace(/^[-*]\s+/, '').replace(/\*\*/g, '')}
+            </div>
+          );
+        }
+        return (
+          <div key={idx} className="text-amber-50/90">
+            {line.replace(/\*\*/g, '')}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 export function AgentOverlay({
   open,
@@ -84,25 +187,33 @@ export function AgentOverlay({
       role: 'assistant',
       mood: 'happy',
       text: config.preset === 'waifu'
-        ? `Привет${config.userName ? `, ${config.userName}` : ''}! Я рядом. Скажи или напиши, что открыть, записать воду/еду или сделать заметку.`
-        : `Привет${config.userName ? `, ${config.userName}` : ''}! Знаю весь NetGuard — помогу записать воду, открыть Едамер, создать заметку или подсказать по дню.`,
+        ? `Привет${config.userName ? `, ${config.userName}` : ''}! Я рядом. Простые команды и диктовку в заметки делаю мгновенно, а сложные расчёты БЖУ считаю глубоко с проверкой цифр.`
+        : `Привет${config.userName ? `, ${config.userName}` : ''}! Простые команды выполняю мгновенно без ожидания ИИ, а расчёты питания и планов — в глубоком режиме.`,
       createdAt: Date.now(),
     },
   ]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [activeTier, setActiveTier] = useState<0 | 1 | 2 | null>(null);
   const [statusText, setStatusText] = useState('');
   const [listening, setListening] = useState(false);
   const [interimText, setInterimText] = useState('');
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [speaking, setSpeaking] = useState(false);
   const [mood, setMood] = useState<AgentMood>('idle');
+  const [correctingMsgId, setCorrectingMsgId] = useState<string | null>(null);
+  const [correctionText, setCorrectionText] = useState('');
+  const [promoteAlias, setPromoteAlias] = useState(true);
 
   const sttRef = useRef<SttController | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const lastAutoListen = useRef(0);
+
+  useEffect(() => {
+    void hydrateLearningMemory();
+  }, []);
 
   const effectiveMood: AgentMood = listening
     ? 'listening'
@@ -118,26 +229,88 @@ export function AgentOverlay({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages, sending, interimText]);
+  }, [messages, sending, interimText, correctingMsgId]);
 
   useEffect(() => {
     if (!open) {
       sttRef.current?.abort();
       sttRef.current = null;
       setListening(false);
+      resetStreamingSpeech();
       stopSpeaking();
       setSpeaking(false);
       return;
     }
     const id = window.setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 80);
+    // Warm up active ONNX model lazily off the main thread when chat opens
+    if (config.ttsEngine === 'zip_onnx') {
+      const pid = resolveVoicePackIdForPreset(config, config.preset);
+      if (pid) {
+        void hydrateVoicePacks().then(() => {
+          const pack = getVoicePackById(pid);
+          if (pack && pack.type === 'onnx') {
+            void warmupOnnxPack(pack).catch(() => {});
+          }
+        });
+      }
+    }
+    // Play subtle greeting reaction clip if user has a ZIP audio-pack active
+    if (config.autoSpeak && !config.ttsMuted && config.ttsEngine === 'zip_audiopack') {
+      const pid = resolveVoicePackIdForPreset(config, config.preset);
+      if (pid) {
+        void playVoicePackReaction('greeting', {
+          voicePackId: pid,
+          volume: config.voiceVolume,
+          rate: config.voiceRate,
+          onStart: () => setSpeaking(true),
+          onEnd: () => setSpeaking(false),
+        });
+      }
+    }
     return () => window.clearTimeout(id);
-  }, [open]);
+  }, [open, config]);
 
   const stopListening = useCallback(() => {
     sttRef.current?.stop();
     sttRef.current = null;
     setListening(false);
   }, []);
+
+  const buildSpeakOptions = useCallback((reactionCategory?: SpeakOptions['reactionCategory']): SpeakOptions => {
+    const resolvedPackId = resolveVoicePackIdForPreset(config, config.preset);
+    return {
+      gender: config.voiceGender,
+      preset: config.preset,
+      voiceUri: config.voiceUri,
+      pitch: config.voicePitch,
+      rate: config.voiceRate,
+      volume: config.voiceVolume,
+      engine: config.ttsEngine,
+      voicePackId: resolvedPackId || undefined,
+      audioPackMode: config.audioPackMode,
+      externalTtsUrl: config.externalTtsUrl,
+      onnxSpeakerId: resolvedPackId ? (config.onnxSpeakerIds?.[resolvedPackId] ?? 0) : 0,
+      animeTuner: config.animeTuner,
+      alyaMode: config.preset === 'waifu' && config.alyaMode,
+      reactionCategory,
+      onStart: () => setSpeaking(true),
+      onEnd: () => setSpeaking(false),
+      onError: (msg) => {
+        setSpeaking(false);
+        setVoiceError(msg);
+      },
+    };
+  }, [config]);
+
+  const speakReply = useCallback(
+    (text: string, force = false, reactionCategory?: SpeakOptions['reactionCategory']) => {
+      if (!force && (!config.autoSpeak || config.ttsMuted)) return;
+      setVoiceError(null);
+      resetStreamingSpeech();
+      speakText(text, buildSpeakOptions(reactionCategory));
+    },
+    [buildSpeakOptions, config.autoSpeak, config.ttsMuted],
+  );
 
   const updateActionState = useCallback(
     (msgId: string, actionId: string, patch: Partial<AgentAction>) => {
@@ -170,25 +343,30 @@ export function AgentOverlay({
     [handlers, updateActionState],
   );
 
-  const speakReply = useCallback(
-    (text: string) => {
-      if (!config.autoSpeak || config.ttsMuted) return;
-      speakText(text, {
-        gender: config.voiceGender,
-        voiceUri: config.voiceUri,
-        pitch: config.voicePitch,
-        rate: config.voiceRate,
-        onStart: () => setSpeaking(true),
-        onEnd: () => setSpeaking(false),
-      });
-    },
-    [config.autoSpeak, config.ttsMuted, config.voiceGender, config.voicePitch, config.voiceRate, config.voiceUri],
+  const applyPermissionGate = useCallback(
+    (actions: AgentAction[]): AgentAction[] => actions.map((action) => {
+      const policy = action.category === 'destructive'
+        ? (config.permissions.destructive === 'deny' ? 'deny' : 'ask')
+        : config.permissions[action.category];
+
+      if (policy === 'deny') {
+        return { ...action, status: 'denied', resultText: 'Запрещено политикой разрешений.' };
+      }
+      if (policy === 'allow') {
+        return { ...action, status: 'approved' };
+      }
+      return { ...action, status: 'pending' };
+    }),
+    [config.permissions],
   );
 
   const handleSend = useCallback(
     async (rawText?: string) => {
       const text = (rawText ?? input).trim();
       if (!text || sending) return;
+      // CRITICAL: unlock TTS/HTMLAudio synchronously inside the user gesture before any await!
+      unlockSpeechSynthesis();
+      resetStreamingSpeech();
       if (!rawText) setInput('');
       setVoiceError(null);
       setInterimText('');
@@ -200,13 +378,94 @@ export function AgentOverlay({
         text,
         createdAt: Date.now(),
       };
+      const prevAssistant = [...messages].reverse().find((m) => m.role === 'assistant' && m.id !== 'welcome');
       const nextHistory = [...messages, userMsg];
       setMessages(nextHistory);
+
+      // Source #1 of error learning: explicit in-chat correction ("нет, не так", "я просил другое")
+      const corrCheck = detectCorrectionMessage(text);
+      if (corrCheck.isCorrection && prevAssistant) {
+        recordCorrectionMetric();
+        await addLearnedLesson({
+          userPhrase: prevAssistant.userPrompt ?? '',
+          wrongBehavior: prevAssistant.text.slice(0, 180),
+          expectedRule: corrCheck.extractedRule ?? text,
+        });
+      }
+
+      const routeStart = performance.now();
+      const decision = routeAgentRequest(text, config, handlers.getHealthState());
+
+      // ---------------- TIER 0: INSTANT LOCAL EXECUTOR (0–150 ms, ZERO LLM) ----------------
+      if (decision.tier === 0 && decision.instantReply) {
+        const evaluatedActions = applyPermissionGate(decision.instantActions ?? []);
+        const assistantMsgId = crypto.randomUUID();
+
+        // Execute auto-allowed actions right away
+        for (const act of evaluatedActions) {
+          if (act.status === 'approved') {
+            void runAction(assistantMsgId, act);
+          }
+        }
+
+        const elapsedMs = Math.max(1, Math.round(performance.now() - routeStart));
+        recordRunMetric(0, elapsedMs);
+
+        const assistantMsg: AgentChatMessage = {
+          id: assistantMsgId,
+          role: 'assistant',
+          text: decision.instantReply,
+          mood: decision.instantMood ?? 'happy',
+          actions: evaluatedActions,
+          tier: 0,
+          thinkingLevel: 'low',
+          durationMs: elapsedMs,
+          fromLearnedShortcut: decision.fromLearnedShortcut,
+          userPrompt: text,
+          createdAt: Date.now(),
+        };
+
+        setMessages((prev) => [...prev, assistantMsg]);
+        setMood(decision.instantMood ?? 'happy');
+        // Play instant "confirm" clip for Tier 0 when using a ZIP audio-pack
+        speakReply(
+          decision.instantReply,
+          false,
+          config.ttsEngine === 'zip_audiopack' ? 'confirm' : undefined,
+        );
+        return;
+      }
+
+      // ---------------- TIER 1 (low) & TIER 2 (high) ----------------
       setSending(true);
-      setStatusText('Думаю…');
+      setActiveTier(decision.tier);
+      setStatusText(
+        decision.tier === 2
+          ? 'Переключаюсь в глубокий расчёт… (беру данные из Паспорта тела и дневника)'
+          : 'Быстрый ответ…',
+      );
+
+      // Short "thinking" reaction clip during Tier 2 deep calculation if audio-pack has one
+      if (decision.tier === 2 && config.autoSpeak && !config.ttsMuted && config.ttsEngine === 'zip_audiopack') {
+        const pid = resolveVoicePackIdForPreset(config, config.preset);
+        if (pid) {
+          void playVoicePackReaction('thinking', {
+            voicePackId: pid,
+            volume: config.voiceVolume,
+            rate: config.voiceRate,
+          });
+        }
+      }
 
       const controller = new AbortController();
       abortRef.current = controller;
+      const callStart = performance.now();
+      const canStreamTts =
+        config.autoSpeak &&
+        !config.ttsMuted &&
+        decision.tier === 1 &&
+        (config.ttsEngine === 'auto' || config.ttsEngine === 'browser' || config.ttsEngine === 'edge_neural');
+      const speakOpts = buildSpeakOptions();
 
       try {
         const snapshot = await buildSiteContextSnapshot({
@@ -215,50 +474,78 @@ export function AgentOverlay({
           theme,
           darkMode,
           soundEnabled,
+          modules: decision.contextModules,
+          includeTrends: decision.tier === 2,
         });
 
+        const learnedRules = findRelevantLessons(text, 7);
+
+        const llmTier: 1 | 2 = decision.tier === 2 ? 2 : 1;
         const res = await sendAgentMessage({
           message: text,
           history: nextHistory,
           config,
           siteContext: snapshot,
+          tier: llmTier,
+          thinkingLevel: decision.thinkingLevel,
+          learnedRules,
+          contextModules: decision.contextModules,
           signal: controller.signal,
           onStatus: (stage, elapsedMs) => {
             const sec = (elapsedMs / 1000).toFixed(0);
-            setStatusText(stage === 'responding' ? `Формирую ответ… ${sec}с` : `Анализирую запрос… ${sec}с`);
+            if (decision.tier === 2) {
+              setStatusText(
+                stage === 'responding'
+                  ? `Проверяю математику и собираю план… ${sec}с`
+                  : `Глубокий расчёт (BMR/TDEE и тренды)… ${sec}с`,
+              );
+            } else {
+              setStatusText(stage === 'responding' ? `Формирую ответ… ${sec}с` : `Думаю… ${sec}с`);
+            }
           },
+          onReplyDelta: canStreamTts
+            ? (prefix) => feedStreamingSpeechDelta(prefix, speakOpts)
+            : undefined,
         });
 
-        // Apply client-side permission policy strictly
-        const evaluatedActions: AgentAction[] = res.actions.map((action) => {
-          const policy = action.category === 'destructive'
-            ? (config.permissions.destructive === 'deny' ? 'deny' : 'ask')
-            : config.permissions[action.category];
+        const evaluatedActions = applyPermissionGate(res.actions);
+        const totalMs = Math.max(res.durationMs, Math.round(performance.now() - callStart));
+        recordRunMetric(res.tier, totalMs);
 
-          if (policy === 'deny') {
-            return { ...action, status: 'denied', resultText: 'Запрещено политикой разрешений.' };
-          }
-          if (policy === 'allow') {
-            return { ...action, status: 'approved' };
-          }
-          return { ...action, status: 'pending' };
-        });
+        // Auto-promote repeated simple Tier 1 commands to Tier 0 Intent Cache after 2 runs
+        if (res.tier === 1 && evaluatedActions.length > 0) {
+          void recordSuccessfulLlmCommand(text, res.actions);
+        }
 
         const assistantMsgId = crypto.randomUUID();
         const assistantMsg: AgentChatMessage = {
           id: assistantMsgId,
           role: 'assistant',
           text: res.reply,
+          spokenSummary: res.spokenSummary,
+          detailMarkdown: res.detailMarkdown,
           mood: res.mood,
           actions: evaluatedActions,
+          tier: res.tier,
+          thinkingLevel: res.thinkingLevel,
+          durationMs: totalMs,
+          userPrompt: text,
           createdAt: Date.now(),
         };
 
         setMessages((prev) => [...prev, assistantMsg]);
         setMood(res.mood);
-        speakReply(res.reply);
 
-        // Auto-execute allowed actions immediately
+        // Voice output: Streaming TTS finishes remaining tail for Tier 1; Tier 2 speaks concise spokenSummary!
+        if (config.autoSpeak && !config.ttsMuted) {
+          if (canStreamTts) {
+            finishStreamingSpeech(res.reply, speakOpts);
+          } else {
+            speakReply(res.spokenSummary || res.reply);
+          }
+        }
+
+        // Auto-execute allowed actions
         for (const action of evaluatedActions) {
           if (action.status === 'approved') {
             void runAction(assistantMsgId, action);
@@ -279,11 +566,14 @@ export function AgentOverlay({
         ]);
       } finally {
         setSending(false);
+        setActiveTier(null);
         setStatusText('');
         abortRef.current = null;
       }
     },
     [
+      applyPermissionGate,
+      buildSpeakOptions,
       config,
       currentSection,
       darkMode,
@@ -301,6 +591,8 @@ export function AgentOverlay({
 
   const startListening = useCallback(() => {
     setVoiceError(null);
+    unlockSpeechSynthesis();
+    resetStreamingSpeech();
     stopSpeaking();
     setSpeaking(false);
     if (!isSttSupported()) {
@@ -323,9 +615,8 @@ export function AgentOverlay({
       },
     });
     sttRef.current = ctrl;
-  }, [handleSend, stopListening]);
+  }, [handleSend]);
 
-  // Trigger auto-listen when opened via long-press with autoListenOnHold enabled
   useEffect(() => {
     if (!open || autoListenTrigger === 0 || autoListenTrigger === lastAutoListen.current) return;
     lastAutoListen.current = autoListenTrigger;
@@ -358,6 +649,67 @@ export function AgentOverlay({
     void runAction(msgId, action);
   };
 
+  const handleDenyAction = async (msgId: string, msg: AgentChatMessage, action: AgentAction) => {
+    recordDeniedFeedback();
+    updateActionState(msgId, action.id, { status: 'denied', resultText: 'Отменено пользователем (запомнил отказ).' });
+    if (msg.userPrompt) {
+      await addLearnedLesson({
+        userPhrase: msg.userPrompt,
+        wrongBehavior: `Предложил действие: ${action.title}`,
+        expectedRule: `Не предлагать «${action.title}» на похожую фразу без явного запроса.`,
+      });
+    }
+  };
+
+  const handleThumbsUp = (msgId: string) => {
+    recordPositiveFeedback();
+    setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, feedback: 'up' } : m)));
+  };
+
+  const handleSubmitCorrection = async (msg: AgentChatMessage) => {
+    const rule = correctionText.trim();
+    if (!rule) return;
+    recordCorrectionMetric();
+
+    await addLearnedLesson({
+      userPhrase: msg.userPrompt ?? '',
+      wrongBehavior: msg.text.slice(0, 180),
+      expectedRule: rule,
+    });
+
+    // If user checked alias promotion and the correction itself parses as a Tier 0 command, save it to Intent Cache!
+    let promoted = false;
+    if (promoteAlias && msg.userPrompt) {
+      const reRouted = routeAgentRequest(rule, config, handlers.getHealthState());
+      if (reRouted.tier === 0 && reRouted.instantActions && reRouted.instantActions.length > 0) {
+        await saveLearnedShortcut({
+          phrase: msg.userPrompt,
+          actions: reRouted.instantActions,
+          source: 'correction',
+        });
+        promoted = true;
+      }
+    }
+
+    setMessages((prev) => [
+      ...prev.map((m) => (m.id === msg.id ? { ...m, feedback: 'down' as const } : m)),
+      {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        mood: 'caring',
+        tier: 0,
+        durationMs: 2,
+        text: promoted
+          ? `Запомнил ошибку и добавил быстрое правило для «${msg.userPrompt}» — в следующий раз выполню мгновенно и правильно!`
+          : `Спасибо за поправку! Записал правило в память и буду строго учитывать его в следующих ответах.`,
+        createdAt: Date.now(),
+      },
+    ]);
+
+    setCorrectingMsgId(null);
+    setCorrectionText('');
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/60 backdrop-blur-sm"
@@ -369,7 +721,7 @@ export function AgentOverlay({
       }}
     >
       <div
-        className={`relative w-full ${showFullPortrait ? 'max-w-4xl' : 'max-w-xl'} h-[min(86vh,680px)] rounded-2xl border bg-[#120E0A]/95 dark:bg-[#0B0907]/95 text-amber-50 shadow-2xl overflow-hidden flex flex-col md:flex-row`}
+        className={`relative w-full ${showFullPortrait ? 'max-w-4xl' : 'max-w-xl'} h-[min(86vh,700px)] rounded-2xl border bg-[#120E0A]/95 dark:bg-[#0B0907]/95 text-amber-50 shadow-2xl overflow-hidden flex flex-col md:flex-row`}
         style={{
           borderColor: `${config.accentColor}66`,
           boxShadow: `0 0 48px -12px ${config.accentColor}66`,
@@ -377,7 +729,7 @@ export function AgentOverlay({
       >
         {/* Full Portrait Side Panel */}
         {showFullPortrait && (
-          <aside className="hidden md:flex md:w-[270px] shrink-0 flex-col items-center justify-between p-5 border-r border-white/10 bg-gradient-to-b from-white/[0.04] to-transparent">
+          <aside className="hidden md:flex md:w-[260px] shrink-0 flex-col items-center justify-between p-5 border-r border-white/10 bg-gradient-to-b from-white/[0.04] to-transparent">
             <div className="w-full flex items-center justify-between text-[11px] font-mono text-amber-200/70">
               <span className="truncate">{config.agentName}</span>
               <span
@@ -402,7 +754,7 @@ export function AgentOverlay({
                 {effectiveMood === 'listening'
                   ? 'Слушаю тебя…'
                   : effectiveMood === 'thinking'
-                    ? 'Думаю над ответом…'
+                    ? (activeTier === 2 ? 'Глубокий расчёт…' : 'Думаю…')
                     : effectiveMood === 'talking'
                       ? 'Говорю…'
                       : effectiveMood === 'caring'
@@ -410,7 +762,7 @@ export function AgentOverlay({
                         : 'На связи · NetGuard'}
               </div>
               <div className="text-[10px] text-amber-200/50">
-                Голос: {config.voiceGender === 'male' ? 'Мужской' : 'Женский'}
+                Режим: {config.speedMode === 'fast' ? 'Быстро' : config.speedMode === 'accurate' ? 'Точно' : 'Авто'}
               </div>
             </div>
           </aside>
@@ -438,7 +790,7 @@ export function AgentOverlay({
                   <Sparkles size={13} style={{ color: config.accentColor }} aria-hidden="true" />
                 </div>
                 <div className="text-[11px] text-amber-200/65 truncate">
-                  {listening ? 'Слушаю микрофон…' : sending ? statusText : 'Знаю весь сайт · Alt+Space'}
+                  {listening ? 'Слушаю микрофон…' : sending ? statusText : 'Tier 0–2 Адаптивный · Alt+Space'}
                 </div>
               </div>
             </div>
@@ -446,14 +798,23 @@ export function AgentOverlay({
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                title={config.ttsMuted ? 'Включить озвучку' : 'Выключить озвучку'}
+                title={config.ttsMuted ? 'Включить голос агента (независимо от SFX)' : 'Выключить голос агента'}
                 aria-label={config.ttsMuted ? 'Включить озвучку' : 'Выключить озвучку'}
                 onClick={() => {
                   const next = !config.ttsMuted;
-                  if (next) stopSpeaking();
+                  if (next) {
+                    resetStreamingSpeech();
+                    stopSpeaking();
+                  } else {
+                    unlockSpeechSynthesis();
+                  }
                   onUpdateConfig((prev) => ({ ...prev, ttsMuted: next }));
                 }}
-                className="p-2 rounded-lg border border-white/10 text-amber-100/80 hover:text-white hover:bg-white/[0.06] cursor-pointer"
+                className={`p-2 rounded-lg border cursor-pointer ${
+                  config.ttsMuted
+                    ? 'border-rose-500/40 text-rose-300 hover:bg-rose-500/10'
+                    : 'border-white/10 text-emerald-300 hover:text-white hover:bg-white/[0.06]'
+                }`}
               >
                 {config.ttsMuted ? <VolumeX size={15} aria-hidden="true" /> : <Volume2 size={15} aria-hidden="true" />}
               </button>
@@ -462,6 +823,7 @@ export function AgentOverlay({
                 title="Очистить диалог"
                 aria-label="Очистить диалог"
                 onClick={() => {
+                  resetStreamingSpeech();
                   stopSpeaking();
                   setMessages((prev) => prev.slice(0, 1));
                 }}
@@ -471,7 +833,7 @@ export function AgentOverlay({
               </button>
               <button
                 type="button"
-                title="Настроить агента и голос"
+                title="Настроить агента, голос и память"
                 aria-label="Настроить агента"
                 onClick={() => {
                   onClose();
@@ -496,17 +858,145 @@ export function AgentOverlay({
           <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3.5">
             {messages.map((msg) => {
               const isUser = msg.role === 'user';
+              const badge = formatLatencyBadge(msg);
+              const showFeedback = !isUser && msg.id !== 'welcome';
               return (
                 <div key={msg.id} className={`flex flex-col gap-2 ${isUser ? 'items-end' : 'items-start'}`}>
                   <div
-                    className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
+                    className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
                       isUser
                         ? 'bg-amber-500/20 border border-amber-400/40 text-amber-50 rounded-br-sm'
                         : 'bg-white/[0.05] border border-white/10 text-amber-50/95 rounded-bl-sm'
                     }`}
                   >
-                    {msg.text}
+                    <div>
+                      {parseAlyaSegments(msg.text).map((seg, idx) =>
+                        seg.kind === 'jp' ? (
+                          <span
+                            key={`jp-${idx}`}
+                            className="inline-flex items-center px-1.5 py-0.5 mx-0.5 rounded-md bg-rose-500/15 border border-rose-400/35 text-rose-700 dark:text-rose-200 font-semibold text-[11px] align-baseline"
+                          >
+                            {seg.text}
+                          </span>
+                        ) : (
+                          <span key={`ru-${idx}`}>{seg.text}</span>
+                        ),
+                      )}
+                    </div>
+
+                    {msg.detailMarkdown && (
+                      <DetailCalculationCard text={msg.detailMarkdown} />
+                    )}
+
+                    {/* Latency badge + Voice replay + Learning feedback */}
+                    {!isUser && (
+                      <div className="mt-2 pt-1.5 border-t border-white/[0.07] flex flex-wrap items-center gap-2 text-[10px] font-mono">
+                        {badge && (
+                          <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${badge.cls}`}>
+                            {badge.icon === 'fast' ? <Zap size={10} aria-hidden="true" /> : badge.icon === 'high' ? <FlaskConical size={10} aria-hidden="true" /> : <Brain size={10} aria-hidden="true" />}
+                            {badge.label}
+                          </span>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            unlockSpeechSynthesis();
+                            speakReply(msg.spokenSummary || msg.text, true);
+                          }}
+                          title="Озвучить этот ответ"
+                          className="text-amber-200/65 hover:text-emerald-300 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Volume2 size={11} aria-hidden="true" />
+                          Озвучить
+                        </button>
+
+                        {showFeedback && (
+                          <div className="flex items-center gap-1 ml-auto">
+                            <button
+                              type="button"
+                              onClick={() => handleThumbsUp(msg.id)}
+                              title="Точно, всё правильно"
+                              aria-label="Оценка: точно"
+                              className={`p-1 rounded cursor-pointer ${
+                                msg.feedback === 'up'
+                                  ? 'text-emerald-300 bg-emerald-500/20'
+                                  : 'text-amber-200/50 hover:text-emerald-300'
+                              }`}
+                            >
+                              <ThumbsUp size={11} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCorrectingMsgId(correctingMsgId === msg.id ? null : msg.id);
+                                setCorrectionText('');
+                              }}
+                              title="Ошибка — поправить и научить"
+                              className={`px-1.5 py-0.5 rounded inline-flex items-center gap-1 cursor-pointer ${
+                                msg.feedback === 'down' || correctingMsgId === msg.id
+                                  ? 'text-rose-300 bg-rose-500/20'
+                                  : 'text-amber-200/55 hover:text-rose-300'
+                              }`}
+                            >
+                              <ThumbsDown size={11} aria-hidden="true" />
+                              Поправить
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
+
+                  {/* Inline Correction Input */}
+                  {correctingMsgId === msg.id && (
+                    <div className="w-full max-w-[90%] rounded-xl border border-rose-500/40 bg-rose-950/35 p-3 space-y-2 text-xs">
+                      <div className="text-rose-200 font-medium">
+                        Что я сделал не так? Напиши правило — я запомню:
+                      </div>
+                      <input
+                        type="text"
+                        value={correctionText}
+                        onChange={(e) => setCorrectionText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleSubmitCorrection(msg);
+                          }
+                        }}
+                        placeholder="Например: выпил 500 мл воды / не добавляй вступления при диктовке"
+                        className="w-full rounded-lg border border-white/15 bg-black/40 px-2.5 py-1.5 text-xs text-white placeholder:text-amber-100/35 focus:outline-none focus:border-rose-400"
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-100/75 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={promoteAlias}
+                            onChange={(e) => setPromoteAlias(e.target.checked)}
+                            className="w-3.5 h-3.5 accent-emerald-500"
+                          />
+                          <span>Запомнить как быструю команду (Уровень 0)</span>
+                        </label>
+                        <div className="flex gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleSubmitCorrection(msg)}
+                            disabled={!correctionText.trim()}
+                            className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-[#071510] font-semibold cursor-pointer"
+                          >
+                            Запомнить
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCorrectingMsgId(null)}
+                            className="px-2.5 py-1 rounded-lg border border-white/15 text-amber-100/75 cursor-pointer"
+                          >
+                            Отмена
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Permission Gate & Action Cards */}
                   {msg.actions && msg.actions.length > 0 && (
@@ -571,7 +1061,7 @@ export function AgentOverlay({
                                 )}
                                 <button
                                   type="button"
-                                  onClick={() => updateActionState(msg.id, act.id, { status: 'denied', resultText: 'Отменено пользователем.' })}
+                                  onClick={() => void handleDenyAction(msg.id, msg, act)}
                                   className="px-3 py-1.5 rounded-lg border border-white/15 hover:bg-white/[0.08] text-amber-100/80 text-xs cursor-pointer"
                                 >
                                   Отмена
@@ -594,13 +1084,17 @@ export function AgentOverlay({
             })}
 
             {sending && (
-              <div className="flex items-center gap-2.5 text-xs text-amber-200/80 font-mono">
+              <div className={`rounded-xl border px-3 py-2 flex items-center gap-2.5 text-xs font-mono ${
+                activeTier === 2
+                  ? 'border-sky-500/40 bg-sky-500/10 text-sky-200'
+                  : 'border-amber-500/25 bg-amber-500/5 text-amber-200/85'
+              }`}>
                 <Loader2 size={15} className="animate-spin shrink-0" aria-hidden="true" />
-                <span>{statusText || 'Думаю…'}</span>
+                <span className="flex-1">{statusText || 'Думаю…'}</span>
                 <button
                   type="button"
                   onClick={() => abortRef.current?.abort()}
-                  className="text-rose-300 hover:underline cursor-pointer ml-1"
+                  className="text-rose-300 hover:underline cursor-pointer"
                 >
                   Стоп
                 </button>
@@ -677,7 +1171,7 @@ export function AgentOverlay({
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Спроси или дай команду (например: запиши +500 мл воды)…"
+              placeholder="Команда, диктовка в заметки или расчёт питания…"
               disabled={sending}
               className="flex-1 min-w-0 rounded-xl border border-white/15 bg-white/[0.05] px-3.5 py-2.5 text-sm text-white placeholder:text-amber-100/40 focus:outline-none focus:border-amber-400"
             />

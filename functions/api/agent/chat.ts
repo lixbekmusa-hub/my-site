@@ -1,8 +1,10 @@
 /**
  * Cloudflare Worker entry: POST /api/agent/chat
- * Powers the NetGuard AI Companion / Voice Agent with gemini-helium.
- * Streams SSE keep-alive events when Accept includes text/event-stream,
- * or returns JSON otherwise.
+ * Adaptive Tier 1 (low) / Tier 2 (high) gemini-helium handler with:
+ * - Learned user rules injection
+ * - Smart pruned site context
+ * - SSE keep-alive every 4s
+ * - Incremental `reply_delta` events for Streaming TTS
  */
 import { GoogleGenAI } from '@google/genai';
 import { extractGeminiError, repairAndParseJson } from '../health/auditSchemas.ts';
@@ -11,7 +13,10 @@ import {
   AGENT_MODEL,
   buildAgentContextPrompt,
   buildAgentSystemInstruction,
+  extractPartialJsonStringField,
+  sanitizeLearnedRules,
   sanitizePersona,
+  sanitizeTierAndThinking,
   type AgentChatRequestPayload,
 } from './agentSchemas.ts';
 
@@ -59,8 +64,10 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
   }
 
   const persona = sanitizePersona(body.persona);
-  const systemInstruction = buildAgentSystemInstruction(persona);
-  const promptText = buildAgentContextPrompt(message, body.history, body.siteContext);
+  const { tier, thinkingLevel, maxOutputTokens } = sanitizeTierAndThinking(body.tier, body.thinkingLevel);
+  const learnedRules = sanitizeLearnedRules(body.learnedRules);
+  const systemInstruction = buildAgentSystemInstruction(persona, { tier, learnedRules });
+  const promptText = buildAgentContextPrompt(message, body.history, body.siteContext, tier);
 
   const ai = new GoogleGenAI({
     apiKey,
@@ -76,8 +83,8 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
         system_instruction: systemInstruction,
         input: promptText,
         generation_config: {
-          thinking_level: 'minimal',
-          max_output_tokens: 1800,
+          thinking_level: thinkingLevel,
+          max_output_tokens: maxOutputTokens,
         },
         response_format: {
           type: 'text',
@@ -96,6 +103,8 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
         data: parsed.value,
         repaired: parsed.repaired,
         model: AGENT_MODEL,
+        tier,
+        thinkingLevel,
         durationMs: Date.now() - startedAt,
       });
     } catch (err: unknown) {
@@ -113,6 +122,7 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
       const startedAt = Date.now();
       let accumulated = '';
       let lastDeltaEmit = 0;
+      let lastSentReply = '';
 
       const safeEnqueue = (chunk: string) => {
         if (cancelled) return;
@@ -141,6 +151,8 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
         stage: 'thinking',
         elapsedMs: 0,
         model: AGENT_MODEL,
+        tier,
+        thinkingLevel,
       }));
 
       heartbeat = setInterval(() => {
@@ -150,6 +162,8 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
           elapsedMs: Date.now() - startedAt,
           bytes: accumulated.length,
           model: AGENT_MODEL,
+          tier,
+          thinkingLevel,
         }));
       }, HEARTBEAT_MS);
 
@@ -159,8 +173,8 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
           system_instruction: systemInstruction,
           input: promptText,
           generation_config: {
-            thinking_level: 'minimal',
-            max_output_tokens: 1800,
+            thinking_level: thinkingLevel,
+            max_output_tokens: maxOutputTokens,
           },
           response_format: {
             type: 'text',
@@ -176,12 +190,23 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
           if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
             accumulated += event.delta.text;
             const now = Date.now();
-            if (now - lastDeltaEmit >= 200) {
+            if (now - lastDeltaEmit >= 160) {
               lastDeltaEmit = now;
+              const replyPrefix = extractPartialJsonStringField(accumulated, 'reply');
+              if (replyPrefix && replyPrefix.length > lastSentReply.length) {
+                lastSentReply = replyPrefix;
+                safeEnqueue(formatSse('reply_delta', {
+                  text: replyPrefix,
+                  elapsedMs: now - startedAt,
+                  tier,
+                }));
+              }
               safeEnqueue(formatSse('delta', {
                 stage: 'responding',
                 elapsedMs: now - startedAt,
                 bytes: accumulated.length,
+                tier,
+                thinkingLevel,
               }));
             }
           }
@@ -204,6 +229,8 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
           data: parsed.value,
           repaired: parsed.repaired,
           model: AGENT_MODEL,
+          tier,
+          thinkingLevel,
           durationMs: Date.now() - startedAt,
         }));
       } catch (err: unknown) {
