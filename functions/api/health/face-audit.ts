@@ -30,10 +30,13 @@ interface AuditBody {
   phase?: unknown;
   imageBase64?: unknown;
   mimeType?: unknown;
+  profileImageBase64?: unknown;
+  profileMimeType?: unknown;
   angle?: unknown;
   strictness?: unknown;
   saltyNight?: unknown;
   preflight?: unknown;
+  biometrics3D?: unknown;
   phase1Context?: unknown;
 }
 
@@ -58,6 +61,10 @@ function buildPhasePrompt(body: AuditBody, phase: 1 | 2): string {
     ? 'Пользователь отметил солёный приём пищи на ночь — обязательно учти это в оценке отёчности.'
     : 'Флаг «солёное на ночь» не отмечен.';
 
+  const bio3dText = body.biometrics3D && typeof body.biometrics3D === 'object'
+    ? `Точные 3D-измерения MediaPipe (478 точек): ${JSON.stringify(body.biometrics3D)}`
+    : '';
+
   if (phase === 1) {
     const preflightText = body.preflight && typeof body.preflight === 'object'
       ? `Данные Фазы 0 (качество кадра и логи за 7 дней): ${JSON.stringify(body.preflight)}`
@@ -66,8 +73,9 @@ function buildPhasePrompt(body: AuditBody, phase: 1 | 2): string {
       `Ракурс: ${angleLabel}.`,
       modeText,
       saltContext,
+      bio3dText,
       preflightText,
-      'Выполни Фазу 1: строгую биометрическую оценку по 6 шкалам и антропометрическим маркерам.',
+      'Выполни Фазу 1: строгую биометрическую оценку по 6 шкалам, антропометрическим маркерам и deficiencyZones.',
     ].filter(Boolean).join('\n');
   }
 
@@ -78,9 +86,10 @@ function buildPhasePrompt(body: AuditBody, phase: 1 | 2): string {
     `Ракурс: ${angleLabel}.`,
     modeText,
     saltContext,
+    bio3dText,
     p1Text,
-    'Выполни Фазу 2: глубокий физиологический разбор по 4 системам и 4 протокола коррекции со сроками.',
-  ].join('\n');
+    'Выполни Фазу 2: глубокий физиологический разбор по 4 системам, 4 протокола коррекции со сроками и groomingAdvice.',
+  ].filter(Boolean).join('\n');
 }
 
 export async function onRequestPost(context: PagesContext): Promise<Response> {
@@ -180,16 +189,26 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         }));
       }, HEARTBEAT_MS);
 
+      const profileBase64 = typeof body.profileImageBase64 === 'string' ? body.profileImageBase64.trim() : '';
+      const profileMime = typeof body.profileMimeType === 'string' ? body.profileMimeType.trim().toLowerCase() : 'image/jpeg';
+      const hasBio3D = Boolean(body.biometrics3D && typeof body.biometrics3D === 'object');
+      const thinkingLevel = phase === 1 && hasBio3D ? 'low' : 'medium';
+
+      const inputBlocks: Array<{ type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }> = [
+        { type: 'image', mime_type: mimeType, data: imageBase64 },
+      ];
+      if (profileBase64 && ALLOWED_MIME_TYPES.has(profileMime) && profileBase64.length <= 4_500_000) {
+        inputBlocks.push({ type: 'image', mime_type: profileMime, data: profileBase64 });
+      }
+      inputBlocks.push({ type: 'text', text: userPrompt });
+
       try {
         const aiStream = await ai.interactions.create({
           model: DEEP_AUDIT_MODEL,
           system_instruction: systemInstruction,
-          input: [
-            { type: 'image', mime_type: mimeType, data: imageBase64 },
-            { type: 'text', text: userPrompt },
-          ],
+          input: inputBlocks,
           generation_config: {
-            thinking_level: 'medium',
+            thinking_level: thinkingLevel,
             max_output_tokens: maxOutputTokens,
           },
           response_format: {

@@ -125,6 +125,32 @@ export interface AscendProtocolStep {
   done?: boolean;
 }
 
+export type DeficiencyZoneId =
+  | 'orbital'
+  | 'midface_edema'
+  | 'jawline_ramus'
+  | 'chin_projection'
+  | 'neck_fhp'
+  | 'skin_dermal'
+  | 'asymmetry';
+
+export type DeficiencyPriority = 'critical' | 'moderate' | 'minor';
+
+export interface DeficiencyZoneItem {
+  zone: DeficiencyZoneId;
+  priority: DeficiencyPriority;
+  title: string;
+  reason: string;
+  mechanism: string;
+  fix: string;
+}
+
+export interface GroomingAdvice {
+  hairstyle: string;
+  beard: string;
+  eyebrows: string;
+}
+
 export interface FaceAuditRecord {
   id: string;
   photoId: string;
@@ -146,6 +172,10 @@ export interface FaceAuditRecord {
   morphologyBreakdown?: MorphologyBreakdown;
   deepAnalysis?: DeepPhysiologicalAnalysis;
   systemDiagnostics?: SystemDiagnosticItem[];
+  deficiencyZones?: DeficiencyZoneItem[];
+  groomingAdvice?: GroomingAdvice;
+  biometrics3D?: import('../../services/faceBiometrics3D').Biometrics3D;
+  usedBiometrics3D?: boolean;
   phase2Status?: 'pending' | 'complete' | 'failed';
   phase2Error?: string;
   summary: string;

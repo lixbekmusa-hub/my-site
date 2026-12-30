@@ -23,6 +23,7 @@ import {
   Waves,
 } from 'lucide-react';
 import { deriveTier, getNormalizedMetrics } from '../../services/geminiHealthService';
+import { AscendBlueprintView } from './AscendBlueprintView';
 import type {
   AscendProtocolStep,
   BiometricMetricId,
@@ -33,6 +34,9 @@ import type {
 
 interface BiometricHudVerdictProps {
   audit: FaceAuditRecord;
+  previousAudit?: FaceAuditRecord;
+  photoUrl?: string;
+  landmarks?: ReadonlyArray<readonly [number, number, number]>;
   onSaveToNotes?: (audit: FaceAuditRecord) => Promise<void>;
   onToggleProtocolStep: (auditId: string, index: number) => void;
   onRetryPhase2?: (audit: FaceAuditRecord) => void;
@@ -255,6 +259,9 @@ function BiometricRadarSvg({
 
 export function BiometricHudVerdict({
   audit,
+  previousAudit,
+  photoUrl,
+  landmarks,
   onSaveToNotes,
   onToggleProtocolStep,
   onRetryPhase2,
@@ -587,6 +594,14 @@ export function BiometricHudVerdict({
           </div>
         </div>
       )}
+
+      {/* Interactive Ascend Blueprint (3D deficiency map, potential slider, delta tracker & grooming) */}
+      <AscendBlueprintView
+        audit={audit}
+        previousAudit={previousAudit}
+        photoUrl={photoUrl}
+        landmarks={landmarks}
+      />
 
       {/* Interactive Ascend Prescription */}
       {protocolSteps.length > 0 && (

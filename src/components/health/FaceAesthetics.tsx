@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Camera,
   Loader2,
@@ -17,11 +18,17 @@ import {
   runPhase2Audit,
   type SseProgressEvent,
 } from '../../services/geminiHealthService';
+import { detectStaticFace3D } from '../../services/faceBiometrics3D';
 import { optimizeFaceImageDetailed } from '../../utils/imageOptimizer';
 import { todayIsoDate } from '../profile/profileStorage';
 import { ObsidianPanel } from '../ui/ObsidianUI';
 import { BiometricHudVerdict } from './BiometricHudVerdict';
 import { GeminiApiModal } from './GeminiApiModal';
+import {
+  LiveFaceScanner3D,
+  type Captured3DFrame,
+  type ScannerMode,
+} from './LiveFaceScanner3D';
 import {
   blobToBase64,
   currentWeekKey,
@@ -76,6 +83,8 @@ export function FaceAesthetics({
   const [afterId, setAfterId] = useState<string>('');
   const [sliderPos, setSliderPos] = useState<number>(50);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [scannerMode, setScannerMode] = useState<ScannerMode>('quick');
   const [analyzing, setAnalyzing] = useState(false);
   const [retryingPhase2, setRetryingPhase2] = useState(false);
   const [telemetry, setTelemetry] = useState<PipelineTelemetry>(INITIAL_TELEMETRY);
@@ -173,8 +182,63 @@ export function FaceAesthetics({
         if (!beforeId) setBeforeId(next[next.length - 1].id);
       }
       onLogHealthAction?.(`Чек-ин лица: ${ANGLE_META[uploadAngle].label}`);
+
+      // Non-blocking fallback: run static MediaPipe 3D analysis on uploaded photo
+      void detectStaticFace3D(file, uploadAngle).then(async (detected) => {
+        if (!detected) return;
+        const enriched: FacePhotoRecord = {
+          ...record,
+          biometrics3D: detected.biometrics3D,
+          landmarks: detected.landmarks,
+        };
+        try {
+          await saveFacePhoto(enriched);
+          const refreshed = await listFacePhotos();
+          setPhotos(refreshed);
+        } catch {
+          // Ignore enrichment save failure; photo itself is already persisted
+        }
+      });
     } catch {
       setError('Ошибка сохранения снимка в IndexedDB.');
+    }
+  };
+
+  const handleCaptured3DFrames = async (frames: Captured3DFrame[]) => {
+    if (frames.length === 0) return;
+    setError('');
+    const week = currentWeekKey();
+    const baseTime = Date.now();
+    let frontId = '';
+    try {
+      for (let i = 0; i < frames.length; i += 1) {
+        const frame = frames[i];
+        const id = crypto.randomUUID();
+        if (frame.angle === 'front' || !frontId) frontId = id;
+        const rec: FacePhotoRecord = {
+          id,
+          weekKey: week,
+          label: `${todayIsoDate()} · ${ANGLE_META[frame.angle].label} (3D)`,
+          angle: frame.angle,
+          mimeType: frame.mimeType,
+          blob: frame.blob,
+          createdAt: baseTime + i,
+          biometrics3D: frame.biometrics3D,
+          landmarks: frame.landmarks,
+        };
+        await saveFacePhoto(rec);
+      }
+      const next = await listFacePhotos();
+      setPhotos(next);
+      if (frontId) {
+        setSelectedPhotoId(frontId);
+        setAfterId(frontId);
+        if (!beforeId && next.length > 1) setBeforeId(next[next.length - 1].id);
+      }
+      onLogHealthAction?.(`3D-скан сохранён (${frames.length} ракурс.)`);
+      setNoteMessage(`3D-скан завершён: сохранено ${frames.length} кадр(ов) с 478 точками.`);
+    } catch {
+      setError('Не удалось сохранить кадры 3D-скана в IndexedDB.');
     }
   };
 
@@ -227,6 +291,7 @@ export function FaceAesthetics({
     imageBase64: string,
     mimeType: string,
     controller: AbortController,
+    profilePayload?: { base64: string; mimeType: string },
   ) => {
     setTelemetry((prev) => ({
       ...prev,
@@ -239,6 +304,9 @@ export function FaceAesthetics({
         record: targetRecord,
         imageBase64,
         mimeType,
+        profileImageBase64: profilePayload?.base64,
+        profileMimeType: profilePayload?.mimeType,
+        biometrics3D: targetRecord.biometrics3D,
         strictness: state.strictness,
         saltyNight: today.saltyNight,
         signal: controller.signal,
@@ -265,6 +333,7 @@ export function FaceAesthetics({
                 deepAnalysis: p2.deepAnalysis,
                 systemDiagnostics: p2.systemDiagnostics,
                 ascendProtocol: p2.ascendProtocol,
+                groomingAdvice: p2.groomingAdvice,
                 sevenDayPlan: p2.sevenDayPlan,
                 phase2Status: 'complete',
                 phase2Error: undefined,
@@ -355,13 +424,48 @@ export function FaceAesthetics({
         collectHealthContext7d(),
       );
 
+      // Ensure 3D biometrics exist (use saved 3D scan or run static MediaPipe fallback)
+      let bio3D = selectedPhoto.biometrics3D;
+      if (!bio3D) {
+        setTelemetry((prev) => ({
+          ...prev,
+          p0: { state: 'active', detail: 'Извлечение 478 3D-точек (MediaPipe fallback)…' },
+        }));
+        const detected = await detectStaticFace3D(selectedPhoto.blob, selectedPhoto.angle);
+        if (detected) {
+          bio3D = detected.biometrics3D;
+          const updatedPhoto: FacePhotoRecord = {
+            ...selectedPhoto,
+            biometrics3D: detected.biometrics3D,
+            landmarks: detected.landmarks,
+          };
+          void saveFacePhoto(updatedPhoto).then(() => reloadPhotos()).catch(() => {});
+        }
+      }
+
+      // Optional paired profile frame from same weekKey for better gonial/FHP assessment
+      let profilePayload: { base64: string; mimeType: string } | undefined;
+      if (selectedPhoto.angle === 'front') {
+        const companionProfile = photos.find(
+          (p) => p.weekKey === selectedPhoto.weekKey && (p.angle === 'left' || p.angle === 'right'),
+        );
+        if (companionProfile) {
+          try {
+            const profOpt = await optimizeFaceImageDetailed(companionProfile.blob, { maxSize: 960, quality: 0.8 });
+            profilePayload = { base64: profOpt.base64, mimeType: profOpt.mimeType };
+          } catch {
+            // Optional profile image failure shouldn't block audit
+          }
+        }
+      }
+
       setTelemetry((prev) => ({
         ...prev,
         p0: {
           state: 'done',
-          detail: `${(preflight.durationMs / 1000).toFixed(2)}s · ${preflight.width || '?'}×${preflight.height || '?'} · ${preflight.kb} КБ · свет ${preflight.brightness}/255`,
+          detail: `${(preflight.durationMs / 1000).toFixed(2)}s · ${preflight.width || '?'}×${preflight.height || '?'} · ${preflight.kb} КБ · свет ${preflight.brightness}/255${bio3D ? ' · 478pt 3D ✓' : ''}${profilePayload ? ' · +профиль' : ''}`,
         },
-        p1: { state: 'active', detail: 'Запуск SSE-потока Фазы 1…' },
+        p1: { state: 'active', detail: bio3D ? 'Запуск ускоренного SSE (thinking: low)…' : 'Запуск SSE-потока Фазы 1…' },
       }));
 
       // Phase 1: Biometric Scoring & Landmarks (saved immediately upon completion!)
@@ -371,6 +475,9 @@ export function FaceAesthetics({
         angle: selectedPhoto.angle,
         imageBase64: base64,
         mimeType,
+        profileImageBase64: profilePayload?.base64,
+        profileMimeType: profilePayload?.mimeType,
+        biometrics3D: bio3D,
         strictness: state.strictness,
         saltyNight: today.saltyNight,
         preflight,
@@ -399,7 +506,7 @@ export function FaceAesthetics({
       onLogHealthAction?.(`AI-аудит Фаза 1: ${p1.record.overallScore.toFixed(1)}/10 (${p1.record.tier})`);
 
       // Phase 2: Deep Corrective Physiology & Protocols (failure won't erase Phase 1!)
-      await executePhase2(p1.record, base64, mimeType, controller);
+      await executePhase2(p1.record, base64, mimeType, controller, profilePayload);
     } catch (err: unknown) {
       const msg = err instanceof AuditPhaseError
         ? `${err.code} (Фаза ${err.phase}): ${err.message}`
@@ -539,14 +646,38 @@ export function FaceAesthetics({
               {ANGLE_META[ang].label}
             </button>
           ))}
-          <button
-            type="button"
-            onClick={() => fileRef.current?.click()}
-            className="ng-bio-btn px-4 py-2 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 ml-auto"
-          >
-            <Upload size={14} aria-hidden="true" />
-            Загрузить фото ({ANGLE_META[uploadAngle].label})
-          </button>
+          <div className="flex flex-wrap items-center gap-2 ml-auto">
+            <button
+              type="button"
+              onClick={() => {
+                setScannerMode('full3d');
+                setScannerOpen(true);
+              }}
+              className="ng-bio-btn px-3.5 py-2 text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <ScanFace size={14} aria-hidden="true" />
+              3D Live-сканер
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setScannerMode('trainer');
+                setScannerOpen(true);
+              }}
+              className="px-3 py-2 text-xs font-semibold rounded-xl border border-emerald-400/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200 cursor-pointer inline-flex items-center gap-1.5 hover:bg-emerald-500/20"
+            >
+              <Activity size={14} aria-hidden="true" />
+              AR-тренер
+            </button>
+            <button
+              type="button"
+              onClick={() => fileRef.current?.click()}
+              className="ng-knowledge-button px-3.5 py-2 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <Upload size={14} aria-hidden="true" />
+              Загрузить ({ANGLE_META[uploadAngle].label})
+            </button>
+          </div>
           <input
             ref={fileRef}
             type="file"
@@ -594,7 +725,14 @@ export function FaceAesthetics({
                       )}
                     </div>
                     <div className="px-2.5 py-2 space-y-0.5">
-                      <div className="font-mono text-[10px] text-emerald-300">{photo.weekKey}</div>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-mono text-[10px] text-emerald-300">{photo.weekKey}</span>
+                        {photo.biometrics3D && (
+                          <span className="px-1 rounded bg-sky-500/20 border border-sky-400/40 font-mono text-[8.5px] font-bold text-sky-200">
+                            3D
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[11px] font-semibold text-amber-50 truncate">
                         {ANGLE_META[photo.angle].label}
                       </div>
@@ -673,7 +811,9 @@ export function FaceAesthetics({
                 <span className="text-emerald-300 font-bold">
                   {analyzing ? `SSE PIPELINE ACTIVE · ${elapsedSec}s (Idle timeout 45s)` : 'PIPELINE TELEMETRY'}
                 </span>
-                <span className="text-[10px] text-amber-300/75">gemini-helium · thinking: medium · keep-alive 4s</span>
+                <span className="text-[10px] text-amber-300/75">
+                  gemini-helium · thinking: {selectedPhoto?.biometrics3D ? 'low (3D fast)' : 'medium'} · keep-alive 4s
+                </span>
               </div>
 
               <div className="space-y-1 text-amber-100/90">
@@ -731,6 +871,9 @@ export function FaceAesthetics({
         {latestAudit ? (
           <BiometricHudVerdict
             audit={latestAudit}
+            previousAudit={state.audits[1]}
+            photoUrl={urls[latestAudit.photoId]}
+            landmarks={photos.find((p) => p.id === latestAudit.photoId)?.landmarks}
             onSaveToNotes={onSaveAuditNote ? saveAuditToNotes : undefined}
             onToggleProtocolStep={togglePlanTask}
             onRetryPhase2={(target) => void handleRetryPhase2(target)}
@@ -803,6 +946,14 @@ export function FaceAesthetics({
           </div>
         </ObsidianPanel>
       )}
+
+      <LiveFaceScanner3D
+        open={scannerOpen}
+        initialMode={scannerMode}
+        onClose={() => setScannerOpen(false)}
+        onCapturedFrames={handleCaptured3DFrames}
+        onFallbackUpload={() => fileRef.current?.click()}
+      />
 
       <GeminiApiModal
         open={settingsOpen}

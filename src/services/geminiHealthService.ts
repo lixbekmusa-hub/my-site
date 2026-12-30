@@ -1,12 +1,17 @@
 import type { FaceAngle } from '../components/health/healthPhotoDb';
+import { formatBiometrics3DSummary, type Biometrics3D } from './faceBiometrics3D';
 import type {
   AscendProtocolStep,
   BiometricMetricId,
   BiometricMetricItem,
   BiometricMetricStatus,
   DeepPhysiologicalAnalysis,
+  DeficiencyPriority,
+  DeficiencyZoneId,
+  DeficiencyZoneItem,
   FaceAuditPlanTask,
   FaceAuditRecord,
+  GroomingAdvice,
   MorphologyBreakdown,
   SystemDiagnosticItem,
 } from '../components/health/healthStorage';
@@ -63,6 +68,15 @@ interface RawMetric {
   physiologicalCause?: string;
 }
 
+interface RawDeficiencyZone {
+  zone?: string;
+  priority?: string;
+  title?: string;
+  reason?: string;
+  mechanism?: string;
+  fix?: string;
+}
+
 interface Phase1RawPayload {
   currentScore?: number;
   overallScore?: number;
@@ -75,6 +89,7 @@ interface Phase1RawPayload {
   summary?: string;
   morphologyBreakdown?: Partial<MorphologyBreakdown>;
   metrics?: RawMetric[];
+  deficiencyZones?: RawDeficiencyZone[];
 }
 
 interface Phase2RawPayload {
@@ -91,7 +106,20 @@ interface Phase2RawPayload {
     protocol?: string;
     impact?: string;
   }>;
+  groomingAdvice?: Partial<GroomingAdvice>;
 }
+
+const VALID_ZONE_IDS = new Set<DeficiencyZoneId>([
+  'orbital',
+  'midface_edema',
+  'jawline_ramus',
+  'chin_projection',
+  'neck_fhp',
+  'skin_dermal',
+  'asymmetry',
+]);
+
+const VALID_PRIORITIES = new Set<DeficiencyPriority>(['critical', 'moderate', 'minor']);
 
 const VALID_METRIC_IDS = new Set<BiometricMetricId>([
   'debloat',
@@ -445,6 +473,9 @@ export async function runPhase1Audit(input: {
   angle: FaceAngle;
   imageBase64: string;
   mimeType: string;
+  profileImageBase64?: string;
+  profileMimeType?: string;
+  biometrics3D?: Biometrics3D;
   strictness: 'strict' | 'balanced';
   saltyNight: boolean;
   preflight?: PreflightReport;
@@ -456,6 +487,9 @@ export async function runPhase1Audit(input: {
     {
       imageBase64: input.imageBase64,
       mimeType: input.mimeType,
+      profileImageBase64: input.profileImageBase64,
+      profileMimeType: input.profileMimeType,
+      biometrics3D: input.biometrics3D,
       angle: input.angle,
       strictness: input.strictness,
       saltyNight: input.saltyNight,
@@ -506,6 +540,25 @@ export async function runPhase1Audit(input: {
       }
     : undefined;
 
+  const parsedZones: DeficiencyZoneItem[] = [];
+  if (Array.isArray(raw.deficiencyZones)) {
+    for (const item of raw.deficiencyZones) {
+      const zone = item?.zone as DeficiencyZoneId;
+      if (!VALID_ZONE_IDS.has(zone) || parsedZones.some((z) => z.zone === zone)) continue;
+      const priority: DeficiencyPriority = VALID_PRIORITIES.has(item?.priority as DeficiencyPriority)
+        ? (item.priority as DeficiencyPriority)
+        : 'moderate';
+      parsedZones.push({
+        zone,
+        priority,
+        title: typeof item?.title === 'string' && item.title.trim() ? item.title.trim() : zone,
+        reason: typeof item?.reason === 'string' && item.reason.trim() ? item.reason.trim() : '—',
+        mechanism: typeof item?.mechanism === 'string' && item.mechanism.trim() ? item.mechanism.trim() : '—',
+        fix: typeof item?.fix === 'string' && item.fix.trim() ? item.fix.trim() : '—',
+      });
+    }
+  }
+
   const focalLengthWarning = typeof raw.focalLengthWarning === 'string' ? raw.focalLengthWarning.trim() : '';
 
   const record: FaceAuditRecord = {
@@ -535,6 +588,9 @@ export async function runPhase1Audit(input: {
         : `${deriveTier(potentialScore)}+`,
     focalLengthWarning: focalLengthWarning || undefined,
     morphologyBreakdown,
+    deficiencyZones: parsedZones.length > 0 ? parsedZones : undefined,
+    biometrics3D: input.biometrics3D,
+    usedBiometrics3D: Boolean(input.biometrics3D),
     phase2Status: 'pending',
     summary: typeof raw.summary === 'string' && raw.summary.trim() ? raw.summary.trim() : 'Биометрическая оценка Фазы 1 завершена.',
     metrics: parsedMetrics.length > 0 ? parsedMetrics : undefined,
@@ -560,6 +616,9 @@ export async function runPhase2Audit(input: {
   record: FaceAuditRecord;
   imageBase64: string;
   mimeType: string;
+  profileImageBase64?: string;
+  profileMimeType?: string;
+  biometrics3D?: Biometrics3D;
   strictness: 'strict' | 'balanced';
   saltyNight: boolean;
   signal?: AbortSignal;
@@ -569,6 +628,7 @@ export async function runPhase2Audit(input: {
   deepAnalysis?: DeepPhysiologicalAnalysis;
   systemDiagnostics?: SystemDiagnosticItem[];
   ascendProtocol?: AscendProtocolStep[];
+  groomingAdvice?: GroomingAdvice;
   sevenDayPlan: FaceAuditPlanTask[];
   durationMs: number;
   bytes: number;
@@ -584,6 +644,9 @@ export async function runPhase2Audit(input: {
         {
           imageBase64: input.imageBase64,
           mimeType: input.mimeType,
+          profileImageBase64: input.profileImageBase64,
+          profileMimeType: input.profileMimeType,
+          biometrics3D: input.biometrics3D ?? input.record.biometrics3D,
           angle: input.record.angle,
           strictness: input.strictness,
           saltyNight: input.saltyNight,
@@ -593,6 +656,7 @@ export async function runPhase2Audit(input: {
             tier: input.record.tier,
             summary: input.record.summary,
             focalLengthWarning: input.record.focalLengthWarning,
+            deficiencyZones: input.record.deficiencyZones,
             metrics: input.record.metrics?.map((m) => ({
               id: m.id,
               score: m.score,
@@ -636,6 +700,14 @@ export async function runPhase2Audit(input: {
             }))
         : [];
 
+      const groomingAdvice: GroomingAdvice | undefined = raw.groomingAdvice
+        ? {
+            hairstyle: raw.groomingAdvice.hairstyle?.trim() || '—',
+            beard: raw.groomingAdvice.beard?.trim() || '—',
+            eyebrows: raw.groomingAdvice.eyebrows?.trim() || '—',
+          }
+        : undefined;
+
       const sevenDayPlan: FaceAuditPlanTask[] = ascendProtocol.map((step) => ({
         title: step.timeframe ? `${step.area} (${step.timeframe})` : step.area,
         action: step.impact ? `${step.action} (Эффект: ${step.impact})` : step.action,
@@ -647,6 +719,7 @@ export async function runPhase2Audit(input: {
         deepAnalysis,
         systemDiagnostics: systemDiagnostics.length > 0 ? systemDiagnostics : undefined,
         ascendProtocol: ascendProtocol.length > 0 ? ascendProtocol : undefined,
+        groomingAdvice,
         sevenDayPlan,
         durationMs: result.durationMs,
         bytes: result.bytes,
@@ -748,6 +821,20 @@ export function formatAuditMarkdown(audit: FaceAuditRecord): string {
     );
   }
 
+  if (audit.biometrics3D) {
+    lines.push('', '## 3D-геометрия MediaPipe (478 точек)', formatBiometrics3DSummary(audit.biometrics3D));
+  }
+
+  if (audit.deficiencyZones && audit.deficiencyZones.length > 0) {
+    lines.push(
+      '',
+      '## Карта зон коррекции',
+      ...audit.deficiencyZones.map(
+        (z) => `- **[${z.priority.toUpperCase()}] ${z.title}** (\`${z.zone}\`): *Причина:* ${z.reason} → *Механизм:* ${z.mechanism} → *Фикс:* ${z.fix}`,
+      ),
+    );
+  }
+
   if (audit.ascendProtocol && audit.ascendProtocol.length > 0) {
     lines.push(
       '',
@@ -755,6 +842,16 @@ export function formatAuditMarkdown(audit: FaceAuditRecord): string {
       ...audit.ascendProtocol.map(
         (step) => `- [${step.done ? 'x' : ' '}] **${step.area}**${step.timeframe ? ` [${step.timeframe}]` : ''}: ${step.action}${step.impact ? ` *(Эффект: ${step.impact})*` : ''}`,
       ),
+    );
+  }
+
+  if (audit.groomingAdvice) {
+    lines.push(
+      '',
+      '## Персональный груминг (под 3D-форму лица)',
+      `- **Причёска:** ${audit.groomingAdvice.hairstyle}`,
+      `- **Борода / щетина:** ${audit.groomingAdvice.beard}`,
+      `- **Брови:** ${audit.groomingAdvice.eyebrows}`,
     );
   }
 

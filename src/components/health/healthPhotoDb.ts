@@ -1,3 +1,5 @@
+import type { Biometrics3D } from '../../services/faceBiometrics3D';
+
 export type FaceAngle = 'front' | 'left' | 'right';
 
 export interface FacePhotoRecord {
@@ -8,6 +10,8 @@ export interface FacePhotoRecord {
   mimeType: string;
   blob: Blob;
   createdAt: number;
+  biometrics3D?: Biometrics3D;
+  landmarks?: Array<[number, number, number]>;
 }
 
 const DB_NAME = 'netguard_health_photos';

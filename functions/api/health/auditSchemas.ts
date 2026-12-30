@@ -7,6 +7,16 @@
 export const DEEP_AUDIT_MODEL = 'gemini-helium' as const;
 export const FAST_PING_MODEL = 'gemini-3.5-flash-lite' as const;
 
+export const DEFICIENCY_ZONE_IDS = [
+  'orbital',
+  'midface_edema',
+  'jawline_ramus',
+  'chin_projection',
+  'neck_fhp',
+  'skin_dermal',
+  'asymmetry',
+] as const;
+
 export const PHASE1_SCHEMA = {
   type: 'object',
   properties: {
@@ -54,6 +64,28 @@ export const PHASE1_SCHEMA = {
         required: ['id', 'name', 'score', 'status', 'findings'],
       },
     },
+    deficiencyZones: {
+      type: 'array',
+      description: 'Привязка выявленных недостатков к анатомическим 3D-зонам лица (2–6 элементов).',
+      items: {
+        type: 'object',
+        properties: {
+          zone: {
+            type: 'string',
+            enum: ['orbital', 'midface_edema', 'jawline_ramus', 'chin_projection', 'neck_fhp', 'skin_dermal', 'asymmetry'],
+          },
+          priority: {
+            type: 'string',
+            enum: ['critical', 'moderate', 'minor'],
+          },
+          title: { type: 'string' },
+          reason: { type: 'string' },
+          mechanism: { type: 'string' },
+          fix: { type: 'string' },
+        },
+        required: ['zone', 'priority', 'title', 'reason', 'mechanism', 'fix'],
+      },
+    },
   },
   required: [
     'currentScore',
@@ -65,6 +97,7 @@ export const PHASE1_SCHEMA = {
     'summary',
     'morphologyBreakdown',
     'metrics',
+    'deficiencyZones',
   ],
 } as const;
 
@@ -96,7 +129,7 @@ export const PHASE2_SCHEMA = {
     },
     ascendPrescription: {
       type: 'array',
-      description: '4 протокола исправления со сроками: 24–72 ч (деблоут), 2–6 нед. (осанка/челюсть), 1–4 нед. (уход), калибровка фото.',
+      description: '4 протокола исправления со сроками: 0–72 ч, 2–6 нед., 1–4 нед., повторный замер.',
       items: {
         type: 'object',
         properties: {
@@ -108,14 +141,24 @@ export const PHASE2_SCHEMA = {
         required: ['target', 'timeframe', 'protocol', 'impact'],
       },
     },
+    groomingAdvice: {
+      type: 'object',
+      description: 'Персональные рекомендации по причёске, бороде и бровям под 3D-форму лица.',
+      properties: {
+        hairstyle: { type: 'string' },
+        beard: { type: 'string' },
+        eyebrows: { type: 'string' },
+      },
+      required: ['hairstyle', 'beard', 'eyebrows'],
+    },
   },
-  required: ['deepAnalysis', 'systemDiagnostics', 'ascendPrescription'],
+  required: ['deepAnalysis', 'systemDiagnostics', 'ascendPrescription', 'groomingAdvice'],
 } as const;
 
 export const PHASE1_SYSTEM_INSTRUCTION = [
   'Ты — челюстно-лицевой морфолог и биометрический аналитик (Фаза 1: Biometric Scoring Engine).',
   'Отвечай исключительно на русском языке строго валидным JSON по схеме. Без Markdown и воды. Это эстетический и бытовой чек-ин, НЕ медицинский диагноз.',
-  'Вычисли реалистичные нешаблонные баллы по анатомическим ориентирам (Tr, G, Sn, Me, Zy, Go, En, Ex).',
+  'ЕСЛИ в запросе передан объект biometrics3D (точные 478-точечные измерения MediaPipe): НЕ трать время на повторный пересчёт геометрии, сразу опирайся на эти числа и сфокусируйся на мягких тканях, пастозности/отёках, порах, качестве кожи, кругах под глазами, мышечном напряжении (blendshapesTension), осанке шеи (FHP) и честной оценке.',
   'Оцени ровно 6 шкал (0.0–10.0, выше = лучше):',
   '1) debloat — Отёки и водный баланс',
   '2) jawline_ramus — Костный каркас и гониальный угол',
@@ -125,19 +168,21 @@ export const PHASE1_SYSTEM_INSTRUCTION = [
   '6) dermal_matrix — Кожа и груминг',
   'status: >=6.0 "good", 5.2..5.9 "warning", <5.2 "danger".',
   'Шкала тиров: 0.0-4.4 Sub-5 | 4.5-5.3 LTN | 5.4-6.2 MTN | 6.3-7.1 HTN | 7.2-8.2 Chadlite | 8.3-10.0 Chad / Ascended.',
+  'Заполни deficiencyZones (2–6 зон из списка orbital, midface_edema, jawline_ramus, chin_projection, neck_fhp, skin_dermal, asymmetry) с приоритетом critical | moderate | minor и цепочкой reason → mechanism → fix (кратко, по делу).',
   'Задай confidence (0–100) с учётом света, фокуса и видимости черт. Помехи (широкий угол, наушники, тени, отсутствие лица) укажи в focalLengthWarning.',
 ].join('\n');
 
 export const PHASE2_SYSTEM_INSTRUCTION = [
-  'Ты — эксперт по физиологии осанки, лимфодренажу и эстетическому уходу (Фаза 2: Deep Corrective Protocol).',
-  'На входе фото и уже посчитанные оценки Фазы 1. Отвечай строго валидным JSON на русском языке без Markdown. Это эстетический и бытовой чек-ин, НЕ медицинский диагноз.',
-  'Заполни deepAnalysis (boneVsFat, fluidRetentionEtiology, postureImpact) — кратко, конкретно, без воды.',
+  'Ты — эксперт по физиологии осанки, лимфодренажу и эстетическому грумингу (Фаза 2: Deep Corrective Protocol).',
+  'На входе фото, готовые оценки Фазы 1, deficiencyZones и (если есть) 3D-геометрия biometrics3D. Отвечай строго валидным JSON на русском языке без Markdown. Это эстетический и бытовой чек-ин, НЕ медицинский диагноз.',
+  'Заполни deepAnalysis (boneVsFat, fluidRetentionEtiology, postureImpact) — кратко, предметно, без воды.',
   'Заполни systemDiagnostics ровно 4 элементами: «Лимфа / Отёки», «Кость / Мышцы», «Осанка / Шея», «Кожа / Уход» по схеме Причина → Механизм → Фикс.',
   'Заполни ascendPrescription ровно 4 безопасными бытовыми протоколами со сроками (timeframe):',
-  '1) 24–72 часа — сгон отёчности (продукты богатые калием вроде шпината/авокадо/банана без высокодозированных добавок, вода, меньше натрия вечером)',
-  '2) 2–6 недель — осанка и линия челюсти (Chin Tucks, расслабление ГКСМ, спокойная позиция языка на нёбе)',
-  '3) 1–4 недели — кожа и груминг (мягкое очищение, увлажнение, SPF, сон 7.5–8.5 ч)',
+  '1) 0–72 часа — De-Bloat и лимфодренаж (продукты богатые калием вроде шпината/авокадо/банана без высокодозированных БАДов, вода, меньше натрия вечером, контраст, сон)',
+  '2) 2–6 недель — Осанка FHP, шея и жевательный баланс (Chin Tucks, расслабление ГКСМ, контроль зажима челюсти по blendshapes, спокойная позиция языка на нёбе)',
+  '3) 1–4 недели — Кожа и уход (мягкое очищение, увлажнение, SPF, сон 7.5–8.5 ч)',
   '4) Повторный замер — калибровка света, дистанции 1.5 м и угла камеры.',
+  'Заполни groomingAdvice (hairstyle, beard, eyebrows) строго под 3D-форму лица (FWHR, трети, соотношение челюсть/скулы).',
 ].join('\n');
 
 /**
@@ -150,7 +195,6 @@ export function repairAndParseJson(raw: string): { ok: true; value: unknown; rep
     return { ok: false, error: 'Пустой ответ модели.' };
   }
 
-  // Direct fast path
   try {
     return { ok: true, value: JSON.parse(trimmed) as unknown, repaired: false };
   } catch {
@@ -171,13 +215,11 @@ export function repairAndParseJson(raw: string): { ok: true; value: unknown; rep
     candidate = candidate.slice(0, lastBrace + 1);
   }
 
-  // Remove trailing commas before } or ]
   candidate = candidate.replace(/,\s*([}\]])/g, '$1');
 
   try {
     return { ok: true, value: JSON.parse(candidate) as unknown, repaired: true };
   } catch {
-    // Attempt closing unclosed string / brackets for mildly truncated streams
     let fixed = candidate;
     let inString = false;
     let escaped = false;
