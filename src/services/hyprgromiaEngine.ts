@@ -7,17 +7,15 @@
 
 import type { CSSProperties } from 'react';
 import { LM, type Biometrics3D, type Point3D } from './faceBiometrics3D';
+import {
+  computeStrictCompositeScore,
+  deriveStrictTierId,
+  type StrictTierId,
+} from './strictCalibration';
 
 export const HYPRGROMIA_CHART_URL = '/assets/hyprgromia-chart.jpg';
 
-export type HyprgromiaTierId =
-  | 'sub3'
-  | 'sub5'
-  | 'ltn'
-  | 'mtn'
-  | 'htn'
-  | 'chad'
-  | 'true_adam';
+export type HyprgromiaTierId = StrictTierId;
 
 export interface HyprgromiaTierMeta {
   id: HyprgromiaTierId;
@@ -27,100 +25,109 @@ export interface HyprgromiaTierMeta {
   /** Row & col on the 3×3 chart grid (3 + 3 + 1 centered) */
   row: 0 | 1 | 2;
   col: 0 | 1 | 2;
-  /** Ideal composite index center (0..100) used for Gaussian match distribution */
+  /** Unified strict 1.0–10.0 scale center used for Gaussian affinity blend */
   centerIndex: number;
-  /** Minimum index boundary where this tier begins */
+  /** Unified strict 1.0–10.0 lower boundary */
   minIndex: number;
+  /** Unified strict 1.0–10.0 upper boundary */
+  maxIndex: number;
   /** Accent color calibrated for the Obsidian AR HUD */
   accentHex: string;
-  /** Light description shown on inspect / snapshot */
+  /** Honest description shown on inspect / snapshot */
   summaryRu: string;
 }
 
 export const HYPRGROMIA_TIERS: readonly HyprgromiaTierMeta[] = [
   {
     id: 'sub3',
-    code: 'sub 3',
-    labelRu: 'Уровень старта',
-    shortLabelRu: 'Старт',
+    code: 'Sub 3',
+    labelRu: 'Критически низкий',
+    shortLabelRu: 'Sub 3',
     row: 0,
     col: 0,
-    centerIndex: 24,
-    minIndex: 0,
-    accentHex: '#94A3B8',
-    summaryRu: 'Базовая отправная точка. Лёгкая асимметрия, мягкая линия овала или неудачный ракурс.',
+    centerIndex: 2.2,
+    minIndex: 1.0,
+    maxIndex: 2.9,
+    accentHex: '#F43F5E',
+    summaryRu: 'Серьёзные дефициты по нескольким ключевым зонам (кожа, орбиты, каркас челюсти или сильная асимметрия).',
   },
   {
     id: 'sub5',
-    code: 'sub 5',
-    labelRu: 'Базовый порог',
-    shortLabelRu: 'Порог',
+    code: 'Sub 5',
+    labelRu: 'Ниже базового',
+    shortLabelRu: 'Sub 5',
     row: 0,
     col: 1,
-    centerIndex: 38,
-    minIndex: 31,
-    accentHex: '#A78BFA',
-    summaryRu: 'Есть задел по симметрии и пропорциям, но свет, отёчность или осанка слегка смазывают линии.',
+    centerIndex: 3.5,
+    minIndex: 3.0,
+    maxIndex: 3.9,
+    accentHex: '#FB7185',
+    summaryRu: 'Явные слабые звенья тянут общий балл вниз. Требуется системная работа с кожей, веками, весом и осанкой.',
   },
   {
     id: 'ltn',
     code: 'LTN',
     labelRu: 'Ниже среднего',
-    shortLabelRu: 'Ниже ср.',
+    shortLabelRu: 'LTN',
     row: 0,
     col: 2,
-    centerIndex: 50,
-    minIndex: 44,
-    accentHex: '#FBBF24',
-    summaryRu: 'Ровный естественный баланс. Пара привычек по сну, воде и посадке шеи быстро выведут выше.',
+    centerIndex: 4.35,
+    minIndex: 4.0,
+    maxIndex: 4.7,
+    accentHex: '#F59E0B',
+    summaryRu: 'Заметно ниже 50-го перцентиля: геометрия не сходится по углу челюсти, средней трети или тону кожи.',
   },
   {
     id: 'mtn',
     code: 'MTN',
-    labelRu: 'Золотая середина',
-    shortLabelRu: 'Середина',
+    labelRu: 'Середина (50-й %)',
+    shortLabelRu: 'MTN',
     row: 1,
     col: 0,
-    centerIndex: 62,
-    minIndex: 56,
+    centerIndex: 5.1,
+    minIndex: 4.8,
+    maxIndex: 5.4,
     accentHex: '#38BDF8',
-    summaryRu: 'Уверенные гармоничные пропорции, спокойная ось лица и опрятная геометрия средней трети.',
+    summaryRu: 'Среднестатистическая норма без грубых провалов и без выраженного костного преимущества.',
   },
   {
     id: 'htn',
     code: 'HTN',
     labelRu: 'Выше среднего',
-    shortLabelRu: 'Выше ср.',
+    shortLabelRu: 'HTN',
     row: 1,
     col: 1,
-    centerIndex: 74,
-    minIndex: 68,
+    centerIndex: 5.95,
+    minIndex: 5.5,
+    maxIndex: 6.4,
     accentHex: '#34D399',
-    summaryRu: 'Выразительные скулы, чёткий контур челюсти и собранная симметрия заметно выше нормы.',
+    summaryRu: 'Чистый костный каркас, сбалансированные трети и отсутствие критических слабых зон.',
   },
   {
     id: 'chad',
     code: 'Chad',
     labelRu: 'Топ-типаж',
-    shortLabelRu: 'Топ',
+    shortLabelRu: 'Chad',
     row: 1,
     col: 2,
-    centerIndex: 85,
-    minIndex: 79,
+    centerIndex: 7.1,
+    minIndex: 6.5,
+    maxIndex: 7.9,
     accentHex: '#10B981',
-    summaryRu: 'Резкая линия челюсти, сильный fWHR, положительный наклон глаз и отличная фронтальная ось.',
+    summaryRu: 'Высокая гармония костной структуры, чёткая нижняя челюсть, сильная орбитальная зона и кожа.',
   },
   {
     id: 'true_adam',
     code: 'True Adam',
-    labelRu: 'Легендарный абсолют',
+    labelRu: 'Эталон',
     shortLabelRu: 'Абсолют',
     row: 2,
     col: 1,
-    centerIndex: 95,
-    minIndex: 90,
+    centerIndex: 8.9,
+    minIndex: 8.0,
+    maxIndex: 10.0,
     accentHex: '#FDE047',
-    summaryRu: 'Максимальное совпадение всех 478 точек с классическим геометрическим эталоном.',
+    summaryRu: 'Исключительное совпадение всех ключевых антропометрических и визуальных критериев.',
   },
 ] as const;
 
@@ -133,37 +140,44 @@ export interface HyprgromiaRawMetrics {
   symmetryPct: number;
   fwhr: number;
   canthalTiltDeg: number;
-  canthalLabelRu: 'Позитивный' | 'Нейтральный' | 'Негативный';
+  canthalValid: boolean;
+  canthalInvalidReason: string;
+  canthalLabelRu: 'Позитивный' | 'Нейтральный' | 'Негативный' | 'Недействителен';
   eyeSpacingRatio: number; // ideal ~ 1.0 (intercanthal / eye width)
   eyeSpacingLabelRu: string;
   jawToZygomaRatio: number;
   gonialAngleDeg: number;
   chinProjectionRatio: number;
   chinBalancePct: number;
-  jawlineScore: number; // 1..10
+  jawlineScore: number; // 1..10 (no artificial floor)
+  orbitalScore: number; // 1..10 (includes pixel under-eye drop + scleral show when available)
+  dermalScore: number; // 1..10 (real pixel skin sampling when available)
+  dermalIssuesRu: string;
+  orbitalIssuesRu: string;
   thirdsUpperPct: number;
   thirdsMiddlePct: number;
   thirdsLowerPct: number;
   thirdsBalancePct: number; // 0..100
   freshnessScore: number; // 0..100 visual/de-bloat proxy
   lightingScore: number;
+  eyeSquint: number;
   faceScale: number;
   yawDeg: number;
   pitchDeg: number;
   rollDeg: number;
   poseOk: boolean;
   poseHintRu: string;
-  rawIndex: number; // 0..100
+  rawIndex: number; // unified strict 1.0..10.0
 }
 
 export interface HyprgromiaMatchResult {
   metrics: HyprgromiaRawMetrics;
-  overallIndex: number; // EMA-smoothed 0..100
+  overallIndex: number; // EMA-smoothed unified strict 1.0..10.0
   bestTier: HyprgromiaTierMeta;
   bestPct: number;
   nextTier: HyprgromiaTierMeta | null;
   progressToNextPct: number;
-  pointsToNext: number;
+  pointsToNext: number; // delta on 1.0..10.0 scale (e.g. 0.4)
   distribution: HyprgromiaTierScore[]; // sorted descending by pct, sums to 100
   byId: Record<HyprgromiaTierId, number>;
   commentsRu: string[];
@@ -294,7 +308,8 @@ export function sliceHyprgromiaChart(url = HYPRGROMIA_CHART_URL): Promise<Hyprgr
 }
 
 /**
- * Computes raw geometric metrics and archetype index from 478 MediaPipe landmarks.
+ * Computes raw strict geometric & pixel-sampled metrics on the unified 1.0–10.0 scale.
+ * Zero artificial score floors; squint/pitch/yaw locks canthal tilt and triggers penalties.
  */
 export function computeHyprgromiaMetrics(
   landmarks: readonly Point3D[],
@@ -311,93 +326,151 @@ export function computeHyprgromiaMetrics(
   const mouthL = landmarks[LM.MOUTH_L];
   const mouthR = landmarks[LM.MOUTH_R];
 
-  // Pose readiness check (frontal needed for honest geometric match)
+  const eyeSquint = bio.blendshapesTension.eyeSquint;
+  const squintDetected = Boolean(bio.squintDetected) || eyeSquint > 0.22;
+  const canthalValid =
+    bio.canthalValid !== false
+    && !squintDetected
+    && Math.abs(bio.pose.pitchDeg) <= 6
+    && Math.abs(bio.pose.yawDeg) <= 8;
+  const canthalInvalidReason = canthalValid
+    ? ''
+    : bio.canthalInvalidReason
+      || (squintDetected
+        ? `Кантус недействителен: прищур (${Math.round(eyeSquint * 100)}%)`
+        : `Кантус недействителен: наклон/поворот (pitch ${bio.pose.pitchDeg}°, yaw ${bio.pose.yawDeg}°)`);
+
+  // Strict pose readiness check (refuses distorted close-ups, tilts, squint, dim light)
   let poseOk = true;
   let poseHintRu = '';
-  if (bio.faceScale > 0.78) {
+  if (bio.faceScale > 0.62) {
     poseOk = false;
-    poseHintRu = 'Отодвиньтесь немного дальше — широкий угол искажает пропорции';
-  } else if (bio.faceScale < 0.24) {
+    poseHintRu = `Слишком близко (масштаб ${bio.faceScale.toFixed(2)} > 0.62) — отодвиньтесь на 60–90 см`;
+  } else if (bio.faceScale < 0.28) {
     poseOk = false;
-    poseHintRu = 'Подойдите ближе к камере для точного матча по 478 точкам';
-  } else if (Math.abs(bio.pose.yawDeg) > 15 || Math.abs(bio.pose.pitchDeg) > 16 || Math.abs(bio.pose.rollDeg) > 11) {
+    poseHintRu = 'Подойдите ближе к камере для точного замера по 478 точкам';
+  } else if (squintDetected) {
     poseOk = false;
-    poseHintRu = 'Смотрите прямо в камеру для точного матча';
-  } else if (bio.lightingScore < 35) {
+    poseHintRu = `Прищур обнаружен (${Math.round(eyeSquint * 100)}%) — расслабьте глаза, кантус заблокирован`;
+  } else if (Math.abs(bio.pose.yawDeg) > 8 || Math.abs(bio.pose.pitchDeg) > 6 || Math.abs(bio.pose.rollDeg) > 6) {
     poseOk = false;
-    poseHintRu = 'Добавьте фронтальный свет, чтобы линии считывались чётче';
+    poseHintRu = `Выровняйте голову (yaw ${bio.pose.yawDeg}°, pitch ${bio.pose.pitchDeg}°, roll ${bio.pose.rollDeg}°)`;
+  } else if (bio.lightingScore < 48) {
+    poseOk = false;
+    poseHintRu = `Слабый свет (${bio.lightingScore}%) — повернитесь к источнику света`;
   }
 
-  // Canthal tilt average
+  // Canthal tilt average (locked to neutral/invalid when squinting or tilted)
   const canthalTiltDeg = round((bio.canthalTiltLeftDeg + bio.canthalTiltRightDeg) / 2, 1);
-  const canthalLabelRu: 'Позитивный' | 'Нейтральный' | 'Негативный' =
-    canthalTiltDeg >= 2.0 ? 'Позитивный' : canthalTiltDeg <= -1.2 ? 'Негативный' : 'Нейтральный';
+  const canthalLabelRu: 'Позитивный' | 'Нейтральный' | 'Негативный' | 'Недействителен' = !canthalValid
+    ? 'Недействителен'
+    : canthalTiltDeg >= 2.5
+      ? 'Позитивный'
+      : canthalTiltDeg <= -0.8
+        ? 'Негативный'
+        : 'Нейтральный';
 
   // Eye spacing ratio (intercanthal / average eye width, ideal ~1.0)
   const leftEyeW = Math.max(1e-4, dist2(exL, enL));
   const rightEyeW = Math.max(1e-4, dist2(enR, exR));
   const avgEyeW = (leftEyeW + rightEyeW) / 2;
   const intercanthal = dist2(enL, enR);
-  const eyeSpacingRatio = round(clamp(intercanthal / avgEyeW, 0.7, 1.5), 2);
+  const eyeSpacingRatio = round(clamp(intercanthal / avgEyeW, 0.65, 1.6), 2);
   const eyeSpacingLabelRu =
-    eyeSpacingRatio < 0.92 ? 'Близкая посадка' : eyeSpacingRatio > 1.16 ? 'Широкая посадка' : 'Гармоничная';
+    eyeSpacingRatio < 0.9 ? 'Близкая посадка' : eyeSpacingRatio > 1.15 ? 'Широкая посадка' : 'Норма';
 
-  // Facial thirds balance (ideal 33 / 33 / 33)
+  // Facial thirds balance (ideal 33 / 33 / 33) — elongated midface >39% penalized hard
   const { upperPct, middlePct, lowerPct } = bio.facialThirds;
   const thirdsDev =
     Math.abs(upperPct - 33.3) + Math.abs(middlePct - 33.3) + Math.abs(lowerPct - 33.3);
-  const thirdsBalancePct = Math.round(clamp(100 - thirdsDev * 2.4, 20, 99));
+  const thirdsBalancePct = Math.round(clamp(100 - thirdsDev * 3.1, 10, 99));
+  const thirdsScore = round(clamp(1.0 + (thirdsBalancePct / 100) * 6.8, 1.0, 7.8), 1);
+  const midfacePenalty = middlePct > 39 ? clamp((middlePct - 39) * 0.22, 0, 1.0) : 0;
 
-  // Chin midline balance
+  // Chin midline balance (no artificial 40% floor)
   const jawMidX = (goL.x + goR.x) / 2;
   const jawSpan = Math.max(1e-4, Math.abs(goR.x - goL.x));
   const chinOffset = Math.abs(pog.x - (jawMidX * 0.6 + nose.x * 0.4)) / jawSpan;
   const mouthTilt = Math.abs(mouthL.y - mouthR.y) / jawSpan;
-  const chinBalancePct = Math.round(clamp(100 - (chinOffset * 180 + mouthTilt * 90), 40, 99));
+  const chinBalancePct = Math.round(clamp(100 - (chinOffset * 230 + mouthTilt * 115), 10, 99));
 
-  // Jawline & gonial angle score (1..10)
-  const gonialAngleDeg = round(bio.gonialAngleProfileDeg ?? 126, 1);
-  // Ideal front-estimated gonial proxy ~118–130°, ideal Go/Zy ~0.76–0.90
-  const jawRatioScore = clamp(1 - Math.abs(bio.jawToZygomaRatio - 0.83) / 0.24, 0, 1);
-  const gonialScore = clamp(1 - Math.abs(gonialAngleDeg - 122) / 28, 0, 1);
-  const chinProjScore = clamp(1 - Math.abs(bio.chinProjectionRatio - 0.58) / 0.48, 0, 1);
-  const jawlineScore = round(clamp(2.8 + (jawRatioScore * 0.45 + gonialScore * 0.3 + chinProjScore * 0.25) * 7.2, 1, 10), 1);
+  // Jawline & gonial angle score (1.0..10.0 — zero +2.8 baseline gift!)
+  const gonialAngleDeg = round(bio.gonialAngleProfileDeg ?? 132, 1);
+  const jawRatioNorm = clamp(1 - Math.abs(bio.jawToZygomaRatio - 0.84) / 0.25, 0, 1);
+  const gonialNorm = clamp(1 - Math.abs(gonialAngleDeg - 121) / 28, 0, 1);
+  const chinProjNorm = clamp(1 - Math.abs(bio.chinProjectionRatio - 0.62) / 0.50, 0, 1);
+  const jawGeoRaw = jawRatioNorm * 0.44 + gonialNorm * 0.30 + chinProjNorm * 0.26;
+  const jawlineScore = round(clamp(1.0 + jawGeoRaw * 7.6, 1.0, 8.6), 1);
 
-  // Freshness / tone proxy (cheek fullness / tension / lighting balance)
-  const bloatScore = clamp(1 - Math.max(0, bio.cheekWidthRatio - 0.72) / 0.26, 0, 1);
+  // Symmetry score (1.0..8.5: typical good alignment ~93% sits near 5.5, NOT 9.0)
+  const symNorm = clamp((bio.symmetryPct - 62) / 37.2, 0, 1);
+  const symmetryScore = round(clamp(1.0 + Math.pow(symNorm, 1.35) * 6.8, 1.0, 7.8), 1);
+  const asymmetryPenalty = bio.symmetryPct < 74 ? clamp((74 - bio.symmetryPct) * 0.045, 0, 1.0) : 0;
+
+  // fWHR score (1.0..8.4, ideal ~1.88..2.05)
+  const fwhrNorm = clamp(1 - Math.abs(bio.fwhr - 1.95) / 0.55, 0, 1);
+  const fwhrScore = round(clamp(1.0 + fwhrNorm * 7.2, 1.0, 8.2), 1);
+
+  // Orbital score: combines geometric canthal/spacing with real pixel under-eye hollows/scleral show
+  const canthalGeoNorm = canthalValid
+    ? clamp((canthalTiltDeg + 5.0) / 10.5, 0, 1)
+    : clamp(0.32 - (squintDetected ? 0.16 : 0.08), 0.05, 0.38);
+  const spacingNorm = clamp(1 - Math.abs(eyeSpacingRatio - 1.02) / 0.36, 0, 1);
+  const orbitalGeoScore = 1.0 + (canthalGeoNorm * 0.68 + spacingNorm * 0.32) * 7.8;
+  const orbitalScore = round(
+    bio.orbitalPixelScore !== undefined
+      ? clamp(orbitalGeoScore * 0.45 + bio.orbitalPixelScore * 0.55, 1.0, 9.0)
+      : clamp(orbitalGeoScore, 1.0, 9.0),
+    1,
+  );
+  const orbitalIssuesRu = bio.orbitalIssuesRu || (canthalValid ? '' : canthalInvalidReason);
+
+  // Freshness / de-bloat proxy (no artificial 28 floor, no "good lighting" gift; absence of bloat is baseline, max 7.4)
+  const bloatNorm = clamp(1 - Math.max(0, bio.cheekWidthRatio - 0.69) / 0.25, 0, 1);
   const tensionSum =
-    bio.blendshapesTension.browFurrow +
-    bio.blendshapesTension.eyeSquint +
-    bio.blendshapesTension.jawClench * 0.5;
-  const calmScore = clamp(1 - tensionSum / 2.0, 0, 1);
-  const lightNorm = clamp(bio.lightingScore / 100, 0.25, 1);
-  const freshnessScore = Math.round(clamp((bloatScore * 0.48 + calmScore * 0.24 + lightNorm * 0.28) * 100, 28, 98));
+    bio.blendshapesTension.browFurrow
+    + eyeSquint * 1.4
+    + bio.blendshapesTension.jawClench * 0.8;
+  const calmNorm = clamp(1 - tensionSum / 1.8, 0, 1);
+  const freshnessScore = Math.round(clamp((bloatNorm * 0.7 + calmNorm * 0.3) * 100, 5, 96));
+  const debloatScore = round(clamp(1.0 + (freshnessScore / 100) * 6.4, 1.0, 7.4), 1);
 
-  // Individual normalized sub-scores (0..1)
-  const symNorm = clamp((bio.symmetryPct - 62) / 36, 0, 1);
-  const fwhrNorm = clamp(1 - Math.abs(bio.fwhr - 1.93) / 0.58, 0, 1);
-  const canthalNorm = clamp((canthalTiltDeg + 3.5) / 10.5, 0, 1);
-  const spacingNorm = clamp(1 - Math.abs(eyeSpacingRatio - 1.03) / 0.36, 0, 1);
-  const thirdsNorm = thirdsBalancePct / 100;
-  const jawNorm = (jawlineScore - 1) / 9;
-  const freshNorm = freshnessScore / 100;
+  // Dermal score: real pixel skin analysis when present, otherwise cautious lighting-neutral estimate
+  const dermalScore = round(
+    bio.dermalPixelScore !== undefined
+      ? clamp(bio.dermalPixelScore, 1.0, 9.2)
+      : clamp(4.8 - (bio.lightingScore < 48 ? 0.6 : 0), 1.0, 7.0),
+    1,
+  );
+  const dermalIssuesRu = bio.dermalIssuesRu || (bio.dermalPixelScore === undefined ? 'нет пиксель-оценки' : '');
 
-  // Weighted composite (calibrated to produce a lively, realistic spread across MTN–Chad, with sub3–sub5 and true_adam reachable!)
-  const rawScore01 =
-    symNorm * 0.22 +
-    jawNorm * 0.23 +
-    fwhrNorm * 0.16 +
-    canthalNorm * 0.14 +
-    thirdsNorm * 0.11 +
-    spacingNorm * 0.06 +
-    freshNorm * 0.08;
+  // Squint fraud penalty directly cuts total score if user tries to game canthal tilt
+  const squintPenalty = squintDetected ? round(clamp((eyeSquint - 0.22) * 2.2 + 0.55, 0.55, 1.4), 2) : 0;
 
-  const rawIndex = round(clamp(16 + rawScore01 * 82, 12, 99), 1);
+  // Strict Harmonic + Bottleneck composite directly on unified 1.0..10.0 scale
+  const rawIndex = computeStrictCompositeScore(
+    [
+      { id: 'jawline', score: jawlineScore, weight: 0.22, core: true },
+      { id: 'orbital', score: orbitalScore, weight: 0.20, core: true },
+      { id: 'dermal', score: dermalScore, weight: 0.16, core: true },
+      { id: 'symmetry', score: symmetryScore, weight: 0.14, core: true },
+      { id: 'fwhr', score: fwhrScore, weight: 0.10, core: true },
+      { id: 'thirds', score: thirdsScore, weight: 0.10, core: true },
+      { id: 'debloat', score: debloatScore, weight: 0.08, core: false },
+    ],
+    {
+      squintPenalty,
+      asymmetryPenalty,
+      midfacePenalty,
+    },
+  );
 
   return {
     symmetryPct: round(bio.symmetryPct, 1),
     fwhr: round(bio.fwhr, 2),
     canthalTiltDeg,
+    canthalValid,
+    canthalInvalidReason,
     canthalLabelRu,
     eyeSpacingRatio,
     eyeSpacingLabelRu,
@@ -406,12 +479,17 @@ export function computeHyprgromiaMetrics(
     chinProjectionRatio: round(bio.chinProjectionRatio, 2),
     chinBalancePct,
     jawlineScore,
+    orbitalScore,
+    dermalScore,
+    dermalIssuesRu,
+    orbitalIssuesRu,
     thirdsUpperPct: upperPct,
     thirdsMiddlePct: middlePct,
     thirdsLowerPct: lowerPct,
     thirdsBalancePct,
     freshnessScore,
     lightingScore: bio.lightingScore,
+    eyeSquint,
     faceScale: bio.faceScale,
     yawDeg: bio.pose.yawDeg,
     pitchDeg: bio.pose.pitchDeg,
@@ -422,21 +500,21 @@ export function computeHyprgromiaMetrics(
   };
 }
 
-function buildDistribution(index: number): {
+function buildDistribution(score: number): {
   distribution: HyprgromiaTierScore[];
   byId: Record<HyprgromiaTierId, number>;
 } {
-  // Gaussian affinity kernel around each archetype center (sigma = 8.6 gives clean top-2/3 blend)
-  const sigma = 8.6;
+  // Gaussian affinity around each strict 1.0–10.0 tier center (sigma = 0.65)
+  const sigma = 0.65;
   const rawWeights = HYPRGROMIA_TIERS.map((tier) => {
-    const d = index - tier.centerIndex;
+    const d = score - tier.centerIndex;
     return Math.exp(-(d * d) / (2 * sigma * sigma));
   });
   const total = rawWeights.reduce((acc, w) => acc + w, 0) || 1;
 
   const exact = rawWeights.map((w) => (w / total) * 100);
   const rounded = exact.map((x) => Math.floor(x));
-  let remainder = 100 - rounded.reduce((a, b) => a + b, 0);
+  const remainder = 100 - rounded.reduce((a, b) => a + b, 0);
   const orderByFrac = exact
     .map((val, idx) => ({ idx, frac: val - Math.floor(val) }))
     .sort((a, b) => b.frac - a.frac);
@@ -455,44 +533,57 @@ function buildDistribution(index: number): {
 }
 
 function buildCommentsRu(m: HyprgromiaRawMetrics): string[] {
+  const defects: string[] = [];
   const strengths: string[] = [];
-  const tweaks: string[] = [];
 
-  if (m.jawlineScore >= 7.6) strengths.push('чёткая линия челюсти');
-  else if (m.jawlineScore <= 5.4) tweaks.push('угол челюсти можно подчеркнуть ракурсом и осанкой');
-
-  if (m.canthalTiltDeg >= 2.2) strengths.push('хороший позитивный наклон глаз');
-  else if (m.canthalTiltDeg <= -1.0) tweaks.push('слегка опущенные внешние углы глаз');
-
-  if (m.symmetryPct >= 90) strengths.push('очень ровная симметрия осей');
-  else if (m.symmetryPct < 81) tweaks.push('небольшая асимметрия по осям');
-
-  if (m.fwhr >= 1.82 && m.fwhr <= 2.08) strengths.push(`сильный индекс fWHR (${m.fwhr.toFixed(2)})`);
-  else if (m.fwhr < 1.72) tweaks.push('вытянутый овал снижает fWHR');
-
-  if (m.thirdsBalancePct >= 86) strengths.push('сбалансированные трети лица');
-  else if (m.thirdsBalancePct < 70) tweaks.push('трети лица чуть смещены от 33/33/33');
-
-  if (m.freshnessScore < 66) tweaks.push('лёгкий отёк или нехватка света чуть сбавляют балл');
-  else if (m.freshnessScore >= 82) strengths.push('свежий тонус без лишнего отёка');
-
-  const lines: string[] = [];
-  if (strengths.length > 0 && tweaks.length > 0) {
-    lines.push(`${capitalize(strengths.slice(0, 2).join(', '))}, но ${tweaks[0]}.`);
-  } else if (strengths.length > 0) {
-    lines.push(`${capitalize(strengths.slice(0, 3).join(', '))} — отличная геометрия!`);
-  } else if (tweaks.length > 0) {
-    lines.push(`${capitalize(tweaks.slice(0, 2).join(' и '))}.`);
-  } else {
-    lines.push('Ровная база — держите голову прямо и следите за светом.');
+  if (!m.canthalValid) {
+    defects.push(m.canthalInvalidReason || 'кантус недействителен (прищур/наклон)');
+  } else if (m.canthalTiltDeg <= -0.8) {
+    defects.push(`негативный кантус (${m.canthalTiltDeg.toFixed(1)}°)`);
+  } else if (m.canthalTiltDeg >= 2.5) {
+    strengths.push('позитивный кантус');
   }
 
-  if (m.lightingScore < 48) {
-    lines.push('Подсветка спереди даст более точный и стабильный замер.');
-  } else if (m.jawlineScore >= 7.2 && m.symmetryPct >= 88) {
-    lines.push('Чуть опущенный подбородок и ровная шея добавляют рельеф кадру.');
-  } else if (m.freshnessScore < 68) {
-    lines.push('Стакан воды и прохладное умывание быстро подтянут индекс свежести.');
+  if (m.dermalScore < 3.5) {
+    defects.push(`слабая кожа ${m.dermalScore.toFixed(1)}/10${m.dermalIssuesRu ? ` (${m.dermalIssuesRu})` : ''}`);
+  } else if (m.dermalScore >= 6.8) {
+    strengths.push(`чистый тон кожи (${m.dermalScore.toFixed(1)})`);
+  }
+
+  if (m.orbitalScore < 3.5) {
+    defects.push(`провал по орбитам ${m.orbitalScore.toFixed(1)}/10${m.orbitalIssuesRu ? ` (${m.orbitalIssuesRu})` : ''}`);
+  } else if (m.orbitalScore >= 6.5) {
+    strengths.push('сильная орбитальная зона');
+  }
+
+  if (m.jawlineScore < 4.0) {
+    defects.push(`слабый контур челюсти (${m.jawlineScore.toFixed(1)}/10)`);
+  } else if (m.jawlineScore >= 6.8) {
+    strengths.push(`чёткая челюсть (${m.jawlineScore.toFixed(1)}/10)`);
+  }
+
+  if (m.symmetryPct < 78) defects.push(`выраженная асимметрия (${m.symmetryPct.toFixed(1)}%)`);
+  else if (m.symmetryPct >= 91) strengths.push('высокая симметрия осей');
+
+  if (m.thirdsMiddlePct > 39) defects.push(`удлинённая средняя треть (${m.thirdsMiddlePct}%)`);
+  else if (m.thirdsBalancePct >= 86) strengths.push('сбалансированные трети');
+
+  if (m.fwhr < 1.72) defects.push(`низкий fWHR (${m.fwhr.toFixed(2)})`);
+  else if (m.fwhr >= 1.88 && m.fwhr <= 2.08) strengths.push(`сильный fWHR (${m.fwhr.toFixed(2)})`);
+
+  const lines: string[] = [];
+  if (defects.length > 0) {
+    lines.push(`Лимитируют: ${defects.slice(0, 3).join('; ')}.`);
+  } else if (strengths.length > 0) {
+    lines.push(`${capitalize(strengths.slice(0, 3).join(', '))}.`);
+  } else {
+    lines.push('Средний профиль без явных костных акцентов.');
+  }
+
+  if (strengths.length > 0 && defects.length > 0) {
+    lines.push(`Плюс: ${strengths[0]}.`);
+  } else if (m.lightingScore < 48) {
+    lines.push(`Свет ${m.lightingScore}% (<48%) — кадр не эталонный.`);
   }
 
   return lines.slice(0, 2);
@@ -505,29 +596,26 @@ function capitalize(str: string): string {
 
 /**
  * Exponential Moving Average smoother (~1.2–1.5s settling window)
- * with tier hysteresis so live readouts never jitter or flicker between archetypes.
+ * mapped strictly to the unified 1.0–10.0 tier boundaries (no gifts to LTN/MTN).
  */
 export class HyprgromiaSmoother {
   private state: HyprgromiaRawMetrics | null = null;
   private smoothedIndex: number | null = null;
   private lastTsMs: number | null = null;
-  private activeTierId: HyprgromiaTierId | null = null;
 
   reset(): void {
     this.state = null;
     this.smoothedIndex = null;
     this.lastTsMs = null;
-    this.activeTierId = null;
   }
 
   update(raw: HyprgromiaRawMetrics, tsMs: number): HyprgromiaMatchResult {
     const dtSec = this.lastTsMs === null ? 0.033 : clamp((tsMs - this.lastTsMs) / 1000, 0.008, 0.25);
     this.lastTsMs = tsMs;
 
-    // If user stays off-angle, freeze score drift gently so turning sideways doesn't crash the rank
-    const tauMetrics = 0.55; // ~1.2-1.5s for ~90% settling
+    const tauMetrics = 0.55;
     const alphaMetrics = this.state === null ? 1 : 1 - Math.exp(-dtSec / tauMetrics);
-    const tauIndex = raw.poseOk ? 0.72 : 4.5;
+    const tauIndex = raw.poseOk ? 0.65 : 3.5;
     const alphaIndex = this.smoothedIndex === null ? 1 : 1 - Math.exp(-dtSec / tauIndex);
 
     const lerp = (prev: number, next: number, a: number) => prev + (next - prev) * a;
@@ -547,6 +635,8 @@ export class HyprgromiaSmoother {
         chinProjectionRatio: round(lerp(s.chinProjectionRatio, raw.chinProjectionRatio, alphaMetrics), 2),
         chinBalancePct: Math.round(lerp(s.chinBalancePct, raw.chinBalancePct, alphaMetrics)),
         jawlineScore: round(lerp(s.jawlineScore, raw.jawlineScore, alphaMetrics), 1),
+        orbitalScore: round(lerp(s.orbitalScore, raw.orbitalScore, alphaMetrics), 1),
+        dermalScore: round(lerp(s.dermalScore, raw.dermalScore, alphaMetrics), 1),
         thirdsUpperPct: Math.round(lerp(s.thirdsUpperPct, raw.thirdsUpperPct, alphaMetrics)),
         thirdsMiddlePct: Math.round(lerp(s.thirdsMiddlePct, raw.thirdsMiddlePct, alphaMetrics)),
         thirdsLowerPct: Math.round(lerp(s.thirdsLowerPct, raw.thirdsLowerPct, alphaMetrics)),
@@ -554,10 +644,11 @@ export class HyprgromiaSmoother {
         freshnessScore: Math.round(lerp(s.freshnessScore, raw.freshnessScore, alphaMetrics)),
       };
       this.state.thirdsLowerPct = Math.max(0, 100 - this.state.thirdsUpperPct - this.state.thirdsMiddlePct);
-      this.state.canthalLabelRu =
-        this.state.canthalTiltDeg >= 2.0
+      this.state.canthalLabelRu = !this.state.canthalValid
+        ? 'Недействителен'
+        : this.state.canthalTiltDeg >= 2.5
           ? 'Позитивный'
-          : this.state.canthalTiltDeg <= -1.2
+          : this.state.canthalTiltDeg <= -0.8
             ? 'Негативный'
             : 'Нейтральный';
     }
@@ -567,7 +658,7 @@ export class HyprgromiaSmoother {
         ? raw.rawIndex
         : round(lerp(this.smoothedIndex, raw.rawIndex, alphaIndex), 1);
 
-    return this.buildResult(this.state, this.smoothedIndex);
+    return this.buildResult(this.state, clamp(this.smoothedIndex, 1.0, 10.0));
   }
 
   /** Instant evaluation for a static saved photo (no lag). */
@@ -575,42 +666,34 @@ export class HyprgromiaSmoother {
     this.state = { ...raw };
     this.smoothedIndex = raw.rawIndex;
     this.lastTsMs = null;
-    this.activeTierId = null;
-    return this.buildResult(this.state, raw.rawIndex);
+    return this.buildResult(this.state, clamp(raw.rawIndex, 1.0, 10.0));
   }
 
   private buildResult(metrics: HyprgromiaRawMetrics, overallIndex: number): HyprgromiaMatchResult {
-    const { distribution, byId } = buildDistribution(overallIndex);
-    let best = distribution[0];
+    const score = round(clamp(overallIndex, 1.0, 10.0), 1);
+    const { distribution, byId } = buildDistribution(score);
 
-    // Subtle hysteresis (3% margin) prevents twitching between neighboring ranks
-    if (this.activeTierId && best.tier.id !== this.activeTierId) {
-      const prevPct = byId[this.activeTierId] ?? 0;
-      if (best.pct - prevPct < 3) {
-        const prevMeta = HYPRGROMIA_TIERS.find((t) => t.id === this.activeTierId);
-        if (prevMeta) {
-          best = { tier: prevMeta, pct: prevPct };
-        }
-      }
-    }
-    this.activeTierId = best.tier.id;
+    // Strictly enforce the unified 7-tier boundary (no rounding gifts up to LTN/MTN!)
+    const strictTierId = deriveStrictTierId(score);
+    const bestTier = HYPRGROMIA_TIERS.find((t) => t.id === strictTierId) ?? HYPRGROMIA_TIERS[0];
+    const bestPct = byId[bestTier.id] ?? 0;
 
-    const currentIdx = HYPRGROMIA_TIERS.findIndex((t) => t.id === best.tier.id);
+    const currentIdx = HYPRGROMIA_TIERS.findIndex((t) => t.id === bestTier.id);
     const nextTier = currentIdx < HYPRGROMIA_TIERS.length - 1 ? HYPRGROMIA_TIERS[currentIdx + 1] : null;
     let progressToNextPct = 100;
     let pointsToNext = 0;
 
     if (nextTier) {
-      const span = Math.max(1, nextTier.centerIndex - best.tier.centerIndex);
-      progressToNextPct = Math.round(clamp(((overallIndex - best.tier.centerIndex) / span) * 100, 5, 99));
-      pointsToNext = Math.max(0, Math.round(nextTier.centerIndex - overallIndex));
+      const span = Math.max(0.1, nextTier.minIndex - bestTier.minIndex);
+      progressToNextPct = Math.round(clamp(((score - bestTier.minIndex) / span) * 100, 0, 99));
+      pointsToNext = round(Math.max(0, nextTier.minIndex - score), 1);
     }
 
     return {
       metrics,
-      overallIndex,
-      bestTier: best.tier,
-      bestPct: best.pct,
+      overallIndex: score,
+      bestTier,
+      bestPct,
       nextTier,
       progressToNextPct,
       pointsToNext,

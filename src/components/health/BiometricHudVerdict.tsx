@@ -23,6 +23,7 @@ import {
   Waves,
 } from 'lucide-react';
 import { deriveTier, getNormalizedMetrics } from '../../services/geminiHealthService';
+import { enforceStrictPotential } from '../../services/strictCalibration';
 import { AscendBlueprintView } from './AscendBlueprintView';
 import type {
   AscendProtocolStep,
@@ -130,11 +131,15 @@ function BiometricRadarSvg({
   const potentialPoints = metrics
     .map((m, i) => {
       const boost =
-        m.id === 'debloat' || m.id === 'posture' || m.id === 'neck_cervical'
-          ? 1.8
-          : m.id === 'jawline' || m.id === 'jawline_ramus'
-            ? 1.4
-            : 0.9;
+        m.id === 'debloat'
+          ? m.score < 4.0 ? 0.9 : 0.65
+          : m.id === 'posture' || m.id === 'neck_cervical'
+            ? 0.6
+            : m.id === 'skin' || m.id === 'dermal_matrix'
+              ? 0.55
+              : m.id === 'jawline' || m.id === 'jawline_ramus'
+                ? 0.3
+                : 0.25;
       const target = Math.min(10, m.score + boost);
       const p = pointAt(i, Math.max(0.12, target / 10));
       return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
@@ -270,9 +275,10 @@ export function BiometricHudVerdict({
   const metrics = getNormalizedMetrics(audit);
   const [selectedMetricId, setSelectedMetricId] = useState<BiometricMetricId | null>(null);
 
-  const currentTier = audit.tier ?? deriveTier(audit.overallScore);
-  const potentialScore = audit.potentialScore ?? Math.min(10, Math.round((audit.overallScore + 1.4) * 10) / 10);
-  const potentialTier = audit.potentialTier ?? `${deriveTier(potentialScore)}+`;
+  const currentTier = deriveTier(audit.overallScore);
+  const debloatScore = metrics.find((m) => m.id === 'debloat')?.score;
+  const potentialScore = enforceStrictPotential(audit.overallScore, audit.potentialScore, debloatScore);
+  const potentialTier = deriveTier(potentialScore);
   const deltaPts = Math.max(0, Math.round((potentialScore - audit.overallScore) * 10) / 10);
   const warningText = audit.focalLengthWarning || audit.photoLimitNote;
 

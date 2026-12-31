@@ -90,7 +90,17 @@ export type BiometricMetricId =
   | 'dermal_matrix';
 
 export type BiometricMetricStatus = 'good' | 'warning' | 'danger';
-export type AestheticTier = 'Sub-5' | 'LTN' | 'MTN' | 'HTN' | 'Chadlite' | 'Chad / Ascended' | 'Chad';
+export type AestheticTier =
+  | 'Sub 3'
+  | 'Sub 5'
+  | 'LTN'
+  | 'MTN'
+  | 'HTN'
+  | 'Chad'
+  | 'True Adam'
+  | 'Sub-5'
+  | 'Chadlite'
+  | 'Chad / Ascended';
 
 export interface MorphologyBreakdown {
   facialThirds: string;

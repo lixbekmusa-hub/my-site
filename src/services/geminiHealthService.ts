@@ -1,5 +1,12 @@
 import type { FaceAngle } from '../components/health/healthPhotoDb';
 import { formatBiometrics3DSummary, type Biometrics3D } from './faceBiometrics3D';
+import {
+  capStrictConfidence,
+  deriveStrictTier,
+  enforceStrictPotential,
+  reconcileAiOverallScore,
+  strictStatusForScore,
+} from './strictCalibration';
 import type {
   AscendProtocolStep,
   BiometricMetricId,
@@ -164,20 +171,12 @@ function clampConfidence(value: unknown): number {
   return Math.max(0, Math.min(100, Math.round(num)));
 }
 
-function statusForScore(score: number, raw?: string): BiometricMetricStatus {
-  if (raw === 'good' || raw === 'warning' || raw === 'danger') return raw;
-  if (score >= 6.0) return 'good';
-  if (score >= 5.2) return 'warning';
-  return 'danger';
+function statusForScore(score: number): BiometricMetricStatus {
+  return strictStatusForScore(score);
 }
 
 export function deriveTier(score: number): string {
-  if (score < 4.5) return 'Sub-5';
-  if (score < 5.4) return 'LTN';
-  if (score < 6.3) return 'MTN';
-  if (score < 7.2) return 'HTN';
-  if (score < 8.3) return 'Chadlite';
-  return 'Chad / Ascended';
+  return deriveStrictTier(score);
 }
 
 function mapCategoryFromArea(area: string): FaceAuditPlanTask['category'] {
@@ -517,11 +516,6 @@ export async function runPhase1Audit(input: {
   );
 
   const raw = result.data;
-  const overallScore = clampScore(raw.currentScore ?? raw.overallScore);
-  const potentialScore = raw.potentialScore !== undefined
-    ? Math.max(overallScore, clampScore(raw.potentialScore))
-    : Math.min(10, Math.round((overallScore + 1.4) * 10) / 10);
-
   const parsedMetrics: BiometricMetricItem[] = [];
   if (Array.isArray(raw.metrics)) {
     for (const item of raw.metrics) {
@@ -533,7 +527,7 @@ export async function runPhase1Audit(input: {
         id,
         name: typeof item?.name === 'string' && item.name.trim() ? item.name.trim() : DEFAULT_METRIC_NAMES[id],
         score,
-        status: statusForScore(score, item?.status),
+        status: statusForScore(score),
         verdict: findings ?? (typeof item?.verdict === 'string' ? item.verdict.trim() : '—'),
         findings,
       });
@@ -541,7 +535,21 @@ export async function runPhase1Audit(input: {
   }
 
   const byId = new Map(parsedMetrics.map((m) => [m.id, m]));
-  const debloatScore = byId.get('debloat')?.score ?? overallScore;
+  const rawOverall = clampScore(raw.currentScore ?? raw.overallScore);
+  // Enforce bottleneck / harmonic penalty check so AI cannot hide failing skin/eyes/jaw behind soft average
+  const overallScore = reconcileAiOverallScore(rawOverall, parsedMetrics);
+  const debloatMetricScore = byId.get('debloat')?.score;
+  const potentialScore = enforceStrictPotential(
+    overallScore,
+    raw.potentialScore !== undefined ? clampScore(raw.potentialScore) : undefined,
+    debloatMetricScore,
+  );
+  const anglesCount = Math.max(
+    1,
+    input.anglesUsed?.length ?? input.images?.length ?? (input.profileImageBase64 ? 2 : 1),
+  );
+
+  const debloatScore = debloatMetricScore ?? overallScore;
   const jawlineScore = (byId.get('jawline_ramus') ?? byId.get('jawline'))?.score ?? overallScore;
   const postureScore = (byId.get('neck_cervical') ?? byId.get('posture'))?.score ?? overallScore;
   const skinScore = (byId.get('dermal_matrix') ?? byId.get('skin'))?.score ?? overallScore;
@@ -596,17 +604,9 @@ export async function runPhase1Audit(input: {
     symmetryScore,
     overallScore,
     potentialScore,
-    confidence: clampConfidence(raw.confidence),
-    tier:
-      typeof raw.currentTier === 'string' && raw.currentTier.trim()
-        ? raw.currentTier.trim()
-        : typeof raw.tier === 'string' && raw.tier.trim()
-          ? raw.tier.trim()
-          : deriveTier(overallScore),
-    potentialTier:
-      typeof raw.potentialTier === 'string' && raw.potentialTier.trim()
-        ? raw.potentialTier.trim()
-        : `${deriveTier(potentialScore)}+`,
+    confidence: capStrictConfidence(clampConfidence(raw.confidence), anglesCount, false),
+    tier: deriveTier(overallScore),
+    potentialTier: deriveTier(potentialScore),
     focalLengthWarning: focalLengthWarning || undefined,
     morphologyBreakdown,
     deficiencyZones: parsedZones.length > 0 ? parsedZones : undefined,
@@ -789,9 +789,9 @@ export function formatAuditMarkdown(audit: FaceAuditRecord): string {
   const angleLabel =
     audit.angle === 'left' ? 'Профиль слева' : audit.angle === 'right' ? 'Профиль справа' : 'Фас';
   const dateLabel = audit.analyzedAt.slice(0, 10);
-  const tier = audit.tier ?? deriveTier(audit.overallScore);
-  const potentialScore = audit.potentialScore ?? Math.min(10, Math.round((audit.overallScore + 1.4) * 10) / 10);
-  const potentialTier = audit.potentialTier ?? `${deriveTier(potentialScore)}+`;
+  const tier = deriveTier(audit.overallScore);
+  const potentialScore = enforceStrictPotential(audit.overallScore, audit.potentialScore);
+  const potentialTier = deriveTier(potentialScore);
   const metrics = getNormalizedMetrics(audit);
 
   const anglesText = audit.anglesUsed && audit.anglesUsed.length > 0
@@ -1045,7 +1045,7 @@ export async function runFaceCompareAudit(input: {
     model: result.model,
     verdict,
     headline: raw.headline?.trim() || 'Сверение ДО/ПОСЛЕ завершено.',
-    confidence: clampConfidence(raw.confidence),
+    confidence: capStrictConfidence(clampConfidence(raw.confidence), anglesCount, true),
     shootingConditions: {
       comparable: raw.shootingConditions?.comparable !== false,
       lightingDeltaNote: raw.shootingConditions?.lightingDeltaNote?.trim() || '—',

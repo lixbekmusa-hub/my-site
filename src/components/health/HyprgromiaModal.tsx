@@ -17,6 +17,7 @@ import {
   LandmarksOneEuroFilter,
   computeBiometrics3D,
   computeFrameLighting,
+  computePixelSkinAndOrbitalMetrics,
   computeProjectionTransform,
   createVideoFaceLandmarker,
   detectStaticFace3D,
@@ -25,6 +26,7 @@ import {
   type Biometrics3D,
   type FaceConnection,
   type OfficialFaceConnectors,
+  type PixelSkinAndOrbitalMetrics,
   type Point3D,
   type ProjectionTransform,
 } from '../../services/faceBiometrics3D';
@@ -391,10 +393,12 @@ function drawHyprgromiaOverlay(params: {
   const sign = m.canthalTiltDeg > 0 ? '+' : '';
   drawHudTag(
     ctx,
-    `Наклон глаз: ${sign}${m.canthalTiltDeg.toFixed(1)}° · ${m.canthalLabelRu}`,
+    m.canthalValid
+      ? `Наклон глаз: ${sign}${m.canthalTiltDeg.toFixed(1)}° · ${m.canthalLabelRu}`
+      : 'Кантус недействителен: прищур/наклон',
     faceLeftX - outerPad * 0.55,
     eyeRowY - 26,
-    '#38BDF8',
+    m.canthalValid ? '#38BDF8' : '#FB7185',
     'right',
     viewW,
     viewH,
@@ -526,6 +530,7 @@ export function HyprgromiaModal({
   const lastDetectTsRef = useRef(0);
   const lastUiPushTsRef = useRef(0);
   const lightingCacheRef = useRef({ lightingScore: 72, brightnessRaw: 128, contrastScore: 52, ts: 0 });
+  const pixelCacheRef = useRef<{ metrics: PixelSkinAndOrbitalMetrics | null; ts: number }>({ metrics: null, ts: 0 });
   const viewportSizeRef = useRef<{ w: number; h: number; dpr: number }>({ w: 1, h: 1, dpr: 1 });
   const landmarkFilterRef = useRef<LandmarksOneEuroFilter>(new LandmarksOneEuroFilter(1.6, 0.08, 1.0));
   const smootherRef = useRef<HyprgromiaSmoother>(new HyprgromiaSmoother());
@@ -694,8 +699,8 @@ export function HyprgromiaModal({
       setStatus('ready');
 
       const sampleCanvas = sampleCanvasRef.current ?? document.createElement('canvas');
-      sampleCanvas.width = 64;
-      sampleCanvas.height = 64;
+      sampleCanvas.width = 256;
+      sampleCanvas.height = 256;
       sampleCanvasRef.current = sampleCanvas;
 
       const loopFrame = (nowMs: number) => {
@@ -715,12 +720,11 @@ export function HyprgromiaModal({
             const detectTs = Math.max(lastDetectTsRef.current + 0.1, nowMs || performance.now());
             lastDetectTsRef.current = detectTs;
 
-            if (detectTs - lightingCacheRef.current.ts > 650) {
-              const sctx = sampleCanvas.getContext('2d');
-              if (sctx) {
-                sctx.drawImage(vid, 0, 0, 64, 64);
-                lightingCacheRef.current = { ...computeFrameLighting(sctx, 64, 64), ts: detectTs };
-              }
+            const needSample = detectTs - lightingCacheRef.current.ts > 600;
+            const sctx = needSample ? sampleCanvas.getContext('2d', { willReadFrequently: true }) : null;
+            if (sctx) {
+              sctx.drawImage(vid, 0, 0, 256, 256);
+              lightingCacheRef.current = { ...computeFrameLighting(sctx, 256, 256), ts: detectTs };
             }
 
             const result = lm.detectForVideo(vid, detectTs);
@@ -728,6 +732,12 @@ export function HyprgromiaModal({
 
             if (rawFace && rawFace.length >= 468) {
               const smoothed = landmarkFilterRef.current.filter(rawFace, detectTs);
+              if (sctx) {
+                pixelCacheRef.current = {
+                  metrics: computePixelSkinAndOrbitalMetrics(sctx, 256, 256, smoothed),
+                  ts: detectTs,
+                };
+              }
               const isMirrored = facingRef.current === 'user';
               const tx: ProjectionTransform = computeProjectionTransform({
                 videoW: vid.videoWidth,
@@ -749,6 +759,7 @@ export function HyprgromiaModal({
                 lightingCacheRef.current.contrastScore,
                 'front',
                 lightingCacheRef.current.brightnessRaw,
+                pixelCacheRef.current.metrics,
               );
               if (isMirrored) {
                 bio.pose.yawDeg = -bio.pose.yawDeg;
@@ -964,7 +975,7 @@ export function HyprgromiaModal({
     ctx.drawImage(overlay, 0, 0, out.width, out.height);
 
     // Subtle top stamp on saved snapshot
-    const label = `${activeMatch.bestTier.code} · ${activeMatch.bestTier.labelRu} (${activeMatch.bestPct}%) · Индекс ${Math.round(activeMatch.overallIndex)}/100`;
+    const label = `${activeMatch.bestTier.code} · ${activeMatch.bestTier.labelRu} (${activeMatch.bestPct}%) · Балл ${activeMatch.overallIndex.toFixed(1)}/10`;
     ctx.save();
     ctx.font = 'bold 14px ui-monospace, SFMono-Regular, Menlo, monospace';
     const bannerW = Math.min(out.width - 28, ctx.measureText(label).width + 28);
@@ -1038,8 +1049,8 @@ export function HyprgromiaModal({
                   )}
                 </h2>
                 {matchResult && (
-                  <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                    Индекс {Math.round(matchResult.overallIndex)}/100
+                  <span className="font-mono text-[11px] text-slate-300 tabular-nums">
+                    Балл {matchResult.overallIndex.toFixed(1)}/10
                   </span>
                 )}
               </div>
@@ -1057,7 +1068,7 @@ export function HyprgromiaModal({
                 </div>
                 <span className="font-mono text-[10.5px] text-slate-300 whitespace-nowrap tabular-nums">
                   {matchResult?.nextTier
-                    ? `До ${matchResult.nextTier.code}: +${matchResult.pointsToNext} б.`
+                    ? `До ${matchResult.nextTier.code}: +${matchResult.pointsToNext.toFixed(1)}`
                     : matchResult
                       ? 'Вершина шкалы'
                       : 'Ожидание 478 точек…'}
@@ -1306,27 +1317,27 @@ export function HyprgromiaModal({
             },
             {
               label: 'Наклон глаз',
-              value: m ? `${m.canthalTiltDeg > 0 ? '+' : ''}${m.canthalTiltDeg.toFixed(1)}°` : '—',
-              hint: m ? m.canthalLabelRu : 'Угол кантуса',
-              tone: m && m.canthalTiltDeg >= 2 ? 'text-sky-300' : 'text-slate-100',
+              value: m ? (m.canthalValid ? `${m.canthalTiltDeg > 0 ? '+' : ''}${m.canthalTiltDeg.toFixed(1)}°` : 'Блок') : '—',
+              hint: m ? (m.canthalValid ? `Орбиты ${m.orbitalScore.toFixed(1)}/10` : 'Прищур/наклон') : 'Угол кантуса',
+              tone: m && !m.canthalValid ? 'text-rose-400' : m && m.orbitalScore < 3.5 ? 'text-rose-300' : m && m.canthalTiltDeg >= 2.5 ? 'text-sky-300' : 'text-slate-100',
             },
             {
               label: 'Линия челюсти',
               value: m ? `${m.jawlineScore.toFixed(1)} / 10` : '—',
               hint: m ? `Угол ~${m.gonialAngleDeg.toFixed(0)}°` : 'Контур Go–Me',
-              tone: m && m.jawlineScore >= 7.5 ? 'text-emerald-300' : 'text-slate-100',
+              tone: m && m.jawlineScore < 3.5 ? 'text-rose-400' : m && m.jawlineScore >= 6.8 ? 'text-emerald-300' : 'text-slate-100',
             },
             {
               label: 'Трети лица',
               value: m ? `${m.thirdsUpperPct}/${m.thirdsMiddlePct}/${m.thirdsLowerPct}%` : '—',
-              hint: m ? `Баланс ${m.thirdsBalancePct}%` : 'Идеал ~33/33/33',
-              tone: m && m.thirdsBalancePct >= 84 ? 'text-emerald-300' : 'text-slate-100',
+              hint: m ? (m.thirdsMiddlePct > 39 ? 'Длинная ср. треть' : `Баланс ${m.thirdsBalancePct}%`) : 'Идеал ~33/33/33',
+              tone: m && m.thirdsMiddlePct > 39 ? 'text-rose-400' : m && m.thirdsBalancePct >= 86 ? 'text-emerald-300' : 'text-slate-100',
             },
             {
-              label: 'Свежесть / тонус',
-              value: m ? `${m.freshnessScore}%` : '—',
-              hint: m ? (m.freshnessScore >= 80 ? 'Минимум отёка' : 'Зависит от света') : 'Оценка области',
-              tone: m && m.freshnessScore >= 78 ? 'text-teal-300' : 'text-slate-100',
+              label: 'Кожа / тонус',
+              value: m ? `${m.dermalScore.toFixed(1)} / 10` : '—',
+              hint: m ? (m.dermalIssuesRu || `Тонус ${m.freshnessScore}%`) : 'Пиксель-анализ',
+              tone: m && m.dermalScore < 3.5 ? 'text-rose-400' : m && m.dermalScore >= 6.5 ? 'text-emerald-300' : 'text-amber-200',
             },
           ].map((metric) => (
             <div
@@ -1406,7 +1417,7 @@ export function HyprgromiaModal({
                   ({snapshot.result.bestTier.labelRu})
                 </h3>
                 <p className="font-mono text-[11px] text-slate-400">
-                  {snapshot.sourceLabel} · {snapshot.capturedAtLabel} · Индекс {Math.round(snapshot.result.overallIndex)}/100
+                  {snapshot.sourceLabel} · {snapshot.capturedAtLabel} · Балл {snapshot.result.overallIndex.toFixed(1)}/10
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -1483,9 +1494,16 @@ export function HyprgromiaModal({
                   </div>
                   <div>
                     <span className="text-slate-400 block">Наклон глаз</span>
-                    <strong className="text-slate-100">
-                      {snapshot.result.metrics.canthalTiltDeg > 0 ? '+' : ''}
-                      {snapshot.result.metrics.canthalTiltDeg.toFixed(1)}°
+                    <strong className={snapshot.result.metrics.canthalValid ? 'text-slate-100' : 'text-rose-400'}>
+                      {snapshot.result.metrics.canthalValid
+                        ? `${snapshot.result.metrics.canthalTiltDeg > 0 ? '+' : ''}${snapshot.result.metrics.canthalTiltDeg.toFixed(1)}°`
+                        : 'Недействителен'}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block">Кожа (px)</span>
+                    <strong className={snapshot.result.metrics.dermalScore < 3.5 ? 'text-rose-400' : 'text-slate-100'}>
+                      {snapshot.result.metrics.dermalScore.toFixed(1)} / 10
                     </strong>
                   </div>
                   <div>

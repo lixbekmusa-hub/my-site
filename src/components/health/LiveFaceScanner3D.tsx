@@ -22,12 +22,14 @@ import {
   compactLandmarks,
   computeBiometrics3D,
   computeFrameLighting,
+  computePixelSkinAndOrbitalMetrics,
   computeProjectionTransform,
   createVideoFaceLandmarker,
   projectLandmarkToCanvas,
   type Biometrics3D,
   type FaceConnection,
   type OfficialFaceConnectors,
+  type PixelSkinAndOrbitalMetrics,
   type Point3D,
   type ProjectionTransform,
   type ScanAngleMode,
@@ -65,30 +67,61 @@ const ANGLE_TITLE: Record<ScanAngleMode, string> = {
 
 const HOLD_TO_CAPTURE_MS = 800;
 
-function checkTargetPose(angle: ScanAngleMode, b: Biometrics3D): { ok: boolean; hint: string } {
-  if (b.faceScale > 0.78) {
-    return { ok: false, hint: 'Отодвиньтесь дальше (искажение широкого угла)' };
+function checkTargetPose(angle: ScanAngleMode, b: Biometrics3D): { ok: boolean; hint: string; severe?: boolean } {
+  if (b.faceScale > 0.62) {
+    return { ok: false, severe: true, hint: `Отодвиньтесь (масштаб ${b.faceScale.toFixed(2)} > 0.62 — искажение линзы)` };
   }
-  if (b.faceScale < 0.24) {
-    return { ok: false, hint: 'Подойдите немного ближе' };
+  if (b.faceScale < 0.28) {
+    return { ok: false, hint: `Подойдите ближе (масштаб ${b.faceScale.toFixed(2)} < 0.28)` };
   }
-  if (b.lightingScore < 34) {
-    return { ok: false, hint: 'Добавьте фронтальный свет' };
+  if (b.lightingScore < 48) {
+    return { ok: false, severe: true, hint: `Слабый свет (${b.lightingScore}% < 48%) — повернитесь к свету` };
+  }
+  if (b.blendshapesTension.eyeSquint > 0.22) {
+    return { ok: false, severe: true, hint: `Прищур (${Math.round(b.blendshapesTension.eyeSquint * 100)}%) — кантус заблокирован` };
   }
   if (angle === 'front') {
-    if (Math.abs(b.pose.yawDeg) > 12) return { ok: false, hint: b.pose.yawDeg > 0 ? 'Поверните лицо чуть левее' : 'Поверните лицо чуть правее' };
-    if (Math.abs(b.pose.pitchDeg) > 14) return { ok: false, hint: b.pose.pitchDeg > 0 ? 'Чуть опустите подбородок' : 'Чуть поднимите подбородок' };
-    if (Math.abs(b.pose.rollDeg) > 9) return { ok: false, hint: 'Выровняйте голову по горизонтали' };
-    return { ok: true, hint: 'Идеально! Держите позицию…' };
+    if (Math.abs(b.pose.yawDeg) > 8) return { ok: false, severe: Math.abs(b.pose.yawDeg) > 12, hint: `Поверните голову прямо (yaw ${b.pose.yawDeg}°)` };
+    if (Math.abs(b.pose.pitchDeg) > 6) return { ok: false, severe: Math.abs(b.pose.pitchDeg) > 10, hint: `Выровняйте подбородок (pitch ${b.pose.pitchDeg}°)` };
+    if (Math.abs(b.pose.rollDeg) > 6) return { ok: false, severe: true, hint: `Наклон головы (roll ${b.pose.rollDeg}°)` };
+    return { ok: true, hint: 'Эталонный кадр! Держите позицию…' };
   }
   if (angle === 'left') {
-    if (b.pose.yawDeg > -28) return { ok: false, hint: 'Поверните голову влево (35–60°)' };
-    if (b.pose.yawDeg < -78) return { ok: false, hint: 'Слишком сильный поворот — чуть вернитесь' };
+    if (b.pose.yawDeg > -28) return { ok: false, hint: `Поверните голову влево (сейчас ${b.pose.yawDeg}°, нужно -35…-60°)` };
+    if (b.pose.yawDeg < -78) return { ok: false, hint: `Слишком сильный поворот (${b.pose.yawDeg}°)` };
     return { ok: true, hint: 'Профиль слева зафиксирован…' };
   }
-  if (b.pose.yawDeg < 28) return { ok: false, hint: 'Поверните голову вправо (35–60°)' };
-  if (b.pose.yawDeg > 78) return { ok: false, hint: 'Слишком сильный поворот — чуть вернитесь' };
+  if (b.pose.yawDeg < 28) return { ok: false, hint: `Поверните голову вправо (сейчас ${b.pose.yawDeg}°, нужно 35…60°)` };
+  if (b.pose.yawDeg > 78) return { ok: false, hint: `Слишком сильный поворот (${b.pose.yawDeg}°)` };
   return { ok: true, hint: 'Профиль справа зафиксирован…' };
+}
+
+function checkStrictTrainerPose(b: Biometrics3D): { ok: boolean; hint: string; severe?: boolean } {
+  if (b.lightingScore < 48) {
+    return { ok: false, severe: true, hint: `Слабый свет: ${b.lightingScore}% (<48%)` };
+  }
+  if (b.blendshapesTension.eyeSquint > 0.22) {
+    return { ok: false, severe: true, hint: `Прищур ${Math.round(b.blendshapesTension.eyeSquint * 100)}% — расслабьте веки` };
+  }
+  if (b.blendshapesTension.jawClench > 0.28) {
+    return { ok: false, severe: true, hint: `Зажим челюсти ${Math.round(b.blendshapesTension.jawClench * 100)}% — разомкните зубы` };
+  }
+  if (Math.abs(b.pose.pitchDeg) > 6) {
+    return {
+      ok: false,
+      severe: true,
+      hint: b.pose.pitchDeg > 0
+        ? `FHP / задрали подбородок: pitch +${b.pose.pitchDeg}° (>6°)`
+        : `Опустили голову: pitch ${b.pose.pitchDeg}° (<-6°)`,
+    };
+  }
+  if (Math.abs(b.pose.yawDeg) > 8) {
+    return { ok: false, severe: true, hint: `Поворот головы: yaw ${b.pose.yawDeg}° (>8°)` };
+  }
+  if (Math.abs(b.pose.rollDeg) > 6) {
+    return { ok: false, severe: true, hint: `Завал шеи: roll ${b.pose.rollDeg}° (>6°)` };
+  }
+  return { ok: true, hint: 'Ось шеи в допуске — удерживайте 5 сек' };
 }
 
 function strokeConnections(
@@ -331,6 +364,7 @@ export function LiveFaceScanner3D({
   const capturingLockRef = useRef(false);
   const lastHudUpdateRef = useRef(0);
   const lightingCacheRef = useRef({ lightingScore: 72, brightnessRaw: 128, contrastScore: 52, ts: 0 });
+  const pixelCacheRef = useRef<{ metrics: PixelSkinAndOrbitalMetrics | null; ts: number }>({ metrics: null, ts: 0 });
   const loggedAlignOnceRef = useRef(false);
 
   const showTesselationRef = useRef(showTesselation);
@@ -548,8 +582,8 @@ export function LiveFaceScanner3D({
       setStatus('ready');
 
       const sampleCanvas = sampleCanvasRef.current ?? document.createElement('canvas');
-      sampleCanvas.width = 64;
-      sampleCanvas.height = 64;
+      sampleCanvas.width = 256;
+      sampleCanvas.height = 256;
       sampleCanvasRef.current = sampleCanvas;
 
       const renderFrame = (nowMs: number) => {
@@ -571,14 +605,13 @@ export function LiveFaceScanner3D({
             const detectTs = Math.max(lastDetectTsRef.current + 0.1, nowMs || performance.now());
             lastDetectTsRef.current = detectTs;
 
-            // Update lighting stats every ~600ms
-            if (detectTs - lightingCacheRef.current.ts > 600) {
-              const sctx = sampleCanvas.getContext('2d');
-              if (sctx) {
-                sctx.drawImage(vid, 0, 0, 64, 64);
-                const light = computeFrameLighting(sctx, 64, 64);
-                lightingCacheRef.current = { ...light, ts: detectTs };
-              }
+            // Update lighting & pixel skin/orbital stats every ~600ms
+            const needSample = detectTs - lightingCacheRef.current.ts > 600;
+            const sctx = needSample ? sampleCanvas.getContext('2d', { willReadFrequently: true }) : null;
+            if (sctx) {
+              sctx.drawImage(vid, 0, 0, 256, 256);
+              const light = computeFrameLighting(sctx, 256, 256);
+              lightingCacheRef.current = { ...light, ts: detectTs };
             }
 
             const result = lm.detectForVideo(vid, detectTs);
@@ -587,6 +620,12 @@ export function LiveFaceScanner3D({
             if (rawFace && rawFace.length >= 468) {
               // Apply One-Euro adaptive filter for smooth, lag-free FaceID-style tracking
               const smoothed = filterRef.current.filter(rawFace, detectTs);
+              if (sctx) {
+                pixelCacheRef.current = {
+                  metrics: computePixelSkinAndOrbitalMetrics(sctx, 256, 256, smoothed),
+                  ts: detectTs,
+                };
+              }
               const isMirrored = facingRef.current === 'user';
 
               // Canonical object-fit: cover projection transform from normalized video -> CSS canvas pixels
@@ -611,6 +650,7 @@ export function LiveFaceScanner3D({
                 lightingCacheRef.current.contrastScore,
                 angleRef.current,
                 lightingCacheRef.current.brightnessRaw,
+                pixelCacheRef.current.metrics,
               );
               if (isMirrored) {
                 bio.pose.yawDeg = -bio.pose.yawDeg;
@@ -643,22 +683,15 @@ export function LiveFaceScanner3D({
 
               const check =
                 modeRef.current === 'trainer'
-                  ? {
-                      ok:
-                        Math.abs(bio.pose.pitchDeg) <= 10 &&
-                        Math.abs(bio.pose.yawDeg) <= 12 &&
-                        Math.abs(bio.pose.rollDeg) <= 8,
-                      hint:
-                        Math.abs(bio.pose.pitchDeg) > 10
-                          ? bio.pose.pitchDeg > 0
-                            ? 'Лёгкий Chin Tuck: опустите подбородок'
-                            : 'Не опускайте голову слишком низко'
-                          : 'Ось шеи ровная — удерживайте 5 сек',
-                    }
+                  ? checkStrictTrainerPose(bio)
                   : checkTargetPose(angleRef.current, bio);
 
-              const primaryColor = check.ok ? 'rgba(52, 211, 153, 0.9)' : 'rgba(245, 158, 11, 0.85)';
-              const softColor = check.ok ? 'rgba(52, 211, 153, 0.42)' : 'rgba(254, 240, 138, 0.35)';
+              const primaryColor = check.ok
+                ? 'rgba(52, 211, 153, 0.9)'
+                : check.severe
+                  ? 'rgba(244, 63, 94, 0.92)'
+                  : 'rgba(245, 158, 11, 0.85)';
+              const softColor = check.ok ? 'rgba(52, 211, 153, 0.42)' : check.severe ? 'rgba(244, 63, 94, 0.38)' : 'rgba(254, 240, 138, 0.35)';
 
               // 1) Dense depth-tinted official MediaPipe 3D tesselation
               if (showTesselationRef.current) {
@@ -733,9 +766,9 @@ export function LiveFaceScanner3D({
               ctx.stroke();
 
               ctx.font = 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-              ctx.fillStyle = '#BAE6FD';
-              const lTxt = `${bio.canthalTiltLeftDeg > 0 ? '+' : ''}${bio.canthalTiltLeftDeg}°`;
-              const rTxt = `${bio.canthalTiltRightDeg > 0 ? '+' : ''}${bio.canthalTiltRightDeg}°`;
+              ctx.fillStyle = bio.canthalValid === false ? '#FB7185' : '#BAE6FD';
+              const lTxt = bio.canthalValid === false ? 'БЛОК' : `${bio.canthalTiltLeftDeg > 0 ? '+' : ''}${bio.canthalTiltLeftDeg}°`;
+              const rTxt = bio.canthalValid === false ? 'БЛОК' : `${bio.canthalTiltRightDeg > 0 ? '+' : ''}${bio.canthalTiltRightDeg}°`;
               const leftLabelPt = isMirrored ? exR : exL;
               const rightLabelPt = isMirrored ? exL : exR;
               ctx.fillText(lTxt, leftLabelPt.x - 28, leftLabelPt.y - 8);
@@ -1052,8 +1085,16 @@ export function LiveFaceScanner3D({
                 <span className="px-2 py-1 rounded bg-black/70 border border-emerald-400/40 text-emerald-200">
                   FWHR {liveMetrics.fwhr}
                 </span>
-                <span className="px-2 py-1 rounded bg-black/70 border border-sky-400/40 text-sky-200">
-                  CANTHAL L {liveMetrics.canthalTiltLeftDeg > 0 ? '+' : ''}{liveMetrics.canthalTiltLeftDeg}° / R {liveMetrics.canthalTiltRightDeg > 0 ? '+' : ''}{liveMetrics.canthalTiltRightDeg}°
+                <span
+                  className={`px-2 py-1 rounded bg-black/70 border ${
+                    liveMetrics.canthalValid === false
+                      ? 'border-rose-400/60 text-rose-300'
+                      : 'border-sky-400/40 text-sky-200'
+                  }`}
+                >
+                  {liveMetrics.canthalValid === false
+                    ? 'CANTHAL БЛОК (прищур/наклон)'
+                    : `CANTHAL L ${liveMetrics.canthalTiltLeftDeg > 0 ? '+' : ''}${liveMetrics.canthalTiltLeftDeg}° / R ${liveMetrics.canthalTiltRightDeg > 0 ? '+' : ''}${liveMetrics.canthalTiltRightDeg}°`}
                 </span>
               </div>
               <div className="absolute top-3 right-3 flex flex-col items-end gap-1.5 pointer-events-none font-mono text-[10px]">
@@ -1062,13 +1103,24 @@ export function LiveFaceScanner3D({
                 </span>
                 <span
                   className={`px-2 py-1 rounded bg-black/70 border ${
-                    liveMetrics.lightingScore >= 50
+                    liveMetrics.lightingScore >= 48
                       ? 'border-emerald-400/40 text-emerald-200'
-                      : 'border-amber-400/50 text-amber-200'
+                      : 'border-rose-400/60 text-rose-300'
                   }`}
                 >
-                  Освещение: {liveMetrics.brightnessRaw ?? Math.round((liveMetrics.lightingScore / 100) * 145)}/255
+                  Свет: {liveMetrics.lightingScore}% ({liveMetrics.brightnessRaw ?? Math.round((liveMetrics.lightingScore / 100) * 145)}/255)
                 </span>
+                {liveMetrics.dermalPixelScore !== undefined && (
+                  <span
+                    className={`px-2 py-1 rounded bg-black/70 border ${
+                      liveMetrics.dermalPixelScore < 3.5
+                        ? 'border-rose-400/60 text-rose-300'
+                        : 'border-amber-400/40 text-amber-100'
+                    }`}
+                  >
+                    КОЖА {liveMetrics.dermalPixelScore.toFixed(1)} · ОРБ {liveMetrics.orbitalPixelScore?.toFixed(1) ?? '—'}
+                  </span>
+                )}
                 {liveMetrics.gonialAngleProfileDeg !== null && (
                   <span className="px-2 py-1 rounded bg-black/70 border border-amber-400/40 text-amber-100">
                     GO ~{liveMetrics.gonialAngleProfileDeg}°
