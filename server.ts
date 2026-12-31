@@ -38,6 +38,7 @@ import crypto from 'node:crypto';
 import https from 'node:https';
 import {
   EDGE_OUTPUT_FORMAT,
+  handleCloudTtsProbeRequest,
   handleCloudTtsStatusRequest,
   handleCloudTtsSynthesize,
   type EdgeNodeSynthesizeFn,
@@ -1114,6 +1115,19 @@ async function startServer() {
     res.send(await out.text());
   });
 
+  app.post('/api/agent/tts/probe', async (_req, res) => {
+    const out = await handleCloudTtsProbeRequest({
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      FISH_AUDIO_API_KEY: process.env.FISH_AUDIO_API_KEY,
+      ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
+    });
+    res.status(out.status);
+    res.setHeader('content-type', out.headers.get('content-type') || 'application/json; charset=utf-8');
+    res.setHeader('cache-control', 'no-store');
+    res.send(await out.text());
+  });
+
   app.post('/api/agent/tts', async (req, res) => {
     const out = await handleCloudTtsSynthesize(req.body, {
       GEMINI_API_KEY: process.env.GEMINI_API_KEY,
@@ -1125,7 +1139,16 @@ async function startServer() {
     res.status(out.status);
     res.setHeader('content-type', out.headers.get('content-type') || 'application/json; charset=utf-8');
     res.setHeader('cache-control', 'no-store');
-    for (const h of ['x-tts-provider', 'x-tts-voice', 'x-tts-bitrate', 'x-tts-latency', 'x-tts-mime', 'x-tts-attempts']) {
+    for (const h of [
+      'x-tts-provider',
+      'x-tts-voice',
+      'x-tts-bitrate',
+      'x-tts-latency',
+      'x-tts-ttfb',
+      'x-tts-model',
+      'x-tts-mime',
+      'x-tts-attempts',
+    ]) {
       const val = out.headers.get(h);
       if (val) res.setHeader(h, val);
     }

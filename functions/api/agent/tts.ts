@@ -74,12 +74,14 @@ const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 const EXTERNAL_TIMEOUT_MS = 4500;
 const EDGE_TIMEOUT_MS = 10_000;
 const EDGE_OPTIONAL_VOICE_TIMEOUT_MS = 3200;
-const GEMINI_TIMEOUT_MS = 8000;
+const GEMINI_TIMEOUT_MS = 25_000;
+const LIST_MODELS_TIMEOUT_MS = 8_000;
 const OPENAI_TIMEOUT_MS = 5500;
 const GOOGLE_TIMEOUT_MS = 2500;
 const GOOGLE_MAX_CHUNK_CHARS = 180;
 const GOOGLE_MAX_CHUNKS = 3;
 const PROVIDER_UNAVAILABLE_TTL_MS = 2 * 60_000;
+const MODEL_CIRCUIT_BREAKER_MS = 8 * 60_000;
 const VOICE_ID_RE = /^[a-zA-Z0-9_-]{6,80}$/;
 
 const FISH_AUDIO_ENDPOINT = 'https://api.fish.audio/v1/tts';
@@ -94,19 +96,165 @@ let cachedGeminiAudioAi: GoogleGenAI | null = null;
 
 const unavailableUntil = new Map<string, { until: number; reason: string }>();
 
+interface GeminiModelError {
+  model: string;
+  status: number;
+  code: string;
+  message: string;
+  latencyMs: number;
+  ttfbMs?: number | null;
+  endpoint?: string;
+}
+
+export interface GeminiModelHealth {
+  model: string;
+  endpoint: 'interactions' | 'streamGenerateContent_sse' | 'generateContent';
+  cooldownUntil: number;
+  inCooldown: boolean;
+  availableInList: boolean | null;
+  ok: boolean | null;
+  lastStatus: number | null;
+  lastCode: string | null;
+  lastMessage: string | null;
+  lastLatencyMs: number | null;
+  lastTtfbMs: number | null;
+  mimeType: string | null;
+  audioBytes: number | null;
+  checkedAt: string | null;
+}
+
+interface ListModelsSummary {
+  ok: boolean;
+  status: number;
+  audioModels: string[];
+  error: string | null;
+  latencyMs: number;
+  checkedAt: string;
+}
+
 interface GeminiDiagnostic {
   ok: boolean;
   status: number;
   code: string;
   message: string;
   model: string;
+  ttfbMs?: number | null;
+  modelErrors?: GeminiModelError[];
   checkedAt: string;
 }
 
 let lastGeminiDiagnostic: GeminiDiagnostic | null = null;
+let preferredFastestModel: string | null = null;
+let lastListModelsSummary: ListModelsSummary | null = null;
+let lastProbeAt: string | null = null;
+
+const modelHealthMap = new Map<string, GeminiModelHealth>();
+
+function getOrCreateModelHealth(model: string): GeminiModelHealth {
+  const existing = modelHealthMap.get(model);
+  if (existing) {
+    existing.inCooldown = existing.cooldownUntil > Date.now();
+    return existing;
+  }
+  const initial: GeminiModelHealth = {
+    model,
+    endpoint: model === GEMINI_TTS_MODEL ? 'interactions' : 'streamGenerateContent_sse',
+    cooldownUntil: 0,
+    inCooldown: false,
+    availableInList: null,
+    ok: null,
+    lastStatus: null,
+    lastCode: null,
+    lastMessage: null,
+    lastLatencyMs: null,
+    lastTtfbMs: null,
+    mimeType: null,
+    audioBytes: null,
+    checkedAt: null,
+  };
+  modelHealthMap.set(model, initial);
+  return initial;
+}
+
+function recordModelSuccess(
+  model: string,
+  endpoint: GeminiModelHealth['endpoint'],
+  latencyMs: number,
+  ttfbMs: number | null,
+  mimeType: string,
+  audioBytes: number,
+  message: string,
+): void {
+  const h = getOrCreateModelHealth(model);
+  h.endpoint = endpoint;
+  h.cooldownUntil = 0;
+  h.inCooldown = false;
+  h.ok = true;
+  h.lastStatus = 200;
+  h.lastCode = 'OK';
+  h.lastMessage = message;
+  h.lastLatencyMs = latencyMs;
+  h.lastTtfbMs = ttfbMs;
+  h.mimeType = mimeType;
+  h.audioBytes = audioBytes;
+  h.checkedAt = new Date().toISOString();
+
+  // Pin fastest working model across requests
+  if (!preferredFastestModel) {
+    preferredFastestModel = model;
+  } else if (preferredFastestModel !== model) {
+    const pinned = getOrCreateModelHealth(preferredFastestModel);
+    const pinnedBroken = pinned.cooldownUntil > Date.now() || pinned.ok !== true;
+    const faster = (pinned.lastLatencyMs ?? Infinity) > latencyMs;
+    if (pinnedBroken || faster) {
+      preferredFastestModel = model;
+    }
+  }
+}
+
+function recordModelFailure(
+  model: string,
+  endpoint: GeminiModelHealth['endpoint'],
+  status: number,
+  code: string,
+  message: string,
+  latencyMs: number,
+  cooldownMs = MODEL_CIRCUIT_BREAKER_MS,
+): void {
+  const h = getOrCreateModelHealth(model);
+  h.endpoint = endpoint;
+  h.ok = false;
+  h.lastStatus = status;
+  h.lastCode = code;
+  h.lastMessage = message;
+  h.lastLatencyMs = latencyMs;
+  h.lastTtfbMs = null;
+  h.audioBytes = null;
+  h.mimeType = null;
+  h.checkedAt = new Date().toISOString();
+  if (cooldownMs > 0) {
+    h.cooldownUntil = Date.now() + cooldownMs;
+    h.inCooldown = true;
+  }
+  if (preferredFastestModel === model) {
+    preferredFastestModel = null;
+  }
+}
+
+function getModelHealthSnapshot(): GeminiModelHealth[] {
+  return [GEMINI_TTS_MODEL, GEMINI_TTS_LEGACY_MODEL].map((m) => {
+    const h = getOrCreateModelHealth(m);
+    h.inCooldown = h.cooldownUntil > Date.now();
+    return { ...h };
+  });
+}
 
 function setGeminiDiagnostic(diag: Omit<GeminiDiagnostic, 'checkedAt'>): void {
   lastGeminiDiagnostic = { ...diag, checkedAt: new Date().toISOString() };
+}
+
+function isRedirectStatus(status: number): boolean {
+  return status >= 300 && status < 400;
 }
 
 function getUnavailableReason(key: string): string | null {
@@ -167,21 +315,25 @@ function audioResponse(
   bitrate: string,
   latencyMs: number,
   attempts: string[],
+  model?: string,
+  ttfbMs?: number | null,
 ): Response {
   const safeSlice = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-  return new Response(safeSlice, {
-    status: 200,
-    headers: {
-      'content-type': mimeType,
-      'cache-control': 'no-store',
-      'x-tts-provider': provider,
-      'x-tts-voice': sanitizeHeaderValue(voiceName),
-      'x-tts-bitrate': sanitizeHeaderValue(bitrate),
-      'x-tts-latency': String(Math.max(0, Math.round(latencyMs))),
-      'x-tts-mime': mimeType,
-      'x-tts-attempts': sanitizeHeaderValue(attempts.join(' | ')),
-    },
-  });
+  const headers: Record<string, string> = {
+    'content-type': mimeType,
+    'cache-control': 'no-store',
+    'x-tts-provider': provider,
+    'x-tts-voice': sanitizeHeaderValue(voiceName),
+    'x-tts-bitrate': sanitizeHeaderValue(bitrate),
+    'x-tts-latency': String(Math.max(0, Math.round(latencyMs))),
+    'x-tts-mime': mimeType,
+    'x-tts-attempts': sanitizeHeaderValue(attempts.join(' | ')),
+  };
+  if (model) headers['x-tts-model'] = sanitizeHeaderValue(model);
+  if (typeof ttfbMs === 'number' && Number.isFinite(ttfbMs)) {
+    headers['x-tts-ttfb'] = String(Math.max(0, Math.round(ttfbMs)));
+  }
+  return new Response(safeSlice, { status: 200, headers });
 }
 
 function decodeBase64ToBytes(b64: string): Uint8Array {
@@ -464,14 +616,19 @@ function mapVoiceToInteractionsApi(voice: GeminiNativeVoiceName): 'Zephyr' | 'Ko
 function buildGeminiDirectorStyle(voice: GeminiNativeVoiceName): string {
   switch (voice) {
     case 'Aoede':
+      return 'Тёплым нежным женским голосом по-русски:';
     case 'Leda':
+      return 'Лёгким милым женским голосом по-русски:';
     case 'Zephyr':
+      return 'Живым дружелюбным женским голосом по-русски:';
     case 'Kore':
-      return 'Say the following Russian text in a very warm, gentle, affectionate, slightly playful and completely natural human voice (like a close caring friend chatting casually, with soft natural pauses and smooth Russian pronunciation, no robotic announcer tone).';
+      return 'Мягким спокойным женским голосом по-русски:';
     case 'Charon':
+      return 'Глубоким спокойным мудрым голосом по-русски:';
     case 'Orus':
+      return 'Тёплым уверенным мужским голосом по-русски:';
     case 'Fenrir':
-      return 'Say the following Russian text in a deep, calm, wise, warm and charismatic male voice (natural relaxed pacing, confident gentle tone, smooth Russian pronunciation, like a thoughtful mentor speaking from the heart).';
+      return 'Живым харизматичным мужским голосом по-русски:';
   }
 }
 
@@ -557,6 +714,8 @@ type StepResult =
       bytes: Uint8Array;
       mimeType: string;
       latencyMs: number;
+      model?: string;
+      ttfbMs?: number | null;
     }
   | { ok: false; provider: string; status: number; reason: string; latencyMs: number };
 
@@ -770,70 +929,364 @@ async function synthesizeEdgeTts(
   return { ok: false, provider: 'edge_tts', status: lastStatus, reason: lastReason, latencyMs: Date.now() - startedAt };
 }
 
-async function synthesizeGeminiLegacyGenerateContent(
+async function fetchGeminiAudioModelsList(apiKey: string): Promise<ListModelsSummary> {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LIST_MODELS_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${GEMINI_LEGACY_REST_BASE}`, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        'x-goog-api-key': apiKey,
+        'User-Agent': 'aistudio-build',
+      },
+      signal: controller.signal,
+    });
+    const latencyMs = Date.now() - startedAt;
+    if (isRedirectStatus(res.status)) {
+      const summary: ListModelsSummary = {
+        ok: false,
+        status: 502,
+        audioModels: [],
+        error: `Неожиданный редирект HTTP ${res.status} при запросе ListModels.`,
+        latencyMs,
+        checkedAt: new Date().toISOString(),
+      };
+      lastListModelsSummary = summary;
+      return summary;
+    }
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const j = (await res.json()) as { error?: { message?: string } };
+        if (j?.error?.message) msg = j.error.message.slice(0, 180);
+      } catch {
+        // Keep HTTP code
+      }
+      const summary: ListModelsSummary = {
+        ok: false,
+        status: res.status,
+        audioModels: [],
+        error: msg,
+        latencyMs,
+        checkedAt: new Date().toISOString(),
+      };
+      lastListModelsSummary = summary;
+      return summary;
+    }
+    const payload = (await res.json()) as {
+      models?: Array<{ name?: string; displayName?: string; description?: string }>;
+    };
+    const all = Array.isArray(payload.models) ? payload.models : [];
+    const audioModels = all
+      .filter((m) => {
+        const hay = `${m.name ?? ''} ${m.displayName ?? ''} ${m.description ?? ''}`.toLowerCase();
+        return /tts|audio|speech/.test(hay);
+      })
+      .map((m) => (m.name || '').replace(/^models\//, ''))
+      .filter(Boolean);
+
+    for (const candidate of [GEMINI_TTS_MODEL, GEMINI_TTS_LEGACY_MODEL]) {
+      const h = getOrCreateModelHealth(candidate);
+      h.availableInList = all.some((m) => (m.name || '').replace(/^models\//, '') === candidate);
+    }
+
+    const summary: ListModelsSummary = {
+      ok: true,
+      status: 200,
+      audioModels,
+      error: null,
+      latencyMs,
+      checkedAt: new Date().toISOString(),
+    };
+    lastListModelsSummary = summary;
+    return summary;
+  } catch (err: unknown) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    const summary: ListModelsSummary = {
+      ok: false,
+      status: isAbort ? 504 : 502,
+      audioModels: [],
+      error: isAbort ? 'Таймаут ListModels (8с)' : err instanceof Error ? err.message.slice(0, 160) : 'NETWORK_ERR',
+      latencyMs: Date.now() - startedAt,
+      checkedAt: new Date().toISOString(),
+    };
+    lastListModelsSummary = summary;
+    return summary;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface LegacyAttemptResult {
+  ok: true;
+  bytes: Uint8Array;
+  mimeType: string;
+  latencyMs: number;
+  ttfbMs: number | null;
+  endpoint: 'streamGenerateContent_sse' | 'generateContent';
+}
+
+interface LegacyAttemptError {
+  ok: false;
+  status: number;
+  code: string;
+  message: string;
+  latencyMs: number;
+  endpoint: 'streamGenerateContent_sse' | 'generateContent';
+}
+
+function buildGeminiLegacyBody(text: string, voiceName: GeminiNativeVoiceName, style: string): string {
+  return JSON.stringify({
+    contents: [
+      {
+        parts: [{ text: `${style} ${text}` }],
+      },
+    ],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName },
+        },
+      },
+    },
+  });
+}
+
+async function callGeminiLegacyStreamSse(
   apiKey: string,
   text: string,
   voiceName: GeminiNativeVoiceName,
   style: string,
-  startedAt: number,
-): Promise<StepResult> {
+): Promise<LegacyAttemptResult | LegacyAttemptError> {
+  const stepStart = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+  try {
+    const url = `${GEMINI_LEGACY_REST_BASE}/${GEMINI_TTS_LEGACY_MODEL}:streamGenerateContent?alt=sse`;
+    const upstream = await fetch(url, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+        'User-Agent': 'aistudio-build',
+        Accept: 'text/event-stream, application/json',
+      },
+      body: buildGeminiLegacyBody(text, voiceName, style),
+      signal: controller.signal,
+    });
+
+    if (isRedirectStatus(upstream.status)) {
+      return {
+        ok: false,
+        status: 502,
+        code: `REDIRECT_${upstream.status}`,
+        message: `Неожиданный редирект HTTP ${upstream.status} — переход отменён, ключ не пересылался.`,
+        latencyMs: Date.now() - stepStart,
+        endpoint: 'streamGenerateContent_sse',
+      };
+    }
+
+    if (!upstream.ok) {
+      let apiMsg = `HTTP ${upstream.status}`;
+      try {
+        const errJson = (await upstream.json()) as { error?: { message?: string } };
+        if (errJson?.error?.message) apiMsg = errJson.error.message.slice(0, 220);
+      } catch {
+        // Keep HTTP code
+      }
+      return {
+        ok: false,
+        status: upstream.status,
+        code: `HTTP_${upstream.status}`,
+        message: apiMsg,
+        latencyMs: Date.now() - stepStart,
+        endpoint: 'streamGenerateContent_sse',
+      };
+    }
+
+    if (!upstream.body) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'NO_STREAM_BODY',
+        message: 'Сервер вернул пустой SSE-поток.',
+        latencyMs: Date.now() - stepStart,
+        endpoint: 'streamGenerateContent_sse',
+      };
+    }
+
+    const reader = upstream.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const audioParts: Uint8Array[] = [];
+    let detectedMime = 'audio/L16;codec=pcm;rate=24000';
+    let ttfbMs: number | null = null;
+    let totalBytes = 0;
+
+    const processEventLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) return;
+      const rawJson = trimmed.slice(5).trim();
+      if (!rawJson || rawJson === '[DONE]') return;
+      let parsed: {
+        candidates?: Array<{
+          content?: {
+            parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }>;
+          };
+        }>;
+      };
+      try {
+        parsed = JSON.parse(rawJson);
+      } catch {
+        return;
+      }
+      const parts = parsed.candidates?.[0]?.content?.parts;
+      if (!Array.isArray(parts)) return;
+      for (const p of parts) {
+        const data = p.inlineData?.data;
+        if (!data) continue;
+        if (p.inlineData?.mimeType) detectedMime = p.inlineData.mimeType;
+        const decoded = decodeBase64ToBytes(data);
+        if (decoded.byteLength > 0) {
+          if (ttfbMs === null) ttfbMs = Date.now() - stepStart;
+          totalBytes += decoded.byteLength;
+          if (totalBytes <= MAX_AUDIO_BYTES) {
+            audioParts.push(decoded);
+          }
+        }
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processEventLine(line);
+      }
+      if (totalBytes > MAX_AUDIO_BYTES) {
+        await reader.cancel().catch(() => {});
+        return {
+          ok: false,
+          status: 502,
+          code: 'BAD_AUDIO_SIZE',
+          message: `Размер SSE-аудио превысил лимит (${totalBytes} байт).`,
+          latencyMs: Date.now() - stepStart,
+          endpoint: 'streamGenerateContent_sse',
+        };
+      }
+    }
+    if (buffer.trim()) {
+      for (const line of buffer.split(/\r?\n/)) processEventLine(line);
+    }
+
+    const latencyMs = Date.now() - stepStart;
+    if (audioParts.length === 0) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'EMPTY_AUDIO',
+        message: 'SSE-поток завершился без inlineData аудио.',
+        latencyMs,
+        endpoint: 'streamGenerateContent_sse',
+      };
+    }
+
+    const merged = audioParts.length === 1 ? audioParts[0] : concatBytes(audioParts);
+    const normalized = normalizePlayableAudio(merged, detectedMime, true);
+    if (!normalized) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'INVALID_AUDIO',
+        message: 'Не удалось собрать WAV-контейнер из SSE PCM чанков.',
+        latencyMs,
+        endpoint: 'streamGenerateContent_sse',
+      };
+    }
+
+    return {
+      ok: true,
+      bytes: normalized.bytes,
+      mimeType: normalized.mimeType,
+      latencyMs,
+      ttfbMs,
+      endpoint: 'streamGenerateContent_sse',
+    };
+  } catch (err: unknown) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      ok: false,
+      status: isAbort ? 504 : 502,
+      code: isAbort ? 'TIMEOUT_25S' : 'NETWORK_ERR',
+      message: isAbort
+        ? `Таймаут SSE Gemini TTS (25с) для модели ${GEMINI_TTS_LEGACY_MODEL}`
+        : err instanceof Error
+          ? err.message.slice(0, 180)
+          : 'NETWORK_ERR',
+      latencyMs: Date.now() - stepStart,
+      endpoint: 'streamGenerateContent_sse',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callGeminiLegacyUnary(
+  apiKey: string,
+  text: string,
+  voiceName: GeminiNativeVoiceName,
+  style: string,
+): Promise<LegacyAttemptResult | LegacyAttemptError> {
+  const stepStart = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
   try {
     const url = `${GEMINI_LEGACY_REST_BASE}/${GEMINI_TTS_LEGACY_MODEL}:generateContent`;
     const upstream = await fetch(url, {
       method: 'POST',
-      redirect: 'error',
+      redirect: 'manual',
       headers: {
         'Content-Type': 'application/json',
         'x-goog-api-key': apiKey,
         'User-Agent': 'aistudio-build',
       },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [{ text: `${style} "${text}"` }],
-          },
-        ],
-        generationConfig: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
-            },
-          },
-        },
-      }),
+      body: buildGeminiLegacyBody(text, voiceName, style),
       signal: controller.signal,
     });
 
-    const latencyMs = Date.now() - startedAt;
+    if (isRedirectStatus(upstream.status)) {
+      return {
+        ok: false,
+        status: 502,
+        code: `REDIRECT_${upstream.status}`,
+        message: `Неожиданный редирект HTTP ${upstream.status} — переход отменён, ключ не пересылался.`,
+        latencyMs: Date.now() - stepStart,
+        endpoint: 'generateContent',
+      };
+    }
+
     if (!upstream.ok) {
       let apiMsg = `HTTP ${upstream.status}`;
       try {
-        const errJson = (await upstream.json()) as { error?: { message?: string; status?: string } };
-        if (errJson?.error?.message) {
-          apiMsg = errJson.error.message.slice(0, 220);
-        }
+        const errJson = (await upstream.json()) as { error?: { message?: string } };
+        if (errJson?.error?.message) apiMsg = errJson.error.message.slice(0, 220);
       } catch {
-        // Keep HTTP status message
+        // Keep HTTP code
       }
-      setGeminiDiagnostic({
+      return {
         ok: false,
         status: upstream.status,
         code: `HTTP_${upstream.status}`,
         message: apiMsg,
-        model: GEMINI_TTS_LEGACY_MODEL,
-      });
-      if (upstream.status === 401 || upstream.status === 403 || upstream.status === 429) {
-        markUnavailable('gemini_tts', `HTTP_${upstream.status}`, 60_000);
-      }
-      return {
-        ok: false,
-        provider: 'gemini_tts',
-        status: upstream.status,
-        reason: `HTTP_${upstream.status}:${apiMsg.slice(0, 80)}`,
-        latencyMs,
+        latencyMs: Date.now() - stepStart,
+        endpoint: 'generateContent',
       };
     }
 
@@ -847,105 +1300,240 @@ async function synthesizeGeminiLegacyGenerateContent(
       }>;
     };
     const inline = payload.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data)?.inlineData;
+    const latencyMs = Date.now() - stepStart;
     if (!inline?.data) {
-      setGeminiDiagnostic({
+      return {
         ok: false,
         status: 502,
         code: 'EMPTY_AUDIO',
         message: 'Gemini API вернул ответ без inlineData аудио.',
-        model: GEMINI_TTS_LEGACY_MODEL,
-      });
-      return { ok: false, provider: 'gemini_tts', status: 502, reason: 'EMPTY_AUDIO', latencyMs };
+        latencyMs,
+        endpoint: 'generateContent',
+      };
     }
 
     const rawBytes = decodeBase64ToBytes(inline.data);
     if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_AUDIO_BYTES) {
-      return { ok: false, provider: 'gemini_tts', status: 502, reason: 'BAD_AUDIO_SIZE', latencyMs };
+      return {
+        ok: false,
+        status: 502,
+        code: 'BAD_AUDIO_SIZE',
+        message: `Некорректный размер аудио (${rawBytes.byteLength} байт).`,
+        latencyMs,
+        endpoint: 'generateContent',
+      };
     }
     const normalized = normalizePlayableAudio(rawBytes, inline.mimeType || 'audio/L16;codec=pcm;rate=24000', true);
     if (!normalized) {
-      return { ok: false, provider: 'gemini_tts', status: 502, reason: 'INVALID_AUDIO', latencyMs };
+      return {
+        ok: false,
+        status: 502,
+        code: 'INVALID_AUDIO',
+        message: 'Не удалось декодировать аудио-контейнер от Gemini API.',
+        latencyMs,
+        endpoint: 'generateContent',
+      };
     }
-
-    clearUnavailable('gemini_tts');
-    setGeminiDiagnostic({
-      ok: true,
-      status: 200,
-      code: 'OK',
-      message: `${voiceName} · ${normalized.mimeType} · ${latencyMs}ms`,
-      model: GEMINI_TTS_LEGACY_MODEL,
-    });
     return {
       ok: true,
-      provider: 'gemini_tts',
-      voiceName,
-      bitrate: '24kHz-WAV',
       bytes: normalized.bytes,
       mimeType: normalized.mimeType,
       latencyMs,
+      ttfbMs: latencyMs,
+      endpoint: 'generateContent',
     };
   } catch (err: unknown) {
-    const latencyMs = Date.now() - startedAt;
     const isAbort = err instanceof Error && err.name === 'AbortError';
-    const reason = isAbort ? 'TIMEOUT_8S' : err instanceof Error ? err.message.slice(0, 80) : 'NETWORK_ERR';
-    setGeminiDiagnostic({
-      ok: false,
-      status: isAbort ? 504 : 502,
-      code: isAbort ? 'TIMEOUT' : 'NETWORK_ERR',
-      message: isAbort
-        ? `Таймаут ответа Gemini TTS (8с) для модели ${GEMINI_TTS_LEGACY_MODEL}`
-        : reason,
-      model: GEMINI_TTS_LEGACY_MODEL,
-    });
     return {
       ok: false,
-      provider: 'gemini_tts',
       status: isAbort ? 504 : 502,
-      reason,
-      latencyMs,
+      code: isAbort ? 'TIMEOUT_25S' : 'NETWORK_ERR',
+      message: isAbort
+        ? `Таймаут ответа Gemini TTS (25с) для модели ${GEMINI_TTS_LEGACY_MODEL}`
+        : err instanceof Error
+          ? err.message.slice(0, 180)
+          : 'NETWORK_ERR',
+      latencyMs: Date.now() - stepStart,
+      endpoint: 'generateContent',
     };
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function synthesizeGeminiTts(
+function formatModelErrorEntry(e: GeminiModelError): string {
+  const ttfbPart = typeof e.ttfbMs === 'number' ? `, TTFB ${e.ttfbMs}мс` : '';
+  return `[${e.model}: HTTP ${e.status} ${e.code} (${e.latencyMs}мс${ttfbPart})${e.message ? ` — ${e.message}` : ''}]`;
+}
+
+async function runGeminiLegacyAttempt(
+  apiKey: string,
   text: string,
-  character: VoiceCharacterMode,
-  gender: unknown,
-  femaleGeminiVoice: FemaleGeminiVoiceChoice,
-  requestedVoice: unknown,
-  env: CloudTtsEnv,
-): Promise<StepResult> {
-  const apiKey = env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    const msg = 'Серверный GEMINI_API_KEY не задан. Добавьте ключ Google AI Studio в секреты сервера (Settings → Secrets / wrangler secret put GEMINI_API_KEY).';
-    setGeminiDiagnostic({ ok: false, status: 503, code: 'NO_GEMINI_API_KEY', message: msg, model: GEMINI_TTS_MODEL });
-    return { ok: false, provider: 'gemini_tts', status: 503, reason: 'NO_GEMINI_API_KEY', latencyMs: 0 };
-  }
-  const cachedErr = getUnavailableReason('gemini_tts');
-  if (cachedErr) {
-    return { ok: false, provider: 'gemini_tts', status: 503, reason: `cached:${cachedErr}`, latencyMs: 0 };
-  }
-
-  const startedAt = Date.now();
-  const { nativeVoice, interactionsVoice, style } = pickGeminiVoiceProfile(
-    character,
-    gender,
-    femaleGeminiVoice,
-    requestedVoice,
-  );
-
-  // Use gemini-2.5-flash-preview-tts REST path first when caller specifically requested Aoede/Leda/Orus
-  // (voices exposed on prebuiltVoiceConfig), OR fall back to it if Interactions API returns 400/404.
-  const prefersDirectPrebuilt = nativeVoice === 'Aoede' || nativeVoice === 'Leda' || nativeVoice === 'Orus';
-  if (prefersDirectPrebuilt) {
-    const directRes = await synthesizeGeminiLegacyGenerateContent(apiKey, text, nativeVoice, style, startedAt);
-    if (directRes.ok) return directRes;
-    if (directRes.status !== 400 && directRes.status !== 404) {
-      return directRes;
+  voiceName: GeminiNativeVoiceName,
+  style: string,
+  startedAt: number,
+  priorError?: GeminiModelError,
+  updateGlobalDiag = true,
+): Promise<{ result: StepResult; modelError?: GeminiModelError }> {
+  // Prefer SSE streaming first for faster time-to-first-audio; fall back to unary only on unsupported/empty SSE
+  let attempt = await callGeminiLegacyStreamSse(apiKey, text, voiceName, style);
+  if (
+    !attempt.ok &&
+    (attempt.status === 400 ||
+      attempt.status === 404 ||
+      attempt.status === 405 ||
+      attempt.code === 'EMPTY_AUDIO' ||
+      attempt.code === 'NO_STREAM_BODY')
+  ) {
+    const unary = await callGeminiLegacyUnary(apiKey, text, voiceName, style);
+    if (unary.ok) {
+      attempt = unary;
+    } else {
+      attempt = {
+        ...unary,
+        latencyMs: attempt.latencyMs + unary.latencyMs,
+      };
     }
   }
+
+  if (attempt.ok) {
+    const modeTag = attempt.endpoint === 'streamGenerateContent_sse' ? 'SSE' : 'REST';
+    const ttfbTag = typeof attempt.ttfbMs === 'number' ? ` · TTFB ${attempt.ttfbMs}ms` : '';
+    const msg = `${voiceName} (${modeTag}) · ${attempt.mimeType} · ${attempt.bytes.byteLength}B · ${attempt.latencyMs}ms${ttfbTag}`;
+    recordModelSuccess(
+      GEMINI_TTS_LEGACY_MODEL,
+      attempt.endpoint,
+      attempt.latencyMs,
+      attempt.ttfbMs,
+      attempt.mimeType,
+      attempt.bytes.byteLength,
+      msg,
+    );
+    clearUnavailable('gemini_tts');
+    if (updateGlobalDiag) {
+      setGeminiDiagnostic({
+        ok: true,
+        status: 200,
+        code: 'OK',
+        message: msg,
+        model: GEMINI_TTS_LEGACY_MODEL,
+        ttfbMs: attempt.ttfbMs,
+        ...(priorError ? { modelErrors: [priorError] } : {}),
+      });
+    }
+    return {
+      result: {
+        ok: true,
+        provider: 'gemini_tts',
+        voiceName,
+        bitrate: '24kHz-WAV',
+        bytes: attempt.bytes,
+        mimeType: attempt.mimeType,
+        latencyMs: Date.now() - startedAt,
+        model: GEMINI_TTS_LEGACY_MODEL,
+        ttfbMs: attempt.ttfbMs,
+      },
+    };
+  }
+
+  const cooldownMs =
+    attempt.status === 401 || attempt.status === 403 || attempt.status === 404 || attempt.status === 400 || attempt.status === 504 || attempt.status === 429
+      ? MODEL_CIRCUIT_BREAKER_MS
+      : 60_000;
+  recordModelFailure(
+    GEMINI_TTS_LEGACY_MODEL,
+    attempt.endpoint,
+    attempt.status,
+    attempt.code,
+    attempt.message,
+    attempt.latencyMs,
+    cooldownMs,
+  );
+  if (attempt.status === 401 || attempt.status === 403) {
+    markUnavailable('gemini_tts', `HTTP_${attempt.status}`, 60_000);
+  }
+  const currentErr: GeminiModelError = {
+    model: GEMINI_TTS_LEGACY_MODEL,
+    status: attempt.status,
+    code: attempt.code,
+    message: attempt.message,
+    latencyMs: attempt.latencyMs,
+    endpoint: attempt.endpoint,
+  };
+  const modelErrors = priorError ? [priorError, currentErr] : [currentErr];
+  if (updateGlobalDiag) {
+    setGeminiDiagnostic({
+      ok: false,
+      status: attempt.status,
+      code: attempt.code,
+      message: modelErrors.map(formatModelErrorEntry).join(' | '),
+      model: modelErrors.map((e) => e.model).join(' + '),
+      modelErrors,
+    });
+  }
+  return {
+    modelError: currentErr,
+    result: {
+      ok: false,
+      provider: 'gemini_tts',
+      status: attempt.status,
+      reason: modelErrors
+        .map((e) => `${e.model}:${e.code}(${e.latencyMs}ms${e.message ? `:${e.message.slice(0, 110)}` : ''})`)
+        .join(' | '),
+      latencyMs: Date.now() - startedAt,
+    },
+  };
+}
+
+async function runGeminiInteractionsAttempt(
+  apiKey: string,
+  text: string,
+  nativeVoice: GeminiNativeVoiceName,
+  interactionsVoice: 'Zephyr' | 'Kore' | 'Charon' | 'Fenrir' | 'Puck',
+  style: string,
+  startedAt: number,
+  priorError?: GeminiModelError,
+  updateGlobalDiag = true,
+): Promise<{ result: StepResult; modelError?: GeminiModelError }> {
+  const stepStart = Date.now();
+  const fail = (status: number, code: string, message: string, cooldownMs = MODEL_CIRCUIT_BREAKER_MS) => {
+    const latencyMs = Date.now() - stepStart;
+    recordModelFailure(GEMINI_TTS_MODEL, 'interactions', status, code, message, latencyMs, cooldownMs);
+    if (status === 401 || status === 403) {
+      markUnavailable('gemini_tts', `HTTP_${status}`, 60_000);
+    }
+    const currentErr: GeminiModelError = {
+      model: GEMINI_TTS_MODEL,
+      status,
+      code,
+      message,
+      latencyMs,
+      endpoint: 'interactions',
+    };
+    const modelErrors = priorError ? [priorError, currentErr] : [currentErr];
+    if (updateGlobalDiag) {
+      setGeminiDiagnostic({
+        ok: false,
+        status,
+        code,
+        message: modelErrors.map(formatModelErrorEntry).join(' | '),
+        model: modelErrors.map((e) => e.model).join(' + '),
+        modelErrors,
+      });
+    }
+    return {
+      modelError: currentErr,
+      result: {
+        ok: false as const,
+        provider: 'gemini_tts',
+        status,
+        reason: modelErrors
+          .map((e) => `${e.model}:${e.code}(${e.latencyMs}ms${e.message ? `:${e.message.slice(0, 110)}` : ''})`)
+          .join(' | '),
+        latencyMs: Date.now() - startedAt,
+      },
+    };
+  };
 
   try {
     const audioAi = getGeminiAudioClient(apiKey);
@@ -966,76 +1554,275 @@ async function synthesizeGeminiTts(
         store: false,
       }),
       GEMINI_TIMEOUT_MS,
-      '8S',
+      '25S',
     );
 
-    const latencyMs = Date.now() - startedAt;
+    const stepLatencyMs = Date.now() - stepStart;
     const audio = interaction.output_audio;
     if (!audio?.data) {
-      return synthesizeGeminiLegacyGenerateContent(apiKey, text, nativeVoice, style, startedAt);
+      return fail(502, 'EMPTY_AUDIO', 'Interactions API вернул ответ без output_audio.');
     }
     const rawBytes = decodeBase64ToBytes(audio.data);
     if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_AUDIO_BYTES) {
-      return { ok: false, provider: 'gemini_tts', status: 502, reason: 'BAD_AUDIO_SIZE', latencyMs };
+      return fail(502, 'BAD_AUDIO_SIZE', `Некорректный размер аудио (${rawBytes.byteLength} байт).`);
     }
     const normalized = normalizePlayableAudio(rawBytes, audio.mime_type || 'audio/wav', true);
     if (!normalized) {
-      return { ok: false, provider: 'gemini_tts', status: 502, reason: 'INVALID_AUDIO', latencyMs };
+      return fail(502, 'INVALID_AUDIO', 'Не удалось декодировать аудио-контейнер от Interactions API.');
     }
+    const msg = `${nativeVoice} (${interactionsVoice}) · ${normalized.mimeType} · ${normalized.bytes.byteLength}B · ${stepLatencyMs}ms`;
+    recordModelSuccess(
+      GEMINI_TTS_MODEL,
+      'interactions',
+      stepLatencyMs,
+      stepLatencyMs,
+      normalized.mimeType,
+      normalized.bytes.byteLength,
+      msg,
+    );
     clearUnavailable('gemini_tts');
+    if (updateGlobalDiag) {
+      setGeminiDiagnostic({
+        ok: true,
+        status: 200,
+        code: 'OK',
+        message: msg,
+        model: GEMINI_TTS_MODEL,
+        ttfbMs: stepLatencyMs,
+        ...(priorError ? { modelErrors: [priorError] } : {}),
+      });
+    }
+    return {
+      result: {
+        ok: true,
+        provider: 'gemini_tts',
+        voiceName: nativeVoice,
+        bitrate: normalized.mimeType === 'audio/wav' ? '24kHz-WAV' : 'HD',
+        bytes: normalized.bytes,
+        mimeType: normalized.mimeType,
+        latencyMs: Date.now() - startedAt,
+        model: GEMINI_TTS_MODEL,
+        ttfbMs: stepLatencyMs,
+      },
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg.startsWith('TIMEOUT_')) {
+      return fail(504, 'TIMEOUT_25S', `Таймаут Gemini Native Audio (25с) на модели ${GEMINI_TTS_MODEL}.`);
+    }
+    const info = extractGeminiError(err);
+    const cooldownMs =
+      info.status === 401 || info.status === 403 || info.status === 404 || info.status === 400 || info.status === 429
+        ? MODEL_CIRCUIT_BREAKER_MS
+        : 60_000;
+    return fail(info.status, info.code || `HTTP_${info.status}`, info.message || `HTTP ${info.status}`, cooldownMs);
+  }
+}
+
+async function synthesizeGeminiTts(
+  text: string,
+  character: VoiceCharacterMode,
+  gender: unknown,
+  femaleGeminiVoice: FemaleGeminiVoiceChoice,
+  requestedVoice: unknown,
+  env: CloudTtsEnv,
+): Promise<StepResult> {
+  const apiKey = env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    const msg = 'Серверный GEMINI_API_KEY не задан. Добавьте ключ Google AI Studio в секреты сервера (Settings → Secrets / wrangler secret put GEMINI_API_KEY).';
+    setGeminiDiagnostic({ ok: false, status: 503, code: 'NO_GEMINI_API_KEY', message: msg, model: GEMINI_TTS_MODEL });
+    return { ok: false, provider: 'gemini_tts', status: 503, reason: 'NO_GEMINI_API_KEY', latencyMs: 0 };
+  }
+  const authErr = getUnavailableReason('gemini_tts');
+  if (authErr) {
+    return { ok: false, provider: 'gemini_tts', status: 503, reason: `cached:${authErr}`, latencyMs: 0 };
+  }
+
+  const startedAt = Date.now();
+  const { nativeVoice, interactionsVoice, style } = pickGeminiVoiceProfile(
+    character,
+    gender,
+    femaleGeminiVoice,
+    requestedVoice,
+  );
+  // Always prefer fast gemini-3.8-flash-lite-tts (~2s real 24kHz WAV) even on cold Workers;
+  // live probe proved gemini-2.5-flash-preview-tts can hang >25s on SSE and block Aoede/Leda/Orus.
+  let ordered: Array<typeof GEMINI_TTS_MODEL | typeof GEMINI_TTS_LEGACY_MODEL> = [
+    GEMINI_TTS_MODEL,
+    GEMINI_TTS_LEGACY_MODEL,
+  ];
+  if (preferredFastestModel) {
+    const pinnedHealth = getOrCreateModelHealth(preferredFastestModel);
+    if (pinnedHealth.cooldownUntil <= Date.now()) {
+      ordered =
+        preferredFastestModel === GEMINI_TTS_LEGACY_MODEL
+          ? [GEMINI_TTS_LEGACY_MODEL, GEMINI_TTS_MODEL]
+          : [GEMINI_TTS_MODEL, GEMINI_TTS_LEGACY_MODEL];
+    }
+  }
+
+  // Push models confirmed absent in ListModels to the end
+  ordered.sort((a, b) => {
+    const ha = getOrCreateModelHealth(a);
+    const hb = getOrCreateModelHealth(b);
+    const aAbsent = ha.availableInList === false ? 1 : 0;
+    const bAbsent = hb.availableInList === false ? 1 : 0;
+    return aAbsent - bAbsent;
+  });
+
+  // Skip models currently in circuit-breaker cooldown (unless ALL are in cooldown — then return honest cached errors)
+  const now = Date.now();
+  const activeModels = ordered.filter((m) => getOrCreateModelHealth(m).cooldownUntil <= now);
+  if (activeModels.length === 0) {
+    const cachedErrors: GeminiModelError[] = ordered.map((m) => {
+      const h = getOrCreateModelHealth(m);
+      return {
+        model: m,
+        status: h.lastStatus ?? 503,
+        code: h.lastCode ?? 'COOLDOWN',
+        message: `${h.lastMessage ?? 'в паузе'} (пауза ещё ${Math.max(1, Math.round((h.cooldownUntil - now) / 1000))}с)`,
+        latencyMs: h.lastLatencyMs ?? 0,
+        endpoint: h.endpoint,
+      };
+    });
+    const combinedMessage = cachedErrors.map(formatModelErrorEntry).join(' | ');
+    setGeminiDiagnostic({
+      ok: false,
+      status: cachedErrors[0].status,
+      code: 'ALL_MODELS_COOLDOWN',
+      message: combinedMessage,
+      model: ordered.join(' + '),
+      modelErrors: cachedErrors,
+    });
+    return {
+      ok: false,
+      provider: 'gemini_tts',
+      status: cachedErrors[0].status,
+      reason: cachedErrors.map((e) => `${e.model}:${e.code}`).join(' | '),
+      latencyMs: 0,
+    };
+  }
+
+  let priorError: GeminiModelError | undefined;
+  let lastResult: StepResult | null = null;
+
+  for (let i = 0; i < activeModels.length; i += 1) {
+    const model = activeModels[i];
+    const out =
+      model === GEMINI_TTS_LEGACY_MODEL
+        ? await runGeminiLegacyAttempt(apiKey, text, nativeVoice, style, startedAt, priorError, true)
+        : await runGeminiInteractionsAttempt(
+            apiKey,
+            text,
+            nativeVoice,
+            interactionsVoice,
+            style,
+            startedAt,
+            priorError,
+            true,
+          );
+    if (out.result.ok) {
+      return out.result;
+    }
+    lastResult = out.result;
+    priorError = out.modelError;
+    // Do not retry second model on auth error (same key fails everywhere)
+    if (out.result.status === 401 || out.result.status === 403) {
+      return out.result;
+    }
+  }
+
+  return lastResult ?? { ok: false, provider: 'gemini_tts', status: 502, reason: 'NO_GEMINI_MODEL', latencyMs: Date.now() - startedAt };
+}
+
+/**
+ * Live diagnostic probe triggered by the «Проверить» button:
+ * - Queries ListModels to discover actual audio/TTS models on the current key
+ * - Probes BOTH candidate models in parallel with the full 25s timeout (no 8s cutoff!)
+ * - Updates per-model circuit breakers and pins the fastest working model
+ */
+export async function handleCloudTtsProbeRequest(env: CloudTtsEnv): Promise<Response> {
+  const apiKey = env.GEMINI_API_KEY?.trim();
+  const checkedAt = new Date().toISOString();
+  if (!apiKey) {
+    const msg = 'Переменная GEMINI_API_KEY не задана на сервере.';
+    setGeminiDiagnostic({ ok: false, status: 503, code: 'NO_GEMINI_API_KEY', message: msg, model: GEMINI_TTS_MODEL });
+    return jsonResponse(
+      {
+        ok: false,
+        geminiConfigured: false,
+        error: msg,
+        preferredFastestModel: null,
+        geminiTimeoutMs: GEMINI_TIMEOUT_MS,
+        listModels: null,
+        geminiModels: getModelHealthSnapshot(),
+        lastGeminiDiagnostic,
+        checkedAt,
+      },
+      503,
+    );
+  }
+
+  // Clear stale cooldowns so the explicit «Проверить» click always runs a fresh live probe
+  clearUnavailable('gemini_tts');
+  for (const m of [GEMINI_TTS_MODEL, GEMINI_TTS_LEGACY_MODEL]) {
+    getOrCreateModelHealth(m).cooldownUntil = 0;
+    getOrCreateModelHealth(m).inCooldown = false;
+  }
+
+  const probeText = 'Привет!';
+  const probeStyle = buildGeminiDirectorStyle('Aoede');
+  const probeStart = Date.now();
+
+  const [listModels, interactionsProbe, legacyProbe] = await Promise.all([
+    fetchGeminiAudioModelsList(apiKey),
+    runGeminiInteractionsAttempt(apiKey, probeText, 'Zephyr', 'Zephyr', buildGeminiDirectorStyle('Zephyr'), probeStart, undefined, false),
+    runGeminiLegacyAttempt(apiKey, probeText, 'Aoede', probeStyle, probeStart, undefined, false),
+  ]);
+
+  lastProbeAt = new Date().toISOString();
+  const models = getModelHealthSnapshot();
+  const working = models
+    .filter((m) => m.ok === true && typeof m.lastLatencyMs === 'number')
+    .sort((a, b) => (a.lastLatencyMs ?? Infinity) - (b.lastLatencyMs ?? Infinity));
+
+  preferredFastestModel = working[0]?.model ?? null;
+
+  if (working.length > 0) {
+    const best = working[0];
     setGeminiDiagnostic({
       ok: true,
       status: 200,
       code: 'OK',
-      message: `${nativeVoice} (${interactionsVoice}) · ${normalized.mimeType} · ${latencyMs}ms`,
-      model: GEMINI_TTS_MODEL,
+      message: `Самая быстрая модель: ${best.model} (${best.lastLatencyMs}мс${typeof best.lastTtfbMs === 'number' ? `, TTFB ${best.lastTtfbMs}мс` : ''})`,
+      model: best.model,
+      ttfbMs: best.lastTtfbMs,
     });
-    return {
-      ok: true,
-      provider: 'gemini_tts',
-      voiceName: nativeVoice,
-      bitrate: normalized.mimeType === 'audio/wav' ? '24kHz-WAV' : 'HD',
-      bytes: normalized.bytes,
-      mimeType: normalized.mimeType,
-      latencyMs,
-    };
-  } catch (err: unknown) {
-    const latencyMs = Date.now() - startedAt;
-    const msg = err instanceof Error ? err.message : '';
-    if (msg.startsWith('TIMEOUT_')) {
-      markUnavailable('gemini_tts', 'TIMEOUT_8S', 45_000);
-      setGeminiDiagnostic({
-        ok: false,
-        status: 504,
-        code: 'TIMEOUT_8S',
-        message: `Таймаут Gemini Native Audio (8с) на модели ${GEMINI_TTS_MODEL}.`,
-        model: GEMINI_TTS_MODEL,
-      });
-      return { ok: false, provider: 'gemini_tts', status: 504, reason: 'TIMEOUT_8S', latencyMs };
-    }
-    const info = extractGeminiError(err);
-    // If Interactions API rejects audio model (400/404), try generateContent REST fallback once
-    if (!prefersDirectPrebuilt && (info.status === 400 || info.status === 404)) {
-      return synthesizeGeminiLegacyGenerateContent(apiKey, text, nativeVoice, style, startedAt);
-    }
+  } else {
+    const errors: GeminiModelError[] = [
+      interactionsProbe.modelError,
+      legacyProbe.modelError,
+    ].filter((e): e is GeminiModelError => Boolean(e));
     setGeminiDiagnostic({
       ok: false,
-      status: info.status,
-      code: info.code || `HTTP_${info.status}`,
-      message: info.message || `HTTP ${info.status}`,
-      model: GEMINI_TTS_MODEL,
+      status: errors[0]?.status ?? 502,
+      code: errors.some((e) => e.code.includes('TIMEOUT')) ? 'TIMEOUT_25S' : (errors[0]?.code ?? 'ALL_FAILED'),
+      message: errors.map(formatModelErrorEntry).join(' | '),
+      model: errors.map((e) => e.model).join(' + ') || `${GEMINI_TTS_MODEL} + ${GEMINI_TTS_LEGACY_MODEL}`,
+      modelErrors: errors,
     });
-    if (info.status === 404 || info.status === 403 || info.status === 401 || info.status === 429) {
-      markUnavailable('gemini_tts', `HTTP_${info.status}`, 60_000);
-    }
-    return {
-      ok: false,
-      provider: 'gemini_tts',
-      status: info.status,
-      reason: `${info.code || `HTTP_${info.status}`}:${(info.message || '').slice(0, 80)}`,
-      latencyMs,
-    };
   }
+
+  return jsonResponse({
+    ok: working.length > 0,
+    geminiConfigured: true,
+    preferredFastestModel,
+    geminiTimeoutMs: GEMINI_TIMEOUT_MS,
+    listModels,
+    geminiModels: models,
+    lastGeminiDiagnostic,
+    checkedAt: lastProbeAt,
+  });
 }
 
 async function synthesizeOpenAiTts(
@@ -1056,7 +1843,7 @@ async function synthesizeOpenAiTts(
   try {
     const upstream = await fetch(OPENAI_TTS_ENDPOINT, {
       method: 'POST',
-      redirect: 'error',
+      redirect: 'manual',
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
@@ -1074,6 +1861,9 @@ async function synthesizeOpenAiTts(
       signal: controller.signal,
     });
     const latencyMs = Date.now() - startedAt;
+    if (isRedirectStatus(upstream.status)) {
+      return { ok: false, provider: 'openai_tts', status: 502, reason: `REDIRECT_${upstream.status}`, latencyMs };
+    }
     if (!upstream.ok) {
       return { ok: false, provider: 'openai_tts', status: upstream.status, reason: `HTTP_${upstream.status}`, latencyMs };
     }
@@ -1130,7 +1920,7 @@ async function synthesizeExternal(
       provider === 'fish_audio'
         ? await fetch(FISH_AUDIO_ENDPOINT, {
             method: 'POST',
-            redirect: 'error',
+            redirect: 'manual',
             headers: {
               Authorization: `Bearer ${apiKey}`,
               'Content-Type': 'application/json',
@@ -1141,7 +1931,7 @@ async function synthesizeExternal(
           })
         : await fetch(`${ELEVENLABS_ORIGIN}/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
             method: 'POST',
-            redirect: 'error',
+            redirect: 'manual',
             headers: {
               'xi-api-key': apiKey,
               'Content-Type': 'application/json',
@@ -1156,6 +1946,9 @@ async function synthesizeExternal(
           });
 
     const latencyMs = Date.now() - startedAt;
+    if (isRedirectStatus(upstream.status)) {
+      return { ok: false, provider, status: 502, reason: `REDIRECT_${upstream.status}`, latencyMs };
+    }
     if (!upstream.ok) {
       return { ok: false, provider, status: upstream.status, reason: `HTTP_${upstream.status}`, latencyMs };
     }
@@ -1205,7 +1998,7 @@ async function synthesizeGoogleTranslateTts(text: string): Promise<StepResult> {
       const url = `${GOOGLE_TTS_ORIGIN}?ie=UTF-8&client=tw-ob&tl=ru&q=${encodeURIComponent(chunk)}`;
       const upstream = await fetch(url, {
         method: 'GET',
-        redirect: 'error',
+        redirect: 'manual',
         headers: {
           'User-Agent': FIREFOX_UA,
           Accept: 'audio/mpeg,audio/*;q=0.8',
@@ -1213,6 +2006,15 @@ async function synthesizeGoogleTranslateTts(text: string): Promise<StepResult> {
         },
         signal: controller.signal,
       });
+      if (isRedirectStatus(upstream.status)) {
+        return {
+          ok: false,
+          provider: 'google_tts',
+          status: 502,
+          reason: `REDIRECT_${upstream.status}`,
+          latencyMs: Date.now() - startedAt,
+        };
+      }
       if (!upstream.ok) {
         return {
           ok: false,
@@ -1265,6 +2067,11 @@ export async function handleCloudTtsStatusRequest(env: CloudTtsEnv): Promise<Res
     geminiConfigured,
     geminiModel: GEMINI_TTS_MODEL,
     geminiFallbackModel: GEMINI_TTS_LEGACY_MODEL,
+    preferredFastestModel,
+    geminiTimeoutMs: GEMINI_TIMEOUT_MS,
+    geminiModels: getModelHealthSnapshot(),
+    lastListModels: lastListModelsSummary,
+    lastProbeAt,
     geminiVoices: ['Aoede', 'Leda', 'Zephyr', 'Kore', 'Charon', 'Orus', 'Fenrir'],
     lastGeminiDiagnostic: lastGeminiDiagnostic ?? (
       geminiConfigured
@@ -1329,7 +2136,9 @@ export async function handleCloudTtsSynthesize(
   const tryStep = async (stepFn: () => Promise<StepResult>): Promise<{ response: Response | null; res: StepResult }> => {
     const res = await stepFn();
     if (res.ok) {
-      attempts.push(`${res.provider}(${res.voiceName},${res.bitrate}):OK(${res.latencyMs}ms)`);
+      const modelTag = res.model ? `,${res.model}` : '';
+      const ttfbTag = typeof res.ttfbMs === 'number' ? `,TTFB=${res.ttfbMs}ms` : '';
+      attempts.push(`${res.provider}(${res.voiceName},${res.bitrate}${modelTag}${ttfbTag}):OK(${res.latencyMs}ms)`);
       return {
         res,
         response: audioResponse(
@@ -1340,6 +2149,8 @@ export async function handleCloudTtsSynthesize(
           res.bitrate,
           Date.now() - totalStart,
           attempts,
+          res.model,
+          res.ttfbMs,
         ),
       };
     }

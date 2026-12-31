@@ -46,6 +46,39 @@ export interface GeminiDiagnosticStatus {
   code: string;
   message: string;
   model: string;
+  modelErrors?: Array<{
+    model: string;
+    status: number;
+    code: string;
+    message: string;
+    latencyMs: number;
+  }>;
+  checkedAt: string;
+}
+
+export interface GeminiModelHealthStatus {
+  model: string;
+  endpoint: 'interactions' | 'streamGenerateContent_sse' | 'generateContent';
+  cooldownUntil: number;
+  inCooldown: boolean;
+  availableInList: boolean | null;
+  ok: boolean | null;
+  lastStatus: number | null;
+  lastCode: string | null;
+  lastMessage: string | null;
+  lastLatencyMs: number | null;
+  lastTtfbMs: number | null;
+  mimeType: string | null;
+  audioBytes: number | null;
+  checkedAt: string | null;
+}
+
+export interface ListModelsStatus {
+  ok: boolean;
+  status: number;
+  audioModels: string[];
+  error: string | null;
+  latencyMs: number;
   checkedAt: string;
 }
 
@@ -53,6 +86,11 @@ export interface CloudTtsStatus {
   geminiConfigured: boolean;
   geminiModel?: string;
   geminiFallbackModel?: string;
+  preferredFastestModel?: string | null;
+  geminiTimeoutMs?: number;
+  geminiModels?: GeminiModelHealthStatus[];
+  lastListModels?: ListModelsStatus | null;
+  lastProbeAt?: string | null;
   geminiVoices?: AgentGeminiVoice[];
   lastGeminiDiagnostic?: GeminiDiagnosticStatus | null;
   openaiConfigured?: boolean;
@@ -106,6 +144,8 @@ interface FetchedAudio {
   voiceName: string;
   bitrate: string;
   latencyMs: number;
+  ttfbMs?: number | null;
+  model?: string;
   httpStatus: number;
   attempts: string;
   fromCache: boolean;
@@ -124,7 +164,7 @@ interface MasteringChain {
 const FADE_IN_SEC = 0.025;
 const FADE_OUT_SEC = 0.03;
 const WATCHDOG_TIMEOUT_MS = 1500;
-const CLOUD_TIMEOUT_MS = 16_000;
+const CLOUD_TIMEOUT_MS = 28_000;
 const STT_RELEASE_COOLDOWN_MS = 150;
 const MEM_CACHE_LIMIT = 25;
 const IDB_CACHE_LIMIT = 40;
@@ -525,7 +565,9 @@ function formatProviderHumanName(provider: string, voiceName: string, bitrate = 
 function formatProviderBadge(fetched: FetchedAudio): string {
   const latency = fetched.fromCache ? '0 мс · кэш' : `${(fetched.latencyMs / 1000).toFixed(1)}с`;
   if (fetched.provider === 'gemini_tts') {
-    return `✅ Gemini Native TTS (${fetched.voiceName || 'Aoede'} · ${fetched.mimeType} · ${latency})`;
+    const modelTag = fetched.model ? ` · ${fetched.model}` : '';
+    const ttfbTag = typeof fetched.ttfbMs === 'number' ? ` · TTFB ${fetched.ttfbMs}мс` : '';
+    return `✅ Gemini Native TTS (${fetched.voiceName || 'Aoede'}${modelTag} · ${fetched.mimeType} · ${latency}${ttfbTag})`;
   }
   const label = formatProviderHumanName(fetched.provider, fetched.voiceName, fetched.bitrate);
   return `${label} · ${latency} · ${fetched.mimeType}`;
@@ -807,7 +849,7 @@ function cleanTextForSpeech(raw: string): string {
 }
 
 function chunkText(text: string): string[] {
-  return smartChunkForSpeech(text, 180, 360);
+  return smartChunkForSpeech(text, 90, 320);
 }
 
 function clearWatchdog(): void {
@@ -965,6 +1007,11 @@ export async function fetchCloudTtsStatus(): Promise<CloudTtsStatus> {
       geminiConfigured: Boolean(data.geminiConfigured),
       geminiModel: data.geminiModel,
       geminiFallbackModel: data.geminiFallbackModel,
+      preferredFastestModel: data.preferredFastestModel ?? null,
+      geminiTimeoutMs: data.geminiTimeoutMs,
+      geminiModels: Array.isArray(data.geminiModels) ? data.geminiModels : undefined,
+      lastListModels: data.lastListModels ?? null,
+      lastProbeAt: data.lastProbeAt ?? null,
       geminiVoices: Array.isArray(data.geminiVoices) ? data.geminiVoices : undefined,
       lastGeminiDiagnostic: data.lastGeminiDiagnostic ?? null,
       openaiConfigured: Boolean(data.openaiConfigured),
@@ -980,6 +1027,30 @@ export async function fetchCloudTtsStatus(): Promise<CloudTtsStatus> {
       fishAudioConfigured: false,
       elevenlabsConfigured: false,
     };
+  }
+}
+
+export async function probeGeminiTtsModels(): Promise<CloudTtsStatus> {
+  try {
+    const res = await fetch('/api/agent/tts/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+    });
+    const data = (await res.json()) as Partial<CloudTtsStatus> & { listModels?: ListModelsStatus | null; checkedAt?: string | null };
+    const status = await fetchCloudTtsStatus();
+    return {
+      ...status,
+      geminiConfigured: typeof data.geminiConfigured === 'boolean' ? data.geminiConfigured : status.geminiConfigured,
+      preferredFastestModel: data.preferredFastestModel ?? status.preferredFastestModel ?? null,
+      geminiTimeoutMs: data.geminiTimeoutMs ?? status.geminiTimeoutMs,
+      geminiModels: Array.isArray(data.geminiModels) ? data.geminiModels : status.geminiModels,
+      lastListModels: data.listModels ?? status.lastListModels ?? null,
+      lastProbeAt: data.checkedAt ?? status.lastProbeAt ?? null,
+      lastGeminiDiagnostic: data.lastGeminiDiagnostic ?? status.lastGeminiDiagnostic ?? null,
+    };
+  } catch {
+    return fetchCloudTtsStatus();
   }
 }
 
@@ -1110,6 +1181,9 @@ async function fetchServerTtsChunk(
       res.headers.get('x-tts-bitrate') || (magicMime === 'audio/wav' ? '24kHz-WAV' : winner === 'edge_tts' ? '96kbps' : '');
     const srvLatency = Number.parseInt(res.headers.get('x-tts-latency') || '', 10);
     const latencyMs = Number.isFinite(srvLatency) && srvLatency >= 0 ? srvLatency : elapsed;
+    const srvTtfb = Number.parseInt(res.headers.get('x-tts-ttfb') || '', 10);
+    const ttfbMs = Number.isFinite(srvTtfb) && srvTtfb >= 0 ? srvTtfb : null;
+    const model = res.headers.get('x-tts-model') || undefined;
 
     void writePhraseCache(cacheKey, rawBytes, magicMime, winner, voiceName, bitrate);
 
@@ -1122,6 +1196,8 @@ async function fetchServerTtsChunk(
         voiceName,
         bitrate,
         latencyMs,
+        ttfbMs,
+        model,
         httpStatus: res.status,
         attempts,
         fromCache: false,
@@ -1133,7 +1209,7 @@ async function fetchServerTtsChunk(
     return {
       ok: false,
       error: isAbort
-        ? 'Таймаут облачного HD-голоса (16с)'
+        ? 'Таймаут облачного HD-голоса (28с)'
         : 'Сетевая ошибка запроса /api/agent/tts',
       status: isAbort ? 504 : 0,
     };

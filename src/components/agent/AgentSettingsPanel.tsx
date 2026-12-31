@@ -72,6 +72,7 @@ import {
   getVoiceStatus,
   playReactionClip,
   playSpeakerTestChime,
+  probeGeminiTtsModels,
   refreshVoices,
   speakText,
   stopSpeaking,
@@ -144,6 +145,7 @@ export function AgentSettingsPanel({
   const [clipError, setClipError] = useState<string | null>(null);
   const [chimeFeedback, setChimeFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [refreshingVoices, setRefreshingVoices] = useState(false);
+  const [probingGemini, setProbingGemini] = useState(false);
   const [previewMood, setPreviewMood] = useState<AgentMood>('idle');
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [lessons, setLessons] = useState<LearnedLesson[]>(() => getLessonsSnapshot());
@@ -266,6 +268,16 @@ export function AgentSettingsPanel({
   const refreshCloudDiagnostics = async () => {
     const next = await fetchCloudTtsStatus();
     setCloudStatus(next);
+  };
+
+  const handleProbeGeminiModels = async () => {
+    setProbingGemini(true);
+    try {
+      const next = await probeGeminiTtsModels();
+      setCloudStatus(next);
+    } finally {
+      setProbingGemini(false);
+    }
   };
 
   const handleTestVoice = (overridePreset?: AgentPresetId) => {
@@ -801,25 +813,81 @@ export function AgentSettingsPanel({
                 </div>
                 <button
                   type="button"
-                  onClick={() => void refreshCloudDiagnostics()}
-                  className="ng-knowledge-button px-2 py-1 text-[11px] inline-flex items-center gap-1"
+                  disabled={probingGemini}
+                  onClick={() => void handleProbeGeminiModels()}
+                  className="ng-knowledge-button px-2.5 py-1 text-[11px] inline-flex items-center gap-1 disabled:opacity-60"
                 >
-                  <RefreshCw size={11} aria-hidden="true" />
-                  Проверить
+                  <RefreshCw size={11} className={probingGemini ? 'animate-spin' : ''} aria-hidden="true" />
+                  {probingGemini ? 'Проверка моделей…' : 'Проверить'}
                 </button>
               </div>
-              <div className="font-mono text-[11px] leading-relaxed space-y-1 text-warm-800 dark:text-amber-100/90 break-words">
+              <div className="font-mono text-[11px] leading-relaxed space-y-1.5 text-warm-800 dark:text-amber-100/90 break-words">
                 <div>
                   Ключ сервера (<code>GEMINI_API_KEY</code>):{' '}
                   <strong className={cloudStatus.geminiConfigured ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-300'}>
                     {cloudStatus.geminiConfigured ? 'задан' : 'не задан'}
                   </strong>
-                  {cloudStatus.geminiModel && (
-                    <span className="opacity-75">
-                      {' '}· модели: {cloudStatus.geminiModel} / {cloudStatus.geminiFallbackModel || 'gemini-2.5-flash-preview-tts'}
+                  {typeof cloudStatus.geminiTimeoutMs === 'number' && (
+                    <span className="opacity-75"> · таймаут: {Math.round(cloudStatus.geminiTimeoutMs / 1000)}с</span>
+                  )}
+                  {cloudStatus.preferredFastestModel && (
+                    <span className="text-emerald-700 dark:text-emerald-300 font-semibold">
+                      {' '}· закреплена быстрая: {cloudStatus.preferredFastestModel}
                     </span>
                   )}
                 </div>
+
+                {cloudStatus.lastListModels && (
+                  <div className="text-[10px] opacity-85">
+                    ListModels (HTTP {cloudStatus.lastListModels.status}, {cloudStatus.lastListModels.latencyMs}мс):{' '}
+                    {cloudStatus.lastListModels.ok
+                      ? cloudStatus.lastListModels.audioModels.length > 0
+                        ? `доступны аудио-модели: ${cloudStatus.lastListModels.audioModels.join(', ')}`
+                        : 'аудио/TTS модели не найдены в списке ключа'
+                      : cloudStatus.lastListModels.error || 'ошибка'}
+                  </div>
+                )}
+
+                {Array.isArray(cloudStatus.geminiModels) && cloudStatus.geminiModels.length > 0 && (
+                  <div className="grid grid-cols-1 gap-1.5 pt-1">
+                    {cloudStatus.geminiModels.map((m) => {
+                      const isPinned = cloudStatus.preferredFastestModel === m.model;
+                      return (
+                        <div
+                          key={m.model}
+                          className={`rounded-lg border px-2.5 py-1.5 text-[10px] leading-snug ${
+                            m.ok === true
+                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
+                              : m.ok === false
+                                ? 'border-rose-500/40 bg-rose-500/10 text-rose-900 dark:text-rose-200'
+                                : 'border-[color:var(--ng-border)] bg-black/[0.03] dark:bg-white/[0.03]'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1 font-semibold">
+                            <span>
+                              {m.model}
+                              {isPinned ? ' ★ быстрая' : ''}
+                            </span>
+                            <span>
+                              {m.ok === true && m.lastLatencyMs !== null
+                                ? `OK · ${m.lastLatencyMs}мс${typeof m.lastTtfbMs === 'number' ? ` (TTFB ${m.lastTtfbMs}мс)` : ''}`
+                                : m.ok === false
+                                  ? `HTTP ${m.lastStatus ?? '—'} · ${m.lastCode ?? 'ERR'}${m.lastLatencyMs !== null ? ` · ${m.lastLatencyMs}мс` : ''}`
+                                  : 'не проверялась'}
+                            </span>
+                          </div>
+                          <div className="opacity-85 mt-0.5">
+                            endpoint: {m.endpoint}
+                            {m.availableInList === false ? ' · отсутствует в ListModels' : m.availableInList === true ? ' · есть в ListModels' : ''}
+                            {m.inCooldown ? ' · пауза (circuit breaker)' : ''}
+                            {m.lastMessage ? ` · ${m.lastMessage}` : ''}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
                 {cloudStatus.lastGeminiDiagnostic && (
                   <div
                     className={

@@ -244,8 +244,8 @@ export function humanizeForSpeech(raw: string): string {
  */
 export function smartChunkForSpeech(
   text: string,
-  firstMaxChars = 180,
-  bodyMaxChars = 360,
+  firstMaxChars = 90,
+  bodyMaxChars = 320,
 ): string[] {
   const clean = text.trim();
   if (!clean) return [];
@@ -278,9 +278,21 @@ export function smartChunkForSpeech(
 
     if (!current) {
       if (s.length > limit) {
-        // Keep the first chunk fast only if the single sentence is super long (>240 chars)
-        if (isBuildingFirst && s.length > 240) {
-          pushLongSentence(s, limit);
+        // Keep the very first chunk snappy (60-90 chars) at a natural clause boundary when possible
+        if (isBuildingFirst) {
+          const commaCut = s.slice(0, limit + 1).search(/[,;:—–]\s+(?=[^,;:—–]*$)/);
+          if (commaCut >= 35) {
+            const firstPart = s.slice(0, commaCut + 1).trim();
+            const rest = s.slice(commaCut + 1).trim();
+            if (firstPart) chunks.push(firstPart);
+            if (rest.length > bodyMaxChars) {
+              pushLongSentence(rest, bodyMaxChars);
+            } else if (rest) {
+              current = rest;
+            }
+          } else {
+            pushLongSentence(s, limit);
+          }
         } else if (s.length > bodyMaxChars) {
           pushLongSentence(s, bodyMaxChars);
         } else {
