@@ -37,6 +37,7 @@ import {
   type Captured3DFrame,
   type ScannerMode,
 } from './LiveFaceScanner3D';
+import { HyprgromiaModal } from './HyprgromiaModal';
 import {
   blobToBase64,
   currentWeekKey,
@@ -123,6 +124,7 @@ export function FaceAesthetics({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scannerMode, setScannerMode] = useState<ScannerMode>('full3d');
+  const [hyprgromiaOpen, setHyprgromiaOpen] = useState(false);
 
   // Mode B (6 photos: 2 days × 3 angles) state
   const [expertBeforeDateKey, setExpertBeforeDateKey] = useState<string>('');
@@ -303,6 +305,10 @@ export function FaceAesthetics({
   }, [oracleSlots, urls]);
 
   const latest3DSet = useMemo(() => findLatest3DScannerSet(photos), [photos]);
+  const latestFrontPhoto = useMemo(() => {
+    const fronts = photos.filter((p) => p.angle === 'front').sort((a, b) => b.createdAt - a.createdAt);
+    return fronts[0] ?? null;
+  }, [photos]);
 
   // Auto-seed oracleSlots once when photos load and slots are empty
   const oracleSeededRef = useRef(false);
@@ -1108,6 +1114,14 @@ export function FaceAesthetics({
             </button>
             <button
               type="button"
+              onClick={() => setHyprgromiaOpen(true)}
+              className="px-3 py-2 text-xs font-semibold rounded-xl border border-amber-400/50 bg-amber-500/10 text-amber-800 dark:text-amber-200 cursor-pointer inline-flex items-center gap-1.5 hover:bg-amber-500/20 whitespace-nowrap"
+            >
+              <Sparkles size={14} aria-hidden="true" />
+              Hyprgromia
+            </button>
+            <button
+              type="button"
               onClick={() => fileRef.current?.click()}
               className="ng-knowledge-button px-3.5 py-2 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
             >
@@ -1625,6 +1639,12 @@ export function FaceAesthetics({
         onClose={() => setScannerOpen(false)}
         onCapturedFrames={handleCaptured3DFrames}
         onFallbackUpload={() => fileRef.current?.click()}
+      />
+
+      <HyprgromiaModal
+        open={hyprgromiaOpen}
+        onClose={() => setHyprgromiaOpen(false)}
+        latestFrontPhoto={latestFrontPhoto}
       />
 
       <GeminiApiModal
