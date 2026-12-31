@@ -304,9 +304,19 @@ export function BiometricHudVerdict({
               </span>
             )}
           </div>
-          <div className="font-mono text-[11px] text-amber-200/60">
-            {audit.analyzedAt.slice(0, 10)} · модель {audit.model} · ракурс:{' '}
-            {audit.angle === 'left' ? 'профиль слева' : audit.angle === 'right' ? 'профиль справа' : 'фас'}
+          <div className="font-mono text-[11px] text-amber-200/65 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span>{audit.analyzedAt.slice(0, 10)} · модель {audit.model}</span>
+            <span>·</span>
+            <span className="text-emerald-300/90">
+              источник: {audit.sourceLabel || 'загруженный сет'} ·{' '}
+              {audit.anglesUsed && audit.anglesUsed.length > 0
+                ? `${audit.anglesUsed.length} ${audit.anglesUsed.length === 1 ? 'ракурс' : 'ракурса'} (${audit.anglesUsed.map((a) => (a === 'left' ? 'лево' : a === 'right' ? 'право' : 'фас')).join(', ')})`
+                : audit.angle === 'left'
+                  ? 'профиль слева'
+                  : audit.angle === 'right'
+                    ? 'профиль справа'
+                    : 'фас'}
+            </span>
           </div>
         </div>
 

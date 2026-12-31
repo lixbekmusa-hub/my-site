@@ -159,6 +159,9 @@ export interface GroomingAdvice {
 export interface FaceAuditRecord {
   id: string;
   photoId: string;
+  photoIds?: string[];
+  anglesUsed?: Array<'front' | 'left' | 'right'>;
+  sourceLabel?: string;
   weekKey: string;
   angle: 'front' | 'left' | 'right';
   analyzedAt: string;
@@ -213,10 +216,17 @@ export interface FaceCompareRecord {
   id: string;
   beforePhotoId: string;
   afterPhotoId: string;
+  beforePhotoIds?: string[];
+  afterPhotoIds?: string[];
   beforeDate: string;
   afterDate: string;
+  beforeDateKey?: string;
+  afterDateKey?: string;
   daysBetween: number;
   angle: 'front' | 'left' | 'right';
+  anglesCount?: number;
+  anglesUsed?: string[];
+  missingAngles?: string[];
   analyzedAt: string;
   model: string;
   verdict: FaceCompareVerdict;

@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Camera,
+  CheckCircle2,
   GitCompareArrows,
   Loader2,
   ScanFace,
@@ -10,6 +11,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   AuditPhaseError,
@@ -19,15 +21,16 @@ import {
   runFaceCompareAudit,
   runPhase1Audit,
   runPhase2Audit,
+  type LabeledAuditImage,
   type SseProgressEvent,
 } from '../../services/geminiHealthService';
-import { detectStaticFace3D } from '../../services/faceBiometrics3D';
+import { detectStaticFace3D, type Biometrics3D } from '../../services/faceBiometrics3D';
 import { optimizeFaceImageDetailed } from '../../utils/imageOptimizer';
 import { todayIsoDate } from '../profile/profileStorage';
 import { ObsidianPanel } from '../ui/ObsidianUI';
 import { BiometricHudVerdict } from './BiometricHudVerdict';
 import { FaceBeforeAfterPanel } from './FaceBeforeAfterPanel';
-import { FaceExpertComparePanel } from './FaceExpertComparePanel';
+import { FaceExpertComparePanel, type AngleSlotMap } from './FaceExpertComparePanel';
 import { GeminiApiModal } from './GeminiApiModal';
 import {
   LiveFaceScanner3D,
@@ -38,6 +41,10 @@ import {
   blobToBase64,
   currentWeekKey,
   deleteFacePhoto,
+  findLatest3DScannerSet,
+  findNearestAnglePhoto,
+  getPhotoDateKey,
+  groupPhotosByDate,
   listFacePhotos,
   saveFacePhoto,
   type FaceAngle,
@@ -74,11 +81,30 @@ interface FaceAestheticsProps {
   onLogHealthAction?: (label: string) => void;
 }
 
+const ANGLES_ORDER: FaceAngle[] = ['front', 'left', 'right'];
+
+const ORACLE_SLOT_LABELS: Record<FaceAngle, string> = {
+  front: 'Спереди',
+  left: 'Угол слева',
+  right: 'Угол справа',
+};
+
+const COMPARE_IMAGE_OPT = { maxSize: 896, quality: 0.82 } as const;
+const ORACLE_IMAGE_OPT = { maxSize: 896, quality: 0.82 } as const;
+
+type OracleSourceKind = '3d_scanner' | 'manual' | 'archive';
+
 const ANGLE_META: Record<FaceAngle, { label: string; hint: string }> = {
   front: { label: 'Фас', hint: 'Симметрия, отёки под глазами, щёки' },
   left: { label: 'Профиль слева', hint: 'Угол челюсти, положение шеи' },
   right: { label: 'Профиль справа', hint: 'Симметрия овала и затылка' },
 };
+
+function getSourceDisplayLabel(source: OracleSourceKind): string {
+  if (source === '3d_scanner') return '3D Live-сканер';
+  if (source === 'manual') return 'загруженный сет';
+  return 'архив чек-инов';
+}
 
 export function FaceAesthetics({
   state,
@@ -96,9 +122,19 @@ export function FaceAesthetics({
   const [afterId, setAfterId] = useState<string>('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
-  const [scannerMode, setScannerMode] = useState<ScannerMode>('quick');
+  const [scannerMode, setScannerMode] = useState<ScannerMode>('full3d');
 
-  // Single-photo Cyber-Oracle audit state
+  // Mode B (6 photos: 2 days × 3 angles) state
+  const [expertBeforeDateKey, setExpertBeforeDateKey] = useState<string>('');
+  const [expertAfterDateKey, setExpertAfterDateKey] = useState<string>('');
+  const [beforeOverrides, setBeforeOverrides] = useState<Partial<Record<FaceAngle, FacePhotoRecord | null>>>({});
+  const [afterOverrides, setAfterOverrides] = useState<Partial<Record<FaceAngle, FacePhotoRecord | null>>>({});
+
+  // Mode C (3 fresh angles) Cyber-Oracle state
+  const [oracleSlots, setOracleSlots] = useState<AngleSlotMap>({});
+  const [oracleSource, setOracleSource] = useState<OracleSourceKind>('archive');
+  const [oracleSlotUrls, setOracleSlotUrls] = useState<Partial<Record<FaceAngle, string>>>({});
+  const [lastScanBanner, setLastScanBanner] = useState<{ count: number; dateKey: string } | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [retryingPhase2, setRetryingPhase2] = useState(false);
   const [telemetry, setTelemetry] = useState<PipelineTelemetry>(INITIAL_TELEMETRY);
@@ -106,13 +142,15 @@ export function FaceAesthetics({
   const [error, setError] = useState('');
   const [noteMessage, setNoteMessage] = useState('');
 
-  // Expert Before vs After AI comparison state
+  // Expert Before vs After AI comparison state (Mode B)
   const [comparing, setComparing] = useState(false);
   const [compareElapsedSec, setCompareElapsedSec] = useState(0);
   const [compareProgress, setCompareProgress] = useState<SseProgressEvent | null>(null);
   const [compareError, setCompareError] = useState('');
 
   const fileRef = useRef<HTMLInputElement>(null);
+  const oracleFileRef = useRef<HTMLInputElement>(null);
+  const oracleUploadAngleRef = useRef<FaceAngle>('front');
   const auditAbortRef = useRef<AbortController | null>(null);
   const compareAbortRef = useRef<AbortController | null>(null);
 
@@ -189,30 +227,128 @@ export function FaceAesthetics({
     };
   }, [photos]);
 
+  const dayGroups = useMemo(() => groupPhotosByDate(photos), [photos]);
+
+  // Default Day BEFORE = earliest complete (3/3) or best day; Day AFTER = latest complete (3/3) or best day
+  useEffect(() => {
+    if (dayGroups.length === 0) {
+      setExpertBeforeDateKey('');
+      setExpertAfterDateKey('');
+      return;
+    }
+    const completeDays = dayGroups.filter((g) => g.count === 3);
+    const bestEarliest = (completeDays[0] ?? dayGroups[0]).dateKey;
+    const bestLatest = (completeDays[completeDays.length - 1] ?? dayGroups[dayGroups.length - 1]).dateKey;
+
+    setExpertBeforeDateKey((prev) =>
+      prev && dayGroups.some((g) => g.dateKey === prev) ? prev : bestEarliest,
+    );
+    setExpertAfterDateKey((prev) =>
+      prev && dayGroups.some((g) => g.dateKey === prev) ? prev : bestLatest,
+    );
+  }, [dayGroups]);
+
+  // Compute active 3+3 slots for Mode B
+  const expertBeforeSlots = useMemo<AngleSlotMap>(() => {
+    const group = dayGroups.find((g) => g.dateKey === expertBeforeDateKey);
+    const out: AngleSlotMap = {};
+    for (const ang of ANGLES_ORDER) {
+      if (Object.prototype.hasOwnProperty.call(beforeOverrides, ang)) {
+        const val = beforeOverrides[ang];
+        if (val) out[ang] = val;
+      } else if (group?.[ang]) {
+        out[ang] = group[ang];
+      }
+    }
+    return out;
+  }, [dayGroups, expertBeforeDateKey, beforeOverrides]);
+
+  const expertAfterSlots = useMemo<AngleSlotMap>(() => {
+    const group = dayGroups.find((g) => g.dateKey === expertAfterDateKey);
+    const out: AngleSlotMap = {};
+    for (const ang of ANGLES_ORDER) {
+      if (Object.prototype.hasOwnProperty.call(afterOverrides, ang)) {
+        const val = afterOverrides[ang];
+        if (val) out[ang] = val;
+      } else if (group?.[ang]) {
+        out[ang] = group[ang];
+      }
+    }
+    return out;
+  }, [dayGroups, expertAfterDateKey, afterOverrides]);
+
+  const expertDaysBetween = useMemo(() => {
+    if (!expertBeforeDateKey || !expertAfterDateKey) return 0;
+    const a = Date.parse(`${expertBeforeDateKey}T12:00:00Z`);
+    const b = Date.parse(`${expertAfterDateKey}T12:00:00Z`);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
+    return Math.max(0, Math.round(Math.abs(b - a) / 86_400_000));
+  }, [expertBeforeDateKey, expertAfterDateKey]);
+
+  // Maintain object URLs for manual oracle slots that may not be in IndexedDB list yet
+  useEffect(() => {
+    const created: Partial<Record<FaceAngle, string>> = {};
+    for (const ang of ANGLES_ORDER) {
+      const p = oracleSlots[ang];
+      if (p && !urls[p.id]) {
+        created[ang] = URL.createObjectURL(p.blob);
+      }
+    }
+    setOracleSlotUrls(created);
+    return () => {
+      for (const url of Object.values(created)) {
+        if (url) URL.revokeObjectURL(url);
+      }
+    };
+  }, [oracleSlots, urls]);
+
+  const latest3DSet = useMemo(() => findLatest3DScannerSet(photos), [photos]);
+
+  // Auto-seed oracleSlots once when photos load and slots are empty
+  const oracleSeededRef = useRef(false);
+  useEffect(() => {
+    if (oracleSeededRef.current || photos.length === 0) return;
+    const scanSet = findLatest3DScannerSet(photos);
+    if (scanSet) {
+      setOracleSlots({
+        front: scanSet.front,
+        left: scanSet.left,
+        right: scanSet.right,
+      });
+      setOracleSource('3d_scanner');
+      oracleSeededRef.current = true;
+    } else if (dayGroups.length > 0) {
+      const latestDay = dayGroups[dayGroups.length - 1];
+      setOracleSlots({
+        front: latestDay.front,
+        left: latestDay.left,
+        right: latestDay.right,
+      });
+      setOracleSource('archive');
+      oracleSeededRef.current = true;
+    }
+  }, [photos, dayGroups]);
+
+  const oracleFilledAngles = useMemo(
+    () => ANGLES_ORDER.filter((a) => Boolean(oracleSlots[a])),
+    [oracleSlots],
+  );
+  const oraclePrimaryPhoto = oracleSlots.front ?? oracleSlots.left ?? oracleSlots.right;
+
   const selectedPhoto = useMemo(
     () => photos.find((p) => p.id === selectedPhotoId) ?? photos[0],
     [photos, selectedPhotoId],
   );
 
-  const anglePhotos = useMemo(
-    () => photos.filter((p) => p.angle === compareAngle).sort((a, b) => a.createdAt - b.createdAt),
-    [photos, compareAngle],
-  );
-  const beforePhoto = useMemo(
-    () => anglePhotos.find((p) => p.id === beforeId) ?? anglePhotos[0],
-    [anglePhotos, beforeId],
-  );
-  const afterPhoto = useMemo(
-    () => anglePhotos.find((p) => p.id === afterId) ?? anglePhotos[anglePhotos.length - 1],
-    [anglePhotos, afterId],
-  );
-  const daysBetween = useMemo(() => {
-    if (!beforePhoto || !afterPhoto) return 0;
-    return Math.max(0, Math.round(Math.abs(afterPhoto.createdAt - beforePhoto.createdAt) / 86_400_000));
-  }, [beforePhoto, afterPhoto]);
-
   const handlePhotoEnriched = useCallback((updated: FacePhotoRecord) => {
     setPhotos((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    setOracleSlots((prev) => {
+      const match = prev[updated.angle];
+      if (match && match.id === updated.id) {
+        return { ...prev, [updated.angle]: updated };
+      }
+      return prev;
+    });
   }, []);
 
   const handleUpload = async (file: File) => {
@@ -226,10 +362,13 @@ export function FaceAesthetics({
       return;
     }
     const week = currentWeekKey();
+    const dateKey = todayIsoDate();
     const record: FacePhotoRecord = {
       id: crypto.randomUUID(),
       weekKey: week,
-      label: `${todayIsoDate()} · ${ANGLE_META[uploadAngle].label}`,
+      dateKey,
+      source: 'upload',
+      label: `${dateKey} · ${ANGLE_META[uploadAngle].label}`,
       angle: uploadAngle,
       mimeType: file.type,
       blob: file,
@@ -268,7 +407,9 @@ export function FaceAesthetics({
     if (frames.length === 0) return;
     setError('');
     const week = currentWeekKey();
+    const dateKey = todayIsoDate();
     const baseTime = Date.now();
+    const freshSlots: AngleSlotMap = {};
     let frontId = '';
     try {
       for (let i = 0; i < frames.length; i += 1) {
@@ -278,7 +419,9 @@ export function FaceAesthetics({
         const rec: FacePhotoRecord = {
           id,
           weekKey: week,
-          label: `${todayIsoDate()} · ${ANGLE_META[frame.angle].label} (3D)`,
+          dateKey,
+          source: '3d_scanner',
+          label: `${dateKey} · ${ANGLE_META[frame.angle].label} (3D)`,
           angle: frame.angle,
           mimeType: frame.mimeType,
           blob: frame.blob,
@@ -287,6 +430,7 @@ export function FaceAesthetics({
           landmarks: frame.landmarks,
         };
         await saveFacePhoto(rec);
+        freshSlots[frame.angle] = rec;
       }
       const next = await listFacePhotos();
       setPhotos(next);
@@ -295,10 +439,163 @@ export function FaceAesthetics({
         setCompareAngle('front');
         setAfterId(frontId);
       }
+      // Make captured 3-angle set the active fresh set for Cyber-Oracle (Mode C)
+      setOracleSlots(freshSlots);
+      setOracleSource('3d_scanner');
+      oracleSeededRef.current = true;
+      setExpertAfterDateKey(dateKey);
+      setAfterOverrides({});
+      setLastScanBanner({ count: frames.length, dateKey });
       onLogHealthAction?.(`3D-скан сохранён (${frames.length} ракурс.)`);
-      setNoteMessage(`3D-скан завершён: сохранено ${frames.length} кадр(ов) с 478 точками.`);
+      setNoteMessage(`3D-скан завершён: сохранено ${frames.length} кадр(ов) с 478 точками в группу ${dateKey}.`);
     } catch {
       setError('Не удалось сохранить кадры 3D-скана в IndexedDB.');
+    }
+  };
+
+  const handleLoadLatest3DSet = () => {
+    const scanSet = findLatest3DScannerSet(photos);
+    if (!scanSet) {
+      setError('В IndexedDB пока нет снимков из 3D Live-сканера. Запустите сканер или загрузите 3 фото вручную.');
+      return;
+    }
+    setError('');
+    setOracleSlots({
+      front: scanSet.front,
+      left: scanSet.left,
+      right: scanSet.right,
+    });
+    setOracleSource('3d_scanner');
+    oracleSeededRef.current = true;
+    setNoteMessage(`Загружен последний сет из 3D-сканера (${scanSet.dateKey}, ${scanSet.count}/3 ракурса).`);
+  };
+
+  const handleUploadOracleSlot = async (angle: FaceAngle, file: File) => {
+    setError('');
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setError('Загрузите изображение в формате JPEG, PNG или WebP.');
+      return;
+    }
+    if (file.size > 6 * 1024 * 1024) {
+      setError('Размер фото не должен превышать 6 МБ.');
+      return;
+    }
+    const dateKey = todayIsoDate();
+    const record: FacePhotoRecord = {
+      id: crypto.randomUUID(),
+      weekKey: currentWeekKey(),
+      dateKey,
+      source: 'upload',
+      label: `${dateKey} · ${ORACLE_SLOT_LABELS[angle]} (Oracle)`,
+      angle,
+      mimeType: file.type,
+      blob: file,
+      createdAt: Date.now(),
+    };
+    setOracleSlots((prev) => ({ ...prev, [angle]: record }));
+    setOracleSource('manual');
+    oracleSeededRef.current = true;
+    try {
+      await saveFacePhoto(record);
+      const next = await listFacePhotos();
+      setPhotos(next);
+      void detectStaticFace3D(file, angle).then(async (detected) => {
+        if (!detected) return;
+        const enriched: FacePhotoRecord = {
+          ...record,
+          biometrics3D: detected.biometrics3D,
+          landmarks: detected.landmarks,
+        };
+        try {
+          await saveFacePhoto(enriched);
+          handlePhotoEnriched(enriched);
+        } catch {
+          // Ignore enrichment error
+        }
+      });
+    } catch {
+      setError('Не удалось сохранить загруженный ракурс в IndexedDB.');
+    }
+  };
+
+  const handleFillNearestExpertSlot = (side: 'before' | 'after', angle: FaceAngle) => {
+    const targetDay = side === 'before' ? expertBeforeDateKey : expertAfterDateKey;
+    const otherSlots = side === 'before' ? expertAfterSlots : expertBeforeSlots;
+    const exclude = new Set<string>();
+    const sameAngleOther = otherSlots[angle];
+    if (sameAngleOther) exclude.add(sameAngleOther.id);
+
+    const found = findNearestAnglePhoto(photos, targetDay || todayIsoDate(), angle, exclude)
+      ?? findNearestAnglePhoto(photos, targetDay || todayIsoDate(), angle);
+    if (!found) {
+      setCompareError(`В IndexedDB нет ни одного снимка для ракурса «${ANGLE_META[angle].label}». Загрузите его в слот вручную.`);
+      return;
+    }
+    setCompareError('');
+    if (side === 'before') {
+      setBeforeOverrides((prev) => ({ ...prev, [angle]: found }));
+    } else {
+      setAfterOverrides((prev) => ({ ...prev, [angle]: found }));
+    }
+  };
+
+  const handleClearExpertSlot = (side: 'before' | 'after', angle: FaceAngle) => {
+    if (side === 'before') {
+      setBeforeOverrides((prev) => ({ ...prev, [angle]: null }));
+    } else {
+      setAfterOverrides((prev) => ({ ...prev, [angle]: null }));
+    }
+  };
+
+  const handleUploadExpertSlot = async (side: 'before' | 'after', angle: FaceAngle, file: File) => {
+    setCompareError('');
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setCompareError('Загрузите изображение в формате JPEG, PNG или WebP.');
+      return;
+    }
+    if (file.size > 6 * 1024 * 1024) {
+      setCompareError('Размер фото не должен превышать 6 МБ.');
+      return;
+    }
+    const targetDateKey = (side === 'before' ? expertBeforeDateKey : expertAfterDateKey) || todayIsoDate();
+    const record: FacePhotoRecord = {
+      id: crypto.randomUUID(),
+      weekKey: currentWeekKey(),
+      dateKey: targetDateKey,
+      source: 'upload',
+      label: `${targetDateKey} · ${ANGLE_META[angle].label}`,
+      angle,
+      mimeType: file.type,
+      blob: file,
+      createdAt: Date.now(),
+    };
+    try {
+      await saveFacePhoto(record);
+      const next = await listFacePhotos();
+      setPhotos(next);
+      if (side === 'before') {
+        setBeforeOverrides((prev) => ({ ...prev, [angle]: record }));
+        if (!expertBeforeDateKey) setExpertBeforeDateKey(targetDateKey);
+      } else {
+        setAfterOverrides((prev) => ({ ...prev, [angle]: record }));
+        if (!expertAfterDateKey) setExpertAfterDateKey(targetDateKey);
+      }
+      void detectStaticFace3D(file, angle).then(async (detected) => {
+        if (!detected) return;
+        const enriched: FacePhotoRecord = {
+          ...record,
+          biometrics3D: detected.biometrics3D,
+          landmarks: detected.landmarks,
+        };
+        try {
+          await saveFacePhoto(enriched);
+          handlePhotoEnriched(enriched);
+        } catch {
+          // Ignore enrichment failure
+        }
+      });
+    } catch {
+      setCompareError('Не удалось сохранить снимок в IndexedDB.');
     }
   };
 
@@ -310,15 +607,23 @@ export function FaceAesthetics({
       if (selectedPhotoId === id) setSelectedPhotoId(next[0]?.id ?? '');
       if (beforeId === id) setBeforeId('');
       if (afterId === id) setAfterId('');
+      setOracleSlots((prev) => {
+        const updated = { ...prev };
+        for (const ang of ANGLES_ORDER) {
+          if (updated[ang]?.id === id) delete updated[ang];
+        }
+        return updated;
+      });
     } catch {
       setError('Не удалось удалить снимок.');
     }
   };
 
   const swapPair = () => {
-    if (!beforePhoto || !afterPhoto) return;
-    setBeforeId(afterPhoto.id);
-    setAfterId(beforePhoto.id);
+    if (!beforeId || !afterId) return;
+    const prevB = beforeId;
+    setBeforeId(afterId);
+    setAfterId(prevB);
   };
 
   const collectHealthContext7d = () => {
@@ -350,9 +655,64 @@ export function FaceAesthetics({
         : `подключение SSE… ${sec}s`;
   };
 
-  // --- Panel B: AI Expert Comparison (Before vs After) ---
+  // Helper to compress a FacePhotoRecord to max 896px JPEG 0.82 and ensure 3D data if available
+  const prepareLabeledImage = async (
+    photo: FacePhotoRecord,
+    label: string,
+    opts: { maxSize: number; quality: number },
+  ): Promise<{ item: LabeledAuditImage; dataUrl: string; width: number; height: number; bytes: number }> => {
+    let base64: string;
+    let mimeType: string;
+    let dataUrl = '';
+    let width = 0;
+    let height = 0;
+    let bytes = photo.blob.size;
+
+    try {
+      const opt = await optimizeFaceImageDetailed(photo.blob, opts);
+      base64 = opt.base64;
+      mimeType = opt.mimeType;
+      dataUrl = opt.dataUrl;
+      width = opt.width;
+      height = opt.height;
+      bytes = opt.bytes;
+    } catch {
+      base64 = await blobToBase64(photo.blob);
+      mimeType = photo.mimeType;
+    }
+
+    let bio = photo.biometrics3D;
+    if (!bio) {
+      const det = await detectStaticFace3D(photo.blob, photo.angle);
+      if (det) {
+        bio = det.biometrics3D;
+        const upd: FacePhotoRecord = { ...photo, biometrics3D: det.biometrics3D, landmarks: det.landmarks };
+        void saveFacePhoto(upd).then(() => handlePhotoEnriched(upd)).catch(() => {});
+      }
+    }
+
+    return {
+      item: {
+        label,
+        angle: photo.angle,
+        dateKey: getPhotoDateKey(photo),
+        base64,
+        mimeType,
+        biometrics3D: bio,
+      },
+      dataUrl,
+      width,
+      height,
+      bytes,
+    };
+  };
+
+  // --- Panel B: AI Expert Comparison (6 Photos: 2 Days × 3 Angles) ---
   const handleRunCompare = async (goalContext: string) => {
-    if (!beforePhoto || !afterPhoto || beforePhoto.id === afterPhoto.id || comparing) return;
+    const beforeList = ANGLES_ORDER.map((ang) => expertBeforeSlots[ang]).filter((p): p is FacePhotoRecord => Boolean(p));
+    const afterList = ANGLES_ORDER.map((ang) => expertAfterSlots[ang]).filter((p): p is FacePhotoRecord => Boolean(p));
+    if (beforeList.length === 0 || afterList.length === 0 || comparing) return;
+
     setCompareError('');
     setCompareProgress(null);
     setComparing(true);
@@ -361,46 +721,38 @@ export function FaceAesthetics({
     compareAbortRef.current = controller;
 
     try {
-      const [optB, optA] = await Promise.all([
-        optimizeFaceImageDetailed(beforePhoto.blob, { maxSize: 1200, quality: 0.85 }),
-        optimizeFaceImageDetailed(afterPhoto.blob, { maxSize: 1200, quality: 0.85 }),
+      const [beforePrepared, afterPrepared] = await Promise.all([
+        Promise.all(beforeList.map((p) => prepareLabeledImage(p, `BEFORE_${p.angle.toUpperCase()}`, COMPARE_IMAGE_OPT))),
+        Promise.all(afterList.map((p) => prepareLabeledImage(p, `AFTER_${p.angle.toUpperCase()}`, COMPARE_IMAGE_OPT))),
       ]);
 
-      let bBio = beforePhoto.biometrics3D;
-      let aBio = afterPhoto.biometrics3D;
-      if (!bBio) {
-        const det = await detectStaticFace3D(beforePhoto.blob, beforePhoto.angle);
-        if (det) {
-          bBio = det.biometrics3D;
-          const upd = { ...beforePhoto, biometrics3D: det.biometrics3D, landmarks: det.landmarks };
-          void saveFacePhoto(upd).then(() => handlePhotoEnriched(upd)).catch(() => {});
-        }
-      }
-      if (!aBio) {
-        const det = await detectStaticFace3D(afterPhoto.blob, afterPhoto.angle);
-        if (det) {
-          aBio = det.biometrics3D;
-          const upd = { ...afterPhoto, biometrics3D: det.biometrics3D, landmarks: det.landmarks };
-          void saveFacePhoto(upd).then(() => handlePhotoEnriched(upd)).catch(() => {});
-        }
+      const beforeImages = beforePrepared.map((x) => x.item);
+      const afterImages = afterPrepared.map((x) => x.item);
+
+      const missingAngles: string[] = [];
+      for (const ang of ANGLES_ORDER) {
+        if (!expertBeforeSlots[ang]) missingAngles.push(`BEFORE_${ang.toUpperCase()}`);
+        if (!expertAfterSlots[ang]) missingAngles.push(`AFTER_${ang.toUpperCase()}`);
       }
 
-      const beforeDate = new Date(beforePhoto.createdAt).toISOString().slice(0, 10);
-      const afterDate = new Date(afterPhoto.createdAt).toISOString().slice(0, 10);
+      const bDate = expertBeforeDateKey || getPhotoDateKey(beforeList[0]);
+      const aDate = expertAfterDateKey || getPhotoDateKey(afterList[0]);
 
       const res = await runFaceCompareAudit({
-        beforePhotoId: beforePhoto.id,
-        afterPhotoId: afterPhoto.id,
-        beforeDate,
-        afterDate,
-        daysBetween,
-        angle: compareAngle,
-        beforeImageBase64: optB.base64,
-        beforeMimeType: optB.mimeType,
-        afterImageBase64: optA.base64,
-        afterMimeType: optA.mimeType,
-        beforeBiometrics3D: bBio,
-        afterBiometrics3D: aBio,
+        beforePhotoId: expertBeforeSlots.front?.id ?? beforeList[0].id,
+        afterPhotoId: expertAfterSlots.front?.id ?? afterList[0].id,
+        beforePhotoIds: beforeList.map((p) => p.id),
+        afterPhotoIds: afterList.map((p) => p.id),
+        beforeDate: bDate,
+        afterDate: aDate,
+        beforeDateKey: bDate,
+        afterDateKey: aDate,
+        daysBetween: expertDaysBetween,
+        angle: expertBeforeSlots.front || expertAfterSlots.front ? 'front' : beforeList[0].angle,
+        beforeImages,
+        afterImages,
+        anglesUsed: [...beforeImages, ...afterImages].map((i) => i.label),
+        missingAngles,
         goalContext,
         strictness: state.strictness,
         signal: controller.signal,
@@ -411,13 +763,13 @@ export function FaceAesthetics({
         ...prev,
         comparisons: [res.record, ...(prev.comparisons ?? []).slice(0, 19)],
       }));
-      onLogHealthAction?.(`Сверение ДО/ПОСЛЕ: ${res.record.deltaScore >= 0 ? '+' : ''}${res.record.deltaScore.toFixed(1)}`);
+      onLogHealthAction?.(`Сверка ${beforeImages.length + afterImages.length}/6 фото: ${res.record.deltaScore >= 0 ? '+' : ''}${res.record.deltaScore.toFixed(1)}`);
     } catch (err: unknown) {
       const msg = err instanceof AuditPhaseError
         ? `${err.code}: ${err.message}`
         : err instanceof Error
           ? err.message
-          : 'Ошибка сверения ДО vs ПОСЛЕ.';
+          : 'Ошибка сверки 6 фото ДО vs ПОСЛЕ.';
       setCompareError(msg);
     } finally {
       compareAbortRef.current = null;
@@ -425,13 +777,12 @@ export function FaceAesthetics({
     }
   };
 
-  // --- Panel C: Single-photo 2-phase Cyber-Oracle Audit ---
+  // --- Panel C: 3-Angle 2-phase Cyber-Oracle Audit ---
   const executePhase2 = async (
     targetRecord: FaceAuditRecord,
-    imageBase64: string,
-    mimeType: string,
+    imagesPayload: LabeledAuditImage[],
     controller: AbortController,
-    profilePayload?: { base64: string; mimeType: string },
+    primaryBio3D?: Biometrics3D,
   ) => {
     setTelemetry((prev) => ({
       ...prev,
@@ -442,11 +793,8 @@ export function FaceAesthetics({
     try {
       const p2 = await runPhase2Audit({
         record: targetRecord,
-        imageBase64,
-        mimeType,
-        profileImageBase64: profilePayload?.base64,
-        profileMimeType: profilePayload?.mimeType,
-        biometrics3D: targetRecord.biometrics3D,
+        images: imagesPayload,
+        biometrics3D: primaryBio3D ?? targetRecord.biometrics3D,
         strictness: state.strictness,
         saltyNight: today.saltyNight,
         signal: controller.signal,
@@ -513,12 +861,15 @@ export function FaceAesthetics({
   };
 
   const launchAudit = async () => {
-    if (!selectedPhoto || analyzing) return;
+    const slotPhotos = ANGLES_ORDER.map((a) => oracleSlots[a]).filter((p): p is FacePhotoRecord => Boolean(p));
+    if (slotPhotos.length === 0 || analyzing) return;
+
+    const primaryPhoto = oracleSlots.front ?? slotPhotos[0];
     setError('');
     setNoteMessage('');
     setAnalyzing(true);
     setTelemetry({
-      p0: { state: 'active', detail: 'Сжатие кадра (≤1200px) и анализ яркости…' },
+      p0: { state: 'active', detail: `Сжатие ${slotPhotos.length} ракурс(а/ов) (≤896px, JPEG 0.82) и 3D-анализ…` },
       p1: { state: 'idle', detail: 'Ожидание Фазы 0' },
       p2: { state: 'idle', detail: 'Ожидание Фазы 1' },
       retryNote: '',
@@ -528,79 +879,43 @@ export function FaceAesthetics({
     auditAbortRef.current = controller;
 
     try {
-      let base64: string;
-      let mimeType: string;
-      let width = 0;
-      let height = 0;
-      let bytes = selectedPhoto.blob.size;
-      let dataUrl = '';
+      const prepared = await Promise.all(
+        slotPhotos.map((p) => prepareLabeledImage(p, p.angle.toUpperCase(), ORACLE_IMAGE_OPT)),
+      );
+      const imagesPayload = prepared.map((x) => x.item);
+      const primaryPrep = prepared.find((x) => x.item.angle === 'front') ?? prepared[0];
+      const totalBytes = prepared.reduce((sum, x) => sum + x.bytes, 0);
 
-      try {
-        const optimized = await optimizeFaceImageDetailed(selectedPhoto.blob, { maxSize: 1200, quality: 0.86 });
-        base64 = optimized.base64;
-        mimeType = optimized.mimeType;
-        width = optimized.width;
-        height = optimized.height;
-        bytes = optimized.bytes;
-        dataUrl = optimized.dataUrl;
-      } catch {
-        base64 = await blobToBase64(selectedPhoto.blob);
-        mimeType = selectedPhoto.mimeType;
-      }
+      const preflight = await analyzeImagePreflight(
+        primaryPrep.dataUrl,
+        primaryPrep.width,
+        primaryPrep.height,
+        totalBytes,
+        collectHealthContext7d(),
+      );
 
-      const preflight = await analyzeImagePreflight(dataUrl, width, height, bytes, collectHealthContext7d());
-
-      let bio3D = selectedPhoto.biometrics3D;
-      if (!bio3D) {
-        setTelemetry((prev) => ({
-          ...prev,
-          p0: { state: 'active', detail: 'Извлечение 478 3D-точек (MediaPipe fallback)…' },
-        }));
-        const detected = await detectStaticFace3D(selectedPhoto.blob, selectedPhoto.angle);
-        if (detected) {
-          bio3D = detected.biometrics3D;
-          const updatedPhoto: FacePhotoRecord = {
-            ...selectedPhoto,
-            biometrics3D: detected.biometrics3D,
-            landmarks: detected.landmarks,
-          };
-          void saveFacePhoto(updatedPhoto).then(() => handlePhotoEnriched(updatedPhoto)).catch(() => {});
-        }
-      }
-
-      let profilePayload: { base64: string; mimeType: string } | undefined;
-      if (selectedPhoto.angle === 'front') {
-        const companionProfile = photos.find(
-          (p) => p.weekKey === selectedPhoto.weekKey && (p.angle === 'left' || p.angle === 'right'),
-        );
-        if (companionProfile) {
-          try {
-            const profOpt = await optimizeFaceImageDetailed(companionProfile.blob, { maxSize: 960, quality: 0.8 });
-            profilePayload = { base64: profOpt.base64, mimeType: profOpt.mimeType };
-          } catch {
-            // Optional profile
-          }
-        }
-      }
+      const anglesUsed = imagesPayload.map((i) => i.angle);
+      const bio3DCount = imagesPayload.filter((i) => Boolean(i.biometrics3D)).length;
+      const sourceLabel = getSourceDisplayLabel(oracleSource);
 
       setTelemetry((prev) => ({
         ...prev,
         p0: {
           state: 'done',
-          detail: `${(preflight.durationMs / 1000).toFixed(2)}s · ${preflight.width || '?'}×${preflight.height || '?'} · ${preflight.kb} КБ · свет ${preflight.brightness}/255${bio3D ? ' · 478pt 3D ✓' : ''}${profilePayload ? ' · +профиль' : ''}`,
+          detail: `${(preflight.durationMs / 1000).toFixed(2)}s · ${imagesPayload.length}/3 ракурса · ${preflight.kb} КБ всего · свет ${preflight.brightness}/255${bio3DCount ? ` · 3D ${bio3DCount}/${imagesPayload.length}` : ''}`,
         },
-        p1: { state: 'active', detail: bio3D ? 'Запуск ускоренного SSE (thinking: low)…' : 'Запуск SSE-потока Фазы 1…' },
+        p1: { state: 'active', detail: `Запуск SSE Фазы 1 (${imagesPayload.length} ракурса)…` },
       }));
 
       const p1 = await runPhase1Audit({
-        photoId: selectedPhoto.id,
-        weekKey: selectedPhoto.weekKey,
-        angle: selectedPhoto.angle,
-        imageBase64: base64,
-        mimeType,
-        profileImageBase64: profilePayload?.base64,
-        profileMimeType: profilePayload?.mimeType,
-        biometrics3D: bio3D,
+        photoId: primaryPhoto.id,
+        photoIds: slotPhotos.map((p) => p.id),
+        anglesUsed,
+        sourceLabel,
+        weekKey: primaryPhoto.weekKey,
+        angle: primaryPhoto.angle,
+        images: imagesPayload,
+        biometrics3D: primaryPrep.item.biometrics3D,
         strictness: state.strictness,
         saltyNight: today.saltyNight,
         preflight,
@@ -625,9 +940,9 @@ export function FaceAesthetics({
           detail: `${(p1.durationMs / 1000).toFixed(1)}s · ${(p1.bytes / 1024).toFixed(1)} KB · ~${p1.approxTokens} tok`,
         },
       }));
-      onLogHealthAction?.(`AI-аудит Фаза 1: ${p1.record.overallScore.toFixed(1)}/10 (${p1.record.tier})`);
+      onLogHealthAction?.(`AI-аудит (${imagesPayload.length} ракурса): ${p1.record.overallScore.toFixed(1)}/10 (${p1.record.tier})`);
 
-      await executePhase2(p1.record, base64, mimeType, controller, profilePayload);
+      await executePhase2(p1.record, imagesPayload, controller, primaryPrep.item.biometrics3D);
     } catch (err: unknown) {
       const msg = err instanceof AuditPhaseError
         ? `${err.code} (Фаза ${err.phase}): ${err.message}`
@@ -647,9 +962,13 @@ export function FaceAesthetics({
 
   const handleRetryPhase2 = async (audit: FaceAuditRecord) => {
     if (analyzing || retryingPhase2) return;
-    const sourcePhoto = photos.find((p) => p.id === audit.photoId) ?? selectedPhoto;
-    if (!sourcePhoto) {
-      setError('Исходный снимок для повторного запуска Фазы 2 не найден в IndexedDB.');
+    const ids = audit.photoIds && audit.photoIds.length > 0 ? audit.photoIds : [audit.photoId];
+    const matched = ids.map((id) => photos.find((p) => p.id === id)).filter((p): p is FacePhotoRecord => Boolean(p));
+    const fallback = ANGLES_ORDER.map((a) => oracleSlots[a]).filter((p): p is FacePhotoRecord => Boolean(p));
+    const sourceList = matched.length > 0 ? matched : fallback;
+
+    if (sourceList.length === 0) {
+      setError('Исходные снимки для повторного запуска Фазы 2 не найдены в IndexedDB.');
       return;
     }
     setError('');
@@ -658,17 +977,12 @@ export function FaceAesthetics({
     const controller = new AbortController();
     auditAbortRef.current = controller;
     try {
-      let base64: string;
-      let mimeType: string;
-      try {
-        const optimized = await optimizeFaceImageDetailed(sourcePhoto.blob, { maxSize: 1200, quality: 0.86 });
-        base64 = optimized.base64;
-        mimeType = optimized.mimeType;
-      } catch {
-        base64 = await blobToBase64(sourcePhoto.blob);
-        mimeType = sourcePhoto.mimeType;
-      }
-      await executePhase2(audit, base64, mimeType, controller);
+      const prepared = await Promise.all(
+        sourceList.map((p) => prepareLabeledImage(p, p.angle.toUpperCase(), ORACLE_IMAGE_OPT)),
+      );
+      const imagesPayload = prepared.map((x) => x.item);
+      const primaryBio = prepared.find((x) => x.item.angle === 'front')?.item.biometrics3D ?? prepared[0]?.item.biometrics3D;
+      await executePhase2(audit, imagesPayload, controller, primaryBio);
     } finally {
       auditAbortRef.current = null;
       setRetryingPhase2(false);
@@ -816,7 +1130,29 @@ export function FaceAesthetics({
           />
         </div>
 
-        {noteMessage && (
+        {lastScanBanner && (
+          <div role="status" className="rounded-xl border border-emerald-400/55 bg-emerald-500/15 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-900 dark:text-emerald-100">
+            <div className="inline-flex items-center gap-2">
+              <CheckCircle2 size={15} className="text-emerald-500 shrink-0" aria-hidden="true" />
+              <span>
+                <strong>3D-сет ({lastScanBanner.count}/3) сохранён за {lastScanBanner.dateKey}</strong> — добавлен в чек-ины и подставлен в Cyber-Oracle.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('oracle');
+                setLastScanBanner(null);
+              }}
+              className="ng-bio-btn px-3 py-1.5 text-[11px] font-bold cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <ScanFace size={13} aria-hidden="true" />
+              Открыть в Cyber-Oracle
+            </button>
+          </div>
+        )}
+
+        {noteMessage && !lastScanBanner && (
           <div role="status" className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-200">
             {noteMessage}
           </div>
@@ -889,19 +1225,19 @@ export function FaceAesthetics({
             {
               id: 'compare',
               label: 'А · Сравнение ДО и ПОСЛЕ',
-              sub: 'Реальные фото + авто-выравнивание + 3D-дельта',
+              sub: 'Строго 2 фото (1 До + 1 После) · выравнивание и 3D-дельта',
               Icon: SlidersHorizontal,
             },
             {
               id: 'expert',
-              label: 'Б · Сверение эксперта от ИИ',
-              sub: 'Честный вердикт gemini-helium по 2 фото',
+              label: 'Б · Сверка эксперта от ИИ',
+              sub: 'Сравнение 6 фото (2 дня × 3 ракурса) · gemini-helium',
               Icon: GitCompareArrows,
             },
             {
               id: 'oracle',
-              label: 'В · Cyber-Oracle (1 фото)',
-              sub: 'Одиночный аудит + симулятор потенциала',
+              label: 'В · Cyber-Oracle (3 ракурса)',
+              sub: 'Глубокий аудит 3 свежих фото + симулятор потенциала',
               Icon: ScanFace,
             },
           ] as const
@@ -932,16 +1268,16 @@ export function FaceAesthetics({
         })}
       </div>
 
-      {/* SECTION A: Real Before / After Comparison */}
+      {/* SECTION A: Strictly 2-Photo Before / After Comparison */}
       {activeTab === 'compare' && (
         <ObsidianPanel padding="md" className="space-y-4 border-amber-500/30">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="font-display text-lg font-bold text-warm-900 dark:text-white">
-                А · Сравнение ДО и ПОСЛЕ (Прогресс по снимкам)
+                А · Сравнение ДО и ПОСЛЕ (2 фото: 1 До + 1 После)
               </h2>
               <p className="text-xs text-warm-600 dark:text-amber-200/70">
-                Сравнение двух реальных чек-инов из IndexedDB с выравниванием по зрачкам и мгновенной 3D-дельтой.
+                Быстрое сравнение двух снимков одного ракурса из IndexedDB с выравниванием по зрачкам и 3D-дельтой по 478 точкам.
               </p>
             </div>
             <button
@@ -950,7 +1286,7 @@ export function FaceAesthetics({
               className="ng-bio-btn px-3 py-1.5 text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
             >
               <GitCompareArrows size={13} aria-hidden="true" />
-              Перейти к сверению ИИ
+              Перейти к сверке 6 фото
             </button>
           </div>
 
@@ -969,29 +1305,43 @@ export function FaceAesthetics({
         </ObsidianPanel>
       )}
 
-      {/* SECTION B: AI Expert Comparison */}
+      {/* SECTION B: AI Expert 6-Photo Comparison (2 days × 3 angles) */}
       {activeTab === 'expert' && (
         <ObsidianPanel padding="md" className="space-y-4 border-emerald-500/30">
           <div>
             <h2 className="font-display text-lg font-bold text-warm-900 dark:text-white inline-flex items-center gap-2">
               <GitCompareArrows className="w-5 h-5 text-emerald-500" aria-hidden="true" />
-              Б · Сверение эксперта от ИИ (ДО vs ПОСЛЕ)
+              Б · Сверка эксперта от ИИ — Сравнение 6 фото (2 дня × 3 ракурса)
             </h2>
             <p className="text-xs text-warm-600 dark:text-amber-200/70">
-              `gemini-helium` анализирует оба выбранных снимка, проверяет сопоставимость света/ракурса и выносит честный вердикт прогресса.
+              `gemini-helium` одновременно сопоставляет фас, левый и правый угол Дня ДО и Дня ПОСЛЕ (`BEFORE_*` / `AFTER_*`), отличая реальный прогресс от света и позы.
             </p>
           </div>
 
           <FaceExpertComparePanel
-            beforePhoto={beforePhoto}
-            afterPhoto={afterPhoto}
-            daysBetween={daysBetween}
+            dayGroups={dayGroups}
+            beforeDateKey={expertBeforeDateKey}
+            afterDateKey={expertAfterDateKey}
+            onChangeBeforeDateKey={(d) => {
+              setExpertBeforeDateKey(d);
+              setBeforeOverrides({});
+            }}
+            onChangeAfterDateKey={(d) => {
+              setExpertAfterDateKey(d);
+              setAfterOverrides({});
+            }}
+            beforeSlots={expertBeforeSlots}
+            afterSlots={expertAfterSlots}
+            daysBetween={expertDaysBetween}
             urls={urls}
             comparisons={comparisons}
             running={comparing}
             elapsedSec={compareElapsedSec}
             progress={compareProgress}
             error={compareError}
+            onFillNearestSlot={handleFillNearestExpertSlot}
+            onClearSlotOverride={handleClearExpertSlot}
+            onUploadSlot={handleUploadExpertSlot}
             onRunCompare={(goal) => void handleRunCompare(goal)}
             onCancel={() => compareAbortRef.current?.abort()}
             onSaveToNotes={onSaveAuditNote ? saveCompareToNotes : undefined}
@@ -999,17 +1349,31 @@ export function FaceAesthetics({
         </ObsidianPanel>
       )}
 
-      {/* SECTION C: Single-Photo Cyber-Oracle Audit + 3D Potential Simulator */}
+      {/* SECTION C: 3-Angle Cyber-Oracle Audit + 3D Potential Simulator */}
       {activeTab === 'oracle' && (
         <ObsidianPanel padding="md" className="space-y-4 border-emerald-500/30">
+          <input
+            ref={oracleFileRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            className="sr-only"
+            tabIndex={-1}
+            aria-label="Загрузить ракурс для Cyber-Oracle"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (file) void handleUploadOracleSlot(oracleUploadAngleRef.current, file);
+            }}
+          />
+
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="font-display text-lg font-bold text-warm-900 dark:text-white inline-flex items-center gap-2">
                 <ScanFace className="w-5 h-5 text-emerald-500" aria-hidden="true" />
-                В · AI-Агент «Cyber-Oracle» (Одиночный аудит)
+                В · Cyber-Oracle (3 ракурса) — Глубокий аудит + симулятор потенциала
               </h2>
               <p className="text-xs text-warm-600 dark:text-amber-200/70">
-                Глубокий 2-фазный аудит одного выбранного фото + 3D-симулятор будущего потенциала. Режим:{' '}
+                Одновременный 2-фазный анализ 3 свежих ракурсов (фас, угол слева, угол справа). Режим:{' '}
                 <strong className="text-emerald-700 dark:text-emerald-300">
                   {state.strictness === 'strict' ? 'жёсткий' : 'сбалансированный'}
                 </strong>.
@@ -1027,7 +1391,7 @@ export function FaceAesthetics({
               )}
               <button
                 type="button"
-                disabled={!selectedPhoto || analyzing}
+                disabled={oracleFilledAngles.length === 0 || analyzing}
                 onClick={() => void launchAudit()}
                 className="ng-bio-btn px-4 py-2.5 text-xs font-bold cursor-pointer inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
               >
@@ -1039,17 +1403,143 @@ export function FaceAesthetics({
                 <span>
                   {analyzing
                     ? `Сканирование… ${elapsedSec} с`
-                    : 'Запустить глубокий AI-анализ фото'}
+                    : `Запустить Cyber-Oracle (${oracleFilledAngles.length}/3)`}
                 </span>
               </button>
             </div>
           </div>
 
+          {/* 3-Angle Fresh Set Selector (3D Scanner or Direct Upload) */}
+          <div className="rounded-xl border border-emerald-500/25 bg-[#120E0A] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex flex-wrap items-center gap-2 text-xs font-mono">
+                <span className="px-2 py-0.5 rounded border border-emerald-400/45 bg-emerald-500/15 text-emerald-200 font-bold">
+                  источник: {getSourceDisplayLabel(oracleSource)} · {oracleFilledAngles.length}/3 ракурс.
+                  {oracleFilledAngles.length > 0 && ` (${oracleFilledAngles.map((a) => (a === 'left' ? 'лево' : a === 'right' ? 'право' : 'фас')).join(', ')})`}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleLoadLatest3DSet}
+                  disabled={!latest3DSet}
+                  className="px-3 py-1.5 rounded-xl border border-sky-400/45 bg-sky-500/10 hover:bg-sky-500/20 text-[11px] font-semibold text-sky-200 cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <ScanFace size={13} aria-hidden="true" />
+                  Взять последний сет из 3D-сканера{latest3DSet ? ` (${latest3DSet.count}/3)` : ''}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScannerMode('full3d');
+                    setScannerOpen(true);
+                  }}
+                  className="px-3 py-1.5 rounded-xl border border-emerald-400/45 bg-emerald-500/10 hover:bg-emerald-500/20 text-[11px] font-semibold text-emerald-200 cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <Camera size={13} aria-hidden="true" />
+                  Новый 3D-скан (3 угла)
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
+              {ANGLES_ORDER.map((ang) => {
+                const slotPhoto = oracleSlots[ang];
+                const slotUrl = slotPhoto ? urls[slotPhoto.id] || oracleSlotUrls[ang] : undefined;
+                return (
+                  <div
+                    key={`oracle-${ang}`}
+                    className={`rounded-xl overflow-hidden border bg-[#0D0A07] flex flex-col ${
+                      slotPhoto ? 'border-emerald-400/55' : 'border-dashed border-white/15'
+                    }`}
+                  >
+                    <div className="aspect-[3/4] max-h-56 w-full bg-black/50 relative overflow-hidden">
+                      {slotPhoto && slotUrl ? (
+                        <>
+                          <img
+                            src={slotUrl}
+                            alt={`Cyber-Oracle: ${ORACLE_SLOT_LABELS[ang]}`}
+                            className="w-full h-full object-cover"
+                          />
+                          <button
+                            type="button"
+                            aria-label={`Убрать ракурс ${ORACLE_SLOT_LABELS[ang]}`}
+                            onClick={() =>
+                              setOracleSlots((prev) => {
+                                const next = { ...prev };
+                                delete next[ang];
+                                return next;
+                              })
+                            }
+                            className="absolute top-1.5 right-1.5 w-6 h-6 rounded-md bg-black/75 text-amber-200 hover:bg-rose-500 hover:text-white flex items-center justify-center cursor-pointer"
+                          >
+                            <X size={12} aria-hidden="true" />
+                          </button>
+                          {slotPhoto.biometrics3D && (
+                            <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-sky-500/85 font-mono text-[8.5px] font-bold text-white">
+                              478pt 3D
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            oracleUploadAngleRef.current = ang;
+                            oracleFileRef.current?.click();
+                          }}
+                          className="w-full h-full flex flex-col items-center justify-center gap-1.5 p-2 text-center hover:bg-white/[0.03] cursor-pointer"
+                        >
+                          <Upload size={16} className="text-amber-300/70" aria-hidden="true" />
+                          <span className="text-[10.5px] font-semibold text-amber-100/80">
+                            {ORACLE_SLOT_LABELS[ang]}
+                          </span>
+                          <span className="text-[9.5px] font-mono text-amber-200/50">
+                            Загрузить фото
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="px-2.5 py-1.5 flex items-center justify-between gap-1 bg-[#16110C]">
+                      <span className="font-mono text-[10px] font-bold text-emerald-300">
+                        {ORACLE_SLOT_LABELS[ang]}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          oracleUploadAngleRef.current = ang;
+                          oracleFileRef.current?.click();
+                        }}
+                        title={`Загрузить другое фото (${ORACLE_SLOT_LABELS[ang]})`}
+                        className="text-amber-200/60 hover:text-emerald-300 cursor-pointer"
+                      >
+                        <Upload size={12} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {oracleFilledAngles.length > 0 && oracleFilledAngles.length < 3 && (
+              <div className="text-[11px] text-amber-200/85 flex items-center gap-1.5">
+                <AlertTriangle size={13} className="text-amber-300 shrink-0" aria-hidden="true" />
+                <span>
+                  Заполнено {oracleFilledAngles.length}/3 ракурса. Можно запустить аудит сейчас, но для точной 3D-оценки челюсти и шеи лучше добавить все 3 угла.
+                </span>
+              </div>
+            )}
+          </div>
+
           {(analyzing || telemetry.p0.state !== 'idle') && (
             <div role="status" className="rounded-xl border border-amber-500/40 bg-[#120E0A] p-3.5 flex flex-col sm:flex-row sm:items-start gap-4">
-              {selectedPhoto && urls[selectedPhoto.id] && (
+              {oraclePrimaryPhoto && (urls[oraclePrimaryPhoto.id] || oracleSlotUrls[oraclePrimaryPhoto.angle]) && (
                 <div className="relative w-20 h-24 rounded-lg overflow-hidden border border-emerald-400/60 shrink-0 bg-black">
-                  <img src={urls[selectedPhoto.id]} alt="Сканируемый снимок" className="w-full h-full object-cover opacity-80" />
+                  <img
+                    src={urls[oraclePrimaryPhoto.id] || oracleSlotUrls[oraclePrimaryPhoto.angle]}
+                    alt="Сканируемый сет"
+                    className="w-full h-full object-cover opacity-80"
+                  />
                   {analyzing && <div className="ng-scan-laser" aria-hidden="true" />}
                 </div>
               )}
@@ -1059,7 +1549,7 @@ export function FaceAesthetics({
                     {analyzing ? `SSE PIPELINE ACTIVE · ${elapsedSec}s (Idle timeout 45s)` : 'PIPELINE TELEMETRY'}
                   </span>
                   <span className="text-[10px] text-amber-300/75">
-                    gemini-helium · thinking: {selectedPhoto?.biometrics3D ? 'low (3D fast)' : 'medium'} · keep-alive 4s
+                    gemini-helium · {oracleFilledAngles.length}/3 ракурса · ≤896px · keep-alive 4s
                   </span>
                 </div>
 
@@ -1123,7 +1613,7 @@ export function FaceAesthetics({
             />
           ) : (
             <p className="text-xs text-warm-600 dark:text-amber-200/70">
-              Выберите загруженный снимок выше и запустите 2-фазный биометрический сканер. Прошлые аудиты сохраняются автоматически (история: {state.audits.length}).
+              Сделайте 3-ракурсный 3D-скан или загрузите 3 свежих фото выше и запустите глубокий аудит Cyber-Oracle. Прошлые аудиты сохраняются автоматически (история: {state.audits.length}).
             </p>
           )}
         </ObsidianPanel>

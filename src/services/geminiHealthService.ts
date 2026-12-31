@@ -471,12 +471,25 @@ async function streamAuditPhase<T>(
   }
 }
 
+export interface LabeledAuditImage {
+  label: string;
+  angle: FaceAngle;
+  dateKey?: string;
+  base64: string;
+  mimeType: string;
+  biometrics3D?: Biometrics3D;
+}
+
 export async function runPhase1Audit(input: {
   photoId: string;
+  photoIds?: string[];
+  anglesUsed?: FaceAngle[];
+  sourceLabel?: string;
   weekKey: string;
   angle: FaceAngle;
-  imageBase64: string;
-  mimeType: string;
+  images?: LabeledAuditImage[];
+  imageBase64?: string;
+  mimeType?: string;
   profileImageBase64?: string;
   profileMimeType?: string;
   biometrics3D?: Biometrics3D;
@@ -489,6 +502,7 @@ export async function runPhase1Audit(input: {
   const result = await streamAuditPhase<Phase1RawPayload>(
     1,
     {
+      images: input.images,
       imageBase64: input.imageBase64,
       mimeType: input.mimeType,
       profileImageBase64: input.profileImageBase64,
@@ -568,6 +582,9 @@ export async function runPhase1Audit(input: {
   const record: FaceAuditRecord = {
     id: crypto.randomUUID(),
     photoId: input.photoId,
+    photoIds: input.photoIds,
+    anglesUsed: input.anglesUsed ?? input.images?.map((i) => i.angle),
+    sourceLabel: input.sourceLabel,
     weekKey: input.weekKey,
     angle: input.angle,
     analyzedAt: result.analyzedAt,
@@ -594,7 +611,7 @@ export async function runPhase1Audit(input: {
     morphologyBreakdown,
     deficiencyZones: parsedZones.length > 0 ? parsedZones : undefined,
     biometrics3D: input.biometrics3D,
-    usedBiometrics3D: Boolean(input.biometrics3D),
+    usedBiometrics3D: Boolean(input.biometrics3D) || Boolean(input.images?.some((i) => i.biometrics3D)),
     phase2Status: 'pending',
     summary: typeof raw.summary === 'string' && raw.summary.trim() ? raw.summary.trim() : 'Биометрическая оценка Фазы 1 завершена.',
     metrics: parsedMetrics.length > 0 ? parsedMetrics : undefined,
@@ -618,8 +635,9 @@ export async function runPhase1Audit(input: {
 
 export async function runPhase2Audit(input: {
   record: FaceAuditRecord;
-  imageBase64: string;
-  mimeType: string;
+  images?: LabeledAuditImage[];
+  imageBase64?: string;
+  mimeType?: string;
   profileImageBase64?: string;
   profileMimeType?: string;
   biometrics3D?: Biometrics3D;
@@ -646,6 +664,7 @@ export async function runPhase2Audit(input: {
       const result = await streamAuditPhase<Phase2RawPayload>(
         2,
         {
+          images: input.images,
           imageBase64: input.imageBase64,
           mimeType: input.mimeType,
           profileImageBase64: input.profileImageBase64,
@@ -775,10 +794,14 @@ export function formatAuditMarkdown(audit: FaceAuditRecord): string {
   const potentialTier = audit.potentialTier ?? `${deriveTier(potentialScore)}+`;
   const metrics = getNormalizedMetrics(audit);
 
+  const anglesText = audit.anglesUsed && audit.anglesUsed.length > 0
+    ? audit.anglesUsed.map((a) => (a === 'left' ? 'лево' : a === 'right' ? 'право' : 'фас')).join(', ')
+    : angleLabel;
+
   const lines = [
     `# Краниофациальный аудит · ${dateLabel} (${audit.weekKey})`,
     '',
-    `Ракурс: **${angleLabel}** · Модель: \`${audit.model}\`${audit.confidence !== undefined ? ` · Уверенность: **${audit.confidence}%**` : ''}`,
+    `Источник: **${audit.sourceLabel || 'загруженный сет'}** · Ракурсы: **${anglesText}** · Модель: \`${audit.model}\`${audit.confidence !== undefined ? ` · Уверенность: **${audit.confidence}%**` : ''}`,
     `Статус: **${audit.overallScore.toFixed(1)} (${tier})** ➔ Потенциал: **${potentialScore.toFixed(1)} (${potentialTier})**`,
   ];
 
@@ -909,14 +932,22 @@ const VALID_COMPARE_VERDICTS = new Set<FaceCompareVerdict>([
 export async function runFaceCompareAudit(input: {
   beforePhotoId: string;
   afterPhotoId: string;
+  beforePhotoIds?: string[];
+  afterPhotoIds?: string[];
   beforeDate: string;
   afterDate: string;
+  beforeDateKey?: string;
+  afterDateKey?: string;
   daysBetween: number;
   angle: FaceAngle;
-  beforeImageBase64: string;
-  beforeMimeType: string;
-  afterImageBase64: string;
-  afterMimeType: string;
+  beforeImages?: LabeledAuditImage[];
+  afterImages?: LabeledAuditImage[];
+  anglesUsed?: string[];
+  missingAngles?: string[];
+  beforeImageBase64?: string;
+  beforeMimeType?: string;
+  afterImageBase64?: string;
+  afterMimeType?: string;
   beforeBiometrics3D?: Biometrics3D;
   afterBiometrics3D?: Biometrics3D;
   goalContext?: string;
@@ -933,6 +964,8 @@ export async function runFaceCompareAudit(input: {
       beforeDate: input.beforeDate,
       afterDate: input.afterDate,
       daysBetween: input.daysBetween,
+      beforeImages: input.beforeImages,
+      afterImages: input.afterImages,
       beforeImageBase64: input.beforeImageBase64,
       beforeMimeType: input.beforeMimeType,
       afterImageBase64: input.afterImageBase64,
@@ -990,14 +1023,24 @@ export async function runFaceCompareAudit(input: {
     ? raw.nextSteps.filter((s): s is string => typeof s === 'string' && Boolean(s.trim())).map((s) => s.trim())
     : [];
 
+  const anglesCount = (input.beforeImages?.length ?? (input.beforeImageBase64 ? 1 : 0))
+    + (input.afterImages?.length ?? (input.afterImageBase64 ? 1 : 0));
+
   const record: FaceCompareRecord = {
     id: crypto.randomUUID(),
     beforePhotoId: input.beforePhotoId,
     afterPhotoId: input.afterPhotoId,
+    beforePhotoIds: input.beforePhotoIds,
+    afterPhotoIds: input.afterPhotoIds,
     beforeDate: input.beforeDate,
     afterDate: input.afterDate,
+    beforeDateKey: input.beforeDateKey ?? input.beforeDate,
+    afterDateKey: input.afterDateKey ?? input.afterDate,
     daysBetween: input.daysBetween,
     angle: input.angle,
+    anglesCount,
+    anglesUsed: input.anglesUsed,
+    missingAngles: input.missingAngles,
     analyzedAt: result.analyzedAt,
     model: result.model,
     verdict,
@@ -1036,8 +1079,9 @@ export function formatCompareMarkdown(comp: FaceCompareRecord): string {
           ? 'Без существенных изменений'
           : 'Недостаточно сопоставимо';
 
+  const countLabel = comp.anglesCount ? `${comp.anglesCount}/6 фото` : 'сравнение';
   const lines = [
-    `# Сверение ДО vs ПОСЛЕ · ${comp.beforeDate} → ${comp.afterDate} (${comp.daysBetween} дн.)`,
+    `# Сверение ДО vs ПОСЛЕ (${countLabel}) · ${comp.beforeDate} → ${comp.afterDate} (${comp.daysBetween} дн.)`,
     '',
     `Итог: **${verdictLabel}** · Балл: **${comp.overallScoreBefore.toFixed(1)} → ${comp.overallScoreAfter.toFixed(1)} (${comp.deltaScore >= 0 ? '+' : ''}${comp.deltaScore.toFixed(1)})** · Уверенность: **${comp.confidence}%**`,
     '',

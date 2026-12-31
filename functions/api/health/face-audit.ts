@@ -28,13 +28,34 @@ interface PagesContext {
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const HEARTBEAT_MS = 4000;
 
+interface LabeledImageInput {
+  label?: unknown;
+  angle?: unknown;
+  dateKey?: unknown;
+  base64?: unknown;
+  mimeType?: unknown;
+  biometrics3D?: unknown;
+}
+
+interface NormalizedLabeledImage {
+  label: string;
+  angle: 'front' | 'left' | 'right';
+  dateKey?: string;
+  base64: string;
+  mimeType: string;
+  biometrics3D?: Record<string, unknown>;
+}
+
 interface AuditBody {
   mode?: unknown;
   phase?: unknown;
+  images?: unknown;
   imageBase64?: unknown;
   mimeType?: unknown;
   profileImageBase64?: unknown;
   profileMimeType?: unknown;
+  beforeImages?: unknown;
+  afterImages?: unknown;
   beforeImageBase64?: unknown;
   beforeMimeType?: unknown;
   afterImageBase64?: unknown;
@@ -53,6 +74,51 @@ interface AuditBody {
   phase1Context?: unknown;
 }
 
+const ANGLE_RU: Record<'front' | 'left' | 'right', string> = {
+  front: 'фас',
+  left: 'угол/профиль слева',
+  right: 'угол/профиль справа',
+};
+
+const MAX_SINGLE_IMAGE_B64 = 5_500_000;
+const MAX_TOTAL_IMAGES_B64 = 12_000_000;
+
+function normalizeAngle(raw: unknown): 'front' | 'left' | 'right' {
+  return raw === 'left' || raw === 'right' ? raw : 'front';
+}
+
+function parseLabeledImages(
+  raw: unknown,
+  defaultPrefix: '' | 'BEFORE_' | 'AFTER_',
+  maxCount: number,
+): { ok: true; items: NormalizedLabeledImage[] } | { ok: false; error: string; status: number } {
+  if (!Array.isArray(raw)) return { ok: true, items: [] };
+  const items: NormalizedLabeledImage[] = [];
+  for (const entry of raw.slice(0, maxCount)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as LabeledImageInput;
+    const base64 = typeof obj.base64 === 'string' ? obj.base64.trim() : '';
+    const mimeType = typeof obj.mimeType === 'string' ? obj.mimeType.trim().toLowerCase() : '';
+    if (!base64) continue;
+    if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+      return { ok: false, error: 'Поддерживаются только изображения JPEG, PNG или WebP.', status: 400 };
+    }
+    if (base64.length > MAX_SINGLE_IMAGE_B64) {
+      return { ok: false, error: 'Один из снимков слишком большой после сжатия.', status: 413 };
+    }
+    const angle = normalizeAngle(obj.angle);
+    const labelRaw = typeof obj.label === 'string' && obj.label.trim()
+      ? obj.label.trim().toUpperCase()
+      : `${defaultPrefix}${angle.toUpperCase()}`;
+    const dateKey = typeof obj.dateKey === 'string' && obj.dateKey.trim() ? obj.dateKey.trim() : undefined;
+    const biometrics3D = obj.biometrics3D && typeof obj.biometrics3D === 'object'
+      ? (obj.biometrics3D as Record<string, unknown>)
+      : undefined;
+    items.push({ label: labelRaw, angle, dateKey, base64, mimeType, biometrics3D });
+  }
+  return { ok: true, items };
+}
+
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
     status,
@@ -64,9 +130,14 @@ function formatSse(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-function buildPhasePrompt(body: AuditBody, phase: 1 | 2): string {
-  const angle = typeof body.angle === 'string' ? body.angle : 'front';
-  const angleLabel = angle === 'left' ? 'профиль слева' : angle === 'right' ? 'профиль справа' : 'фас (анфас)';
+function buildPhasePrompt(
+  body: AuditBody,
+  phase: 1 | 2,
+  images: NormalizedLabeledImage[],
+): string {
+  const angleLabels = images.map((img) => `${img.label} (${ANGLE_RU[img.angle]})`).join(', ');
+  const presentAngles = new Set(images.map((i) => i.angle));
+  const missingAngles = (['front', 'left', 'right'] as const).filter((a) => !presentAngles.has(a));
   const modeText = body.strictness === 'balanced'
     ? 'Режим: сбалансированный экспертный разбор.'
     : 'Режим: строгий честный аудит без лести.';
@@ -74,21 +145,35 @@ function buildPhasePrompt(body: AuditBody, phase: 1 | 2): string {
     ? 'Пользователь отметил солёный приём пищи на ночь — обязательно учти это в оценке отёчности.'
     : 'Флаг «солёное на ночь» не отмечен.';
 
-  const bio3dText = body.biometrics3D && typeof body.biometrics3D === 'object'
-    ? `Точные 3D-измерения MediaPipe (478 точек): ${JSON.stringify(body.biometrics3D)}`
-    : '';
+  const bioByAngle: Record<string, unknown> = {};
+  for (const img of images) {
+    if (img.biometrics3D) {
+      bioByAngle[img.label] = img.biometrics3D;
+    }
+  }
+  const hasPerAngleBio = Object.keys(bioByAngle).length > 0;
+  const bio3dText = hasPerAngleBio
+    ? `Точные 3D-измерения MediaPipe (478 точек) по ракурсам: ${JSON.stringify(bioByAngle)}`
+    : body.biometrics3D && typeof body.biometrics3D === 'object'
+      ? `Точные 3D-измерения MediaPipe (478 точек): ${JSON.stringify(body.biometrics3D)}`
+      : '';
+
+  const coverageText = missingAngles.length > 0
+    ? `Внимание: отсутствуют ракурсы: ${missingAngles.map((a) => ANGLE_RU[a]).join(', ')} — учти это в confidence и focalLengthWarning.`
+    : 'Передан полный 3-ракурсный сет (фас, лево, право).';
 
   if (phase === 1) {
     const preflightText = body.preflight && typeof body.preflight === 'object'
       ? `Данные Фазы 0 (качество кадра и логи за 7 дней): ${JSON.stringify(body.preflight)}`
       : '';
     return [
-      `Ракурс: ${angleLabel}.`,
+      `Переданные ракурсы (${images.length}/3): ${angleLabels}.`,
+      coverageText,
       modeText,
       saltContext,
       bio3dText,
       preflightText,
-      'Выполни Фазу 1: строгую биометрическую оценку по 6 шкалам, антропометрическим маркерам и deficiencyZones.',
+      'Выполни Фазу 1: строгую биометрическую оценку по 6 шкалам, антропометрическим маркерам и deficiencyZones с опорой на все переданные ракурсы.',
     ].filter(Boolean).join('\n');
   }
 
@@ -96,27 +181,53 @@ function buildPhasePrompt(body: AuditBody, phase: 1 | 2): string {
     ? `Готовые результаты Фазы 1: ${JSON.stringify(body.phase1Context)}`
     : 'Результаты Фазы 1 не переданы — оцени проблемные зоны по фото.';
   return [
-    `Ракурс: ${angleLabel}.`,
+    `Переданные ракурсы (${images.length}/3): ${angleLabels}.`,
+    coverageText,
     modeText,
     saltContext,
     bio3dText,
     p1Text,
-    'Выполни Фазу 2: глубокий физиологический разбор по 4 системам, 4 протокола коррекции со сроками и groomingAdvice.',
+    'Выполни Фазу 2: глубокий физиологический разбор по 4 системам, 4 протокола коррекции со сроками и groomingAdvice с учётом всех 3 ракурсов.',
   ].filter(Boolean).join('\n');
 }
 
-function buildComparePrompt(body: AuditBody): string {
-  const angle = typeof body.angle === 'string' ? body.angle : 'front';
-  const angleLabel = angle === 'left' ? 'профиль слева' : angle === 'right' ? 'профиль справа' : 'фас (анфас)';
+function buildComparePrompt(
+  body: AuditBody,
+  beforeItems: NormalizedLabeledImage[],
+  afterItems: NormalizedLabeledImage[],
+): string {
   const beforeDate = typeof body.beforeDate === 'string' ? body.beforeDate : 'не указана';
   const afterDate = typeof body.afterDate === 'string' ? body.afterDate : 'не указана';
   const days = typeof body.daysBetween === 'number' && Number.isFinite(body.daysBetween) ? Math.max(0, Math.round(body.daysBetween)) : null;
-  const beforeBio = body.beforeBiometrics3D && typeof body.beforeBiometrics3D === 'object'
-    ? `3D-данные ДО: ${JSON.stringify(body.beforeBiometrics3D)}`
-    : '3D-данные ДО: отсутствуют.';
-  const afterBio = body.afterBiometrics3D && typeof body.afterBiometrics3D === 'object'
-    ? `3D-данные ПОСЛЕ: ${JSON.stringify(body.afterBiometrics3D)}`
-    : '3D-данные ПОСЛЕ: отсутствуют.';
+
+  const beforeBioByAngle: Record<string, unknown> = {};
+  for (const item of beforeItems) {
+    if (item.biometrics3D) beforeBioByAngle[item.label] = item.biometrics3D;
+  }
+  const afterBioByAngle: Record<string, unknown> = {};
+  for (const item of afterItems) {
+    if (item.biometrics3D) afterBioByAngle[item.label] = item.biometrics3D;
+  }
+
+  const beforeBio = Object.keys(beforeBioByAngle).length > 0
+    ? `3D-данные ДЕНЬ ДО: ${JSON.stringify(beforeBioByAngle)}`
+    : body.beforeBiometrics3D && typeof body.beforeBiometrics3D === 'object'
+      ? `3D-данные ДЕНЬ ДО: ${JSON.stringify(body.beforeBiometrics3D)}`
+      : '3D-данные ДЕНЬ ДО: отсутствуют.';
+  const afterBio = Object.keys(afterBioByAngle).length > 0
+    ? `3D-данные ДЕНЬ ПОСЛЕ: ${JSON.stringify(afterBioByAngle)}`
+    : body.afterBiometrics3D && typeof body.afterBiometrics3D === 'object'
+      ? `3D-данные ДЕНЬ ПОСЛЕ: ${JSON.stringify(body.afterBiometrics3D)}`
+      : '3D-данные ДЕНЬ ПОСЛЕ: отсутствуют.';
+
+  const beforeSet = new Set(beforeItems.map((i) => i.angle));
+  const afterSet = new Set(afterItems.map((i) => i.angle));
+  const missing: string[] = [];
+  for (const ang of ['front', 'left', 'right'] as const) {
+    if (!beforeSet.has(ang)) missing.push(`ДО:${ANGLE_RU[ang]}`);
+    if (!afterSet.has(ang)) missing.push(`ПОСЛЕ:${ANGLE_RU[ang]}`);
+  }
+
   const goal = typeof body.goalContext === 'string' && body.goalContext.trim()
     ? `Контекст/цель: ${body.goalContext.trim()}`
     : '';
@@ -125,14 +236,17 @@ function buildComparePrompt(body: AuditBody): string {
     : 'Режим: строгая честная верификация без лести.';
 
   return [
-    `Задача: сравнить Первое фото (ДО: ${beforeDate}) и Второе фото (ПОСЛЕ: ${afterDate}).`,
-    days !== null ? `Интервал между снимками: ${days} дн.` : '',
-    `Ракурс: ${angleLabel}.`,
+    `Задача: сравнить День ДО (${beforeDate}, фото: ${beforeItems.map((i) => i.label).join(', ')}) и День ПОСЛЕ (${afterDate}, фото: ${afterItems.map((i) => i.label).join(', ')}).`,
+    `Всего изображений: ${beforeItems.length + afterItems.length}/6.`,
+    missing.length > 0
+      ? `Отсутствующие ракурсы: ${missing.join(', ')} — обязательно упомяни в shootingConditions.warning и учти в confidence.`
+      : 'Полный комплект: 6 фото (2 дня × 3 ракурса: фас, лево, право).',
+    days !== null ? `Интервал между днями: ${days} дн.` : '',
     modeText,
     goal,
     beforeBio,
     afterBio,
-    'Выполни честное экспертное сверение изменений и условий съёмки.',
+    'Сопоставь все доступные пары ракурсов (фас, левый и правый угол). Отделяй реальный прогресс (отёчность, линия челюсти, овал, асимметрия, качество кожи, осанка шеи) от света и позы.',
   ].filter(Boolean).join('\n');
 }
 
@@ -162,61 +276,144 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   let thinkingLevel: 'low' | 'medium';
 
   if (isCompare) {
-    const beforeB64 = typeof body.beforeImageBase64 === 'string' ? body.beforeImageBase64.trim() : '';
-    const beforeMime = typeof body.beforeMimeType === 'string' ? body.beforeMimeType.trim().toLowerCase() : '';
-    const afterB64 = typeof body.afterImageBase64 === 'string' ? body.afterImageBase64.trim() : '';
-    const afterMime = typeof body.afterMimeType === 'string' ? body.afterMimeType.trim().toLowerCase() : '';
+    let beforeItems: NormalizedLabeledImage[] = [];
+    let afterItems: NormalizedLabeledImage[] = [];
 
-    if (!beforeB64 || !afterB64) {
-      return jsonResponse({ error: 'Для сверения нужны оба снимка (ДО и ПОСЛЕ).' }, 400);
+    if (Array.isArray(body.beforeImages) || Array.isArray(body.afterImages)) {
+      const parsedBefore = parseLabeledImages(body.beforeImages, 'BEFORE_', 3);
+      if (!parsedBefore.ok) return jsonResponse({ error: parsedBefore.error }, parsedBefore.status);
+      const parsedAfter = parseLabeledImages(body.afterImages, 'AFTER_', 3);
+      if (!parsedAfter.ok) return jsonResponse({ error: parsedAfter.error }, parsedAfter.status);
+      beforeItems = parsedBefore.items;
+      afterItems = parsedAfter.items;
+    } else {
+      // Legacy 2-photo fallback
+      const beforeB64 = typeof body.beforeImageBase64 === 'string' ? body.beforeImageBase64.trim() : '';
+      const beforeMime = typeof body.beforeMimeType === 'string' ? body.beforeMimeType.trim().toLowerCase() : '';
+      const afterB64 = typeof body.afterImageBase64 === 'string' ? body.afterImageBase64.trim() : '';
+      const afterMime = typeof body.afterMimeType === 'string' ? body.afterMimeType.trim().toLowerCase() : '';
+      if (!ALLOWED_MIME_TYPES.has(beforeMime) || !ALLOWED_MIME_TYPES.has(afterMime)) {
+        return jsonResponse({ error: 'Поддерживаются только изображения JPEG, PNG или WebP.' }, 400);
+      }
+      if (beforeB64.length > MAX_SINGLE_IMAGE_B64 || afterB64.length > MAX_SINGLE_IMAGE_B64) {
+        return jsonResponse({ error: 'Один из снимков слишком большой (лимит ~4 МБ после сжатия).' }, 413);
+      }
+      const legAngle = normalizeAngle(body.angle);
+      if (beforeB64) {
+        beforeItems.push({
+          label: `BEFORE_${legAngle.toUpperCase()}`,
+          angle: legAngle,
+          base64: beforeB64,
+          mimeType: beforeMime,
+          biometrics3D: body.beforeBiometrics3D && typeof body.beforeBiometrics3D === 'object' ? (body.beforeBiometrics3D as Record<string, unknown>) : undefined,
+        });
+      }
+      if (afterB64) {
+        afterItems.push({
+          label: `AFTER_${legAngle.toUpperCase()}`,
+          angle: legAngle,
+          base64: afterB64,
+          mimeType: afterMime,
+          biometrics3D: body.afterBiometrics3D && typeof body.afterBiometrics3D === 'object' ? (body.afterBiometrics3D as Record<string, unknown>) : undefined,
+        });
+      }
     }
-    if (!ALLOWED_MIME_TYPES.has(beforeMime) || !ALLOWED_MIME_TYPES.has(afterMime)) {
-      return jsonResponse({ error: 'Поддерживаются только изображения JPEG, PNG или WebP.' }, 400);
+
+    if (beforeItems.length === 0 || afterItems.length === 0) {
+      return jsonResponse({ error: 'Для сверения нужен минимум 1 снимок в Дне ДО и минимум 1 снимок в Дне ПОСЛЕ.' }, 400);
     }
-    if (beforeB64.length > 8_500_000 || afterB64.length > 8_500_000) {
-      return jsonResponse({ error: 'Один из снимков слишком большой (лимит ~6 МБ).' }, 413);
+
+    const totalLen = [...beforeItems, ...afterItems].reduce((sum, item) => sum + item.base64.length, 0);
+    if (totalLen > MAX_TOTAL_IMAGES_B64) {
+      return jsonResponse({ error: 'Суммарный размер набора фото слишком велик. Уменьшите разрешение снимков.' }, 413);
     }
 
     systemInstruction = COMPARE_SYSTEM_INSTRUCTION;
     schema = COMPARE_SCHEMA as unknown as Record<string, unknown>;
-    maxOutputTokens = 2800;
-    const hasBothBio = Boolean(
-      body.beforeBiometrics3D && typeof body.beforeBiometrics3D === 'object' &&
-      body.afterBiometrics3D && typeof body.afterBiometrics3D === 'object',
-    );
-    thinkingLevel = hasBothBio ? 'low' : 'medium';
-    inputBlocks = [
-      { type: 'image', mime_type: beforeMime, data: beforeB64 },
-      { type: 'image', mime_type: afterMime, data: afterB64 },
-      { type: 'text', text: buildComparePrompt(body) },
-    ];
-  } else {
-    const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
-    const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
+    maxOutputTokens = 3200;
+    const allHaveBio = [...beforeItems, ...afterItems].every((i) => Boolean(i.biometrics3D));
+    thinkingLevel = allHaveBio && beforeItems.length + afterItems.length <= 2 ? 'low' : 'medium';
 
-    if (!imageBase64) {
-      return jsonResponse({ error: 'Фото не передано. Выберите снимок из еженедельного чек-ина.' }, 400);
+    inputBlocks = [];
+    for (const item of beforeItems) {
+      inputBlocks.push({
+        type: 'text',
+        text: `${item.label}${item.dateKey ? ` (${item.dateKey}` : ' ('}, ${ANGLE_RU[item.angle]}):`,
+      });
+      inputBlocks.push({ type: 'image', mime_type: item.mimeType, data: item.base64 });
     }
-    if (!ALLOWED_MIME_TYPES.has(mimeType)) {
-      return jsonResponse({ error: 'Поддерживаются только изображения JPEG, PNG или WebP.' }, 400);
+    for (const item of afterItems) {
+      inputBlocks.push({
+        type: 'text',
+        text: `${item.label}${item.dateKey ? ` (${item.dateKey}` : ' ('}, ${ANGLE_RU[item.angle]}):`,
+      });
+      inputBlocks.push({ type: 'image', mime_type: item.mimeType, data: item.base64 });
     }
-    if (imageBase64.length > 8_500_000) {
-      return jsonResponse({ error: 'Фото слишком большое (лимит ~6 МБ).' }, 413);
+    inputBlocks.push({ type: 'text', text: buildComparePrompt(body, beforeItems, afterItems) });
+  } else {
+    let items: NormalizedLabeledImage[] = [];
+
+    if (Array.isArray(body.images)) {
+      const parsed = parseLabeledImages(body.images, '', 3);
+      if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+      items = parsed.items;
+    } else {
+      // Legacy 1–2 photo fallback
+      const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+      const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
+      if (!imageBase64) {
+        return jsonResponse({ error: 'Фото не передано. Выберите снимок или загрузите ракурсы.' }, 400);
+      }
+      if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+        return jsonResponse({ error: 'Поддерживаются только изображения JPEG, PNG или WebP.' }, 400);
+      }
+      if (imageBase64.length > MAX_SINGLE_IMAGE_B64) {
+        return jsonResponse({ error: 'Фото слишком большое после сжатия.' }, 413);
+      }
+      const primaryAngle = normalizeAngle(body.angle);
+      items.push({
+        label: primaryAngle.toUpperCase(),
+        angle: primaryAngle,
+        base64: imageBase64,
+        mimeType,
+        biometrics3D: body.biometrics3D && typeof body.biometrics3D === 'object' ? (body.biometrics3D as Record<string, unknown>) : undefined,
+      });
+      const profileBase64 = typeof body.profileImageBase64 === 'string' ? body.profileImageBase64.trim() : '';
+      const profileMime = typeof body.profileMimeType === 'string' ? body.profileMimeType.trim().toLowerCase() : 'image/jpeg';
+      if (profileBase64 && ALLOWED_MIME_TYPES.has(profileMime) && profileBase64.length <= 4_500_000) {
+        items.push({
+          label: 'PROFILE',
+          angle: primaryAngle === 'left' ? 'right' : 'left',
+          base64: profileBase64,
+          mimeType: profileMime,
+        });
+      }
+    }
+
+    if (items.length === 0) {
+      return jsonResponse({ error: 'Передайте хотя бы один ракурс лица для Cyber-Oracle.' }, 400);
+    }
+
+    const totalLen = items.reduce((sum, item) => sum + item.base64.length, 0);
+    if (totalLen > MAX_TOTAL_IMAGES_B64) {
+      return jsonResponse({ error: 'Суммарный размер набора фото слишком велик.' }, 413);
     }
 
     systemInstruction = phase === 1 ? PHASE1_SYSTEM_INSTRUCTION : PHASE2_SYSTEM_INSTRUCTION;
     schema = (phase === 1 ? PHASE1_SCHEMA : PHASE2_SCHEMA) as unknown as Record<string, unknown>;
-    maxOutputTokens = phase === 1 ? 2500 : 3000;
-    const profileBase64 = typeof body.profileImageBase64 === 'string' ? body.profileImageBase64.trim() : '';
-    const profileMime = typeof body.profileMimeType === 'string' ? body.profileMimeType.trim().toLowerCase() : 'image/jpeg';
-    const hasBio3D = Boolean(body.biometrics3D && typeof body.biometrics3D === 'object');
-    thinkingLevel = phase === 1 && hasBio3D ? 'low' : 'medium';
+    maxOutputTokens = phase === 1 ? 2600 : 3200;
+    const hasBio3D = items.some((i) => Boolean(i.biometrics3D)) || Boolean(body.biometrics3D && typeof body.biometrics3D === 'object');
+    thinkingLevel = phase === 1 && hasBio3D && items.length <= 1 ? 'low' : 'medium';
 
-    inputBlocks = [{ type: 'image', mime_type: mimeType, data: imageBase64 }];
-    if (profileBase64 && ALLOWED_MIME_TYPES.has(profileMime) && profileBase64.length <= 4_500_000) {
-      inputBlocks.push({ type: 'image', mime_type: profileMime, data: profileBase64 });
+    inputBlocks = [];
+    for (const item of items) {
+      inputBlocks.push({
+        type: 'text',
+        text: `${item.label} (${ANGLE_RU[item.angle]}):`,
+      });
+      inputBlocks.push({ type: 'image', mime_type: item.mimeType, data: item.base64 });
     }
-    inputBlocks.push({ type: 'text', text: buildPhasePrompt(body, phase) });
+    inputBlocks.push({ type: 'text', text: buildPhasePrompt(body, phase, items) });
   }
 
   const ai = new GoogleGenAI({
