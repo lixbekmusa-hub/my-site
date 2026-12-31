@@ -58,13 +58,13 @@ import {
 } from './agent/siteActions';
 import {
   cleanupLegacyVoiceCaches,
+  installAutoplayUnlockListeners,
   playReactionClip,
   speakText,
   unlockAudioAndSpeech,
 } from './agent/speechService';
 import { resolveCloudVoiceIdForPreset } from './agent/agentConfig';
 import { AgentOverlay } from './components/agent/AgentOverlay';
-import { ChibiCompanion } from './components/agent/ChibiCompanion';
 
 const KnowledgeBase = lazy(() => import('./features/notes/KnowledgeBase'));
 
@@ -147,6 +147,7 @@ export default function App() {
 
   useEffect(() => {
     cleanupLegacyVoiceCaches();
+    installAutoplayUnlockListeners();
     void ensureHealthFolders().catch(() => {
       // IndexedDB may be unavailable in restricted contexts.
     });
@@ -777,28 +778,6 @@ export default function App() {
             if (agentConfig.autoListenOnHold) {
               setAutoListenTrigger((n) => n + 1);
             }
-          }}
-        />
-      )}
-      {agentConfig.displayMode !== 'off' && (
-        <ChibiCompanion
-          config={agentConfig}
-          mood={agentMood}
-          proactiveTip={proactiveTip}
-          agentOpen={agentOpen}
-          onOpenAgent={() => {
-            unlockAudioAndSpeech();
-            setProactiveTip(null);
-            setAgentOpen(true);
-          }}
-          onMoveChibi={(pos) => handleUpdateAgentConfig((prev) => ({ ...prev, chibiPosition: pos }))}
-          onDismissTip={() => setProactiveTip(null)}
-          onExecuteTipAction={(tip) => {
-            void handleExecuteProactiveTip(tip);
-          }}
-          onMuteToday={() => {
-            setProactiveTip(null);
-            handleUpdateAgentConfig((prev) => ({ ...prev, mutedTodayDate: todayIsoDate() }));
           }}
         />
       )}

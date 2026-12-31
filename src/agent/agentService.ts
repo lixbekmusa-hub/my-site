@@ -37,18 +37,21 @@ export interface AgentReplyPayload {
   thinkingLevel: 'low' | 'medium' | 'high';
 }
 
-const VALID_MOODS = new Set<AgentMood>(['idle', 'listening', 'thinking', 'talking', 'happy', 'caring', 'warning']);
+const VALID_MOODS = new Set<AgentMood>(['idle', 'listening', 'thinking', 'talking', 'happy', 'shy', 'caring', 'warning']);
 
 function normalizeAgentResponse(
   raw: Record<string, unknown>,
   meta: { durationMs: number; model: string; tier: 1 | 2; thinkingLevel: 'low' | 'medium' | 'high' },
 ): AgentReplyPayload {
-  const reply = typeof raw.reply === 'string' && raw.reply.trim()
+  const rawReply = typeof raw.reply === 'string' && raw.reply.trim()
     ? raw.reply.trim()
     : 'Готово! Чем ещё помочь?';
-  const spokenSummary = typeof raw.spokenSummary === 'string' && raw.spokenSummary.trim()
-    ? raw.spokenSummary.trim()
-    : undefined;
+  const reply = rawReply.replace(/\[\s*emotion\s*:\s*[a-z_]+\s*\]/gi, '').trim() || 'Готово! Чем ещё помочь?';
+
+  const rawSpoken = typeof raw.spokenSummary === 'string' && raw.spokenSummary.trim()
+    ? raw.spokenSummary.replace(/\[\s*emotion\s*:\s*[a-z_]+\s*\]/gi, '').trim()
+    : '';
+  const spokenSummary = rawSpoken || undefined;
   const detailMarkdown = typeof raw.detailMarkdown === 'string' && raw.detailMarkdown.trim()
     ? raw.detailMarkdown.trim()
     : undefined;
@@ -194,7 +197,8 @@ export async function sendAgentMessage(input: {
         input.onStatus?.(stage, elapsedMs);
       } else if (eventName === 'reply_delta') {
         if (typeof parsed.text === 'string' && parsed.text) {
-          input.onReplyDelta?.(parsed.text);
+          const cleanDelta = parsed.text.replace(/\[\s*emotion\s*:\s*[a-z_]+\s*\]/gi, '').trim();
+          if (cleanDelta) input.onReplyDelta?.(cleanDelta);
         }
       } else if (eventName === 'complete') {
         completed = parsed as { data: Record<string, unknown>; durationMs?: number; model?: string };

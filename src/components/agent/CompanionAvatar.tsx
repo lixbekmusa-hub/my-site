@@ -5,6 +5,7 @@ import { loadAgentAvatarUrl, type AvatarSlot } from '../../agent/avatarDb';
 interface CompanionAvatarProps {
   preset: AgentPresetId;
   mood: AgentMood;
+  emotion?: AgentMood;
   accentColor: string;
   slot?: AvatarSlot;
   size?: 'xs' | 'sm' | 'md' | 'lg' | 'full';
@@ -29,6 +30,8 @@ function moodStatusColor(mood: AgentMood, accent: string): string {
       return '#FB7185';
     case 'caring':
       return '#34D399';
+    case 'shy':
+      return '#F472B6';
     case 'talking':
     case 'happy':
     default:
@@ -67,14 +70,17 @@ export function useCustomAvatarUrl(slot: AvatarSlot): string | null {
   return url;
 }
 
-function WaifuSvg({ mood, accent }: { mood: AgentMood; accent: string }) {
+function WaifuSvg({ mood, emotion, accent }: { mood: AgentMood; emotion?: AgentMood; accent: string }) {
   const isTalking = mood === 'talking';
-  const isHappy = mood === 'happy' || mood === 'caring';
-  const isWarning = mood === 'warning';
-  const glow = moodStatusColor(mood, accent);
+  const expr = isTalking && emotion && emotion !== 'talking' ? emotion : mood;
+  const isHappy = expr === 'happy' || expr === 'caring';
+  const isShy = expr === 'shy';
+  const isThinking = expr === 'thinking';
+  const isWarning = expr === 'warning';
+  const glow = moodStatusColor(expr === 'talking' ? mood : expr, accent);
 
   return (
-    <svg viewBox="0 0 220 280" className="w-full h-full select-none" role="img" aria-label="Вайфу / Кибер-тян">
+    <svg viewBox="0 0 220 280" className="w-full h-full select-none" role="img" aria-label="Аой — AI-компаньон">
       <defs>
         <radialGradient id="wf-aura" cx="50%" cy="42%" r="55%">
           <stop offset="0%" stopColor={glow} stopOpacity="0.34" />
@@ -123,28 +129,50 @@ function WaifuSvg({ mood, accent }: { mood: AgentMood; accent: string }) {
       <circle cx="160" cy="125" r="3" fill={glow} />
 
       {/* Soft Blush */}
-      <ellipse cx="83" cy="144" rx="8" ry="4" fill="#FB7185" opacity={isHappy ? 0.38 : 0.22} />
-      <ellipse cx="137" cy="144" rx="8" ry="4" fill="#FB7185" opacity={isHappy ? 0.38 : 0.22} />
+      <ellipse cx="83" cy="144" rx={isShy ? 12 : 8} ry={isShy ? 5.5 : 4} fill="#FB7185" opacity={isShy ? 0.58 : isHappy ? 0.38 : 0.22} />
+      <ellipse cx="137" cy="144" rx={isShy ? 12 : 8} ry={isShy ? 5.5 : 4} fill="#FB7185" opacity={isShy ? 0.58 : isHappy ? 0.38 : 0.22} />
+      {isShy && (
+        <g stroke="#F43F5E" strokeWidth="1.4" strokeLinecap="round" opacity="0.72">
+          <line x1="77" y1="146" x2="80" y2="141" />
+          <line x1="82" y1="146" x2="85" y2="141" />
+          <line x1="87" y1="146" x2="90" y2="141" />
+          <line x1="130" y1="146" x2="133" y2="141" />
+          <line x1="135" y1="146" x2="138" y2="141" />
+          <line x1="140" y1="146" x2="143" y2="141" />
+        </g>
+      )}
 
       {/* Eyes (animated blink) */}
       <g className="ng-agent-blink" style={{ transformOrigin: '110px 124px' }}>
-        {isHappy && mood === 'happy' ? (
+        {expr === 'happy' ? (
           <>
-            <path d="M80 128 Q90 118 100 128" fill="none" stroke="#23192D" strokeWidth="3.2" strokeLinecap="round" />
-            <path d="M120 128 Q130 118 140 128" fill="none" stroke="#23192D" strokeWidth="3.2" strokeLinecap="round" />
+            <path d="M80 128 Q90 116 100 128" fill="none" stroke="#23192D" strokeWidth="3.2" strokeLinecap="round" />
+            <path d="M120 128 Q130 116 140 128" fill="none" stroke="#23192D" strokeWidth="3.2" strokeLinecap="round" />
+          </>
+        ) : isShy ? (
+          <>
+            <path d="M79 124 Q90 118 101 124" fill="none" stroke="#1E1B2E" strokeWidth="3.2" strokeLinecap="round" />
+            <ellipse cx="92" cy="129" rx="7" ry="6.5" fill={accent} />
+            <circle cx="93" cy="129" r="3.2" fill="#171123" />
+            <circle cx="89" cy="126" r="2" fill="#FFFFFF" />
+
+            <path d="M119 124 Q130 118 141 124" fill="none" stroke="#1E1B2E" strokeWidth="3.2" strokeLinecap="round" />
+            <ellipse cx="128" cy="129" rx="7" ry="6.5" fill={accent} />
+            <circle cx="127" cy="129" r="3.2" fill="#171123" />
+            <circle cx="125" cy="126" r="2" fill="#FFFFFF" />
           </>
         ) : (
           <>
             <ellipse cx="90" cy="126" rx="10" ry="11" fill="#FFFFFF" />
-            <ellipse cx="90" cy="127" rx="7" ry="8.5" fill={accent} />
-            <circle cx="90" cy="127" r="4" fill="#171123" />
-            <circle cx="87" cy="122" r="2.6" fill="#FFFFFF" />
+            <ellipse cx={isThinking ? 92 : 90} cy={isThinking ? 123 : 127} rx="7" ry="8.5" fill={accent} />
+            <circle cx={isThinking ? 92 : 90} cy={isThinking ? 123 : 127} r="4" fill="#171123" />
+            <circle cx={isThinking ? 89 : 87} cy={isThinking ? 119 : 122} r="2.6" fill="#FFFFFF" />
             <path d="M78 118 Q90 111 102 119" fill="none" stroke="#1E1B2E" strokeWidth="3.5" strokeLinecap="round" />
 
             <ellipse cx="130" cy="126" rx="10" ry="11" fill="#FFFFFF" />
-            <ellipse cx="130" cy="127" rx="7" ry="8.5" fill={accent} />
-            <circle cx="130" cy="127" r="4" fill="#171123" />
-            <circle cx="127" cy="122" r="2.6" fill="#FFFFFF" />
+            <ellipse cx={isThinking ? 132 : 130} cy={isThinking ? 123 : 127} rx="7" ry="8.5" fill={accent} />
+            <circle cx={isThinking ? 132 : 130} cy={isThinking ? 123 : 127} r="4" fill="#171123" />
+            <circle cx={isThinking ? 129 : 127} cy={isThinking ? 119 : 122} r="2.6" fill="#FFFFFF" />
             <path d="M118 119 Q130 111 142 118" fill="none" stroke="#1E1B2E" strokeWidth="3.5" strokeLinecap="round" />
           </>
         )}
@@ -156,6 +184,10 @@ function WaifuSvg({ mood, accent }: { mood: AgentMood; accent: string }) {
         <ellipse cx="110" cy="160" rx="7" ry="5" fill="#BE123C" className="ng-agent-talk-mouth" style={{ transformOrigin: '110px 160px' }} />
       ) : isWarning ? (
         <path d="M102 163 Q110 157 118 163" fill="none" stroke="#9F1239" strokeWidth="2.5" strokeLinecap="round" />
+      ) : isThinking ? (
+        <path d="M104 160 Q110 159 116 158" fill="none" stroke="#9F1239" strokeWidth="2.2" strokeLinecap="round" />
+      ) : isShy ? (
+        <path d="M103 160 Q106.5 163 110 160 Q113.5 163 117 160" fill="none" stroke="#9F1239" strokeWidth="2.2" strokeLinecap="round" />
       ) : (
         <path d="M101 159 Q110 166 119 159" fill="none" stroke="#9F1239" strokeWidth="2.4" strokeLinecap="round" />
       )}
@@ -163,6 +195,32 @@ function WaifuSvg({ mood, accent }: { mood: AgentMood; accent: string }) {
       {/* Front Bangs & Hairpin */}
       <path d="M62 116 C64 72 82 54 110 54 C138 54 156 72 158 116 C148 96 140 84 132 102 C126 84 118 76 110 100 C102 76 94 84 88 102 C80 84 72 96 62 116 Z" fill="url(#wf-hair)" />
       <rect x="134" y="76" width="16" height="4.5" rx="2" transform="rotate(24 142 78)" fill={glow} />
+
+      {/* Floating hearts when happy */}
+      {expr === 'happy' && (
+        <g aria-hidden="true">
+          <path
+            className="ng-agent-float-heart"
+            d="M42 96 C42 91 35 89 35 95 C35 99 42 104 42 104 C42 104 49 99 49 95 C49 89 42 91 42 96 Z"
+            fill="#F472B6"
+          />
+          <path
+            className="ng-agent-float-heart"
+            style={{ animationDelay: '0.7s' }}
+            d="M178 82 C178 78 172 76 172 81 C172 85 178 89 178 89 C178 89 184 85 184 81 C184 76 178 78 178 82 Z"
+            fill="#FB7185"
+          />
+        </g>
+      )}
+
+      {/* Thinking dots */}
+      {isThinking && (
+        <g aria-hidden="true">
+          <circle className="ng-agent-think-dot" cx="164" cy="70" r="3.5" fill="#FBBF24" />
+          <circle className="ng-agent-think-dot" style={{ animationDelay: '0.25s' }} cx="176" cy="58" r="4.5" fill="#FBBF24" />
+          <circle className="ng-agent-think-dot" style={{ animationDelay: '0.5s' }} cx="190" cy="48" r="5.5" fill="#FBBF24" />
+        </g>
+      )}
 
       {/* Mood indicator ring */}
       {mood === 'listening' && (
@@ -239,74 +297,6 @@ function BroSvg({ mood, accent }: { mood: AgentMood; accent: string }) {
   );
 }
 
-function ChibiSvg({ mood, accent }: { mood: AgentMood; accent: string }) {
-  const glow = moodStatusColor(mood, accent);
-  const isTalking = mood === 'talking';
-  const isHappy = mood === 'happy' || mood === 'caring';
-
-  return (
-    <svg viewBox="0 0 120 120" className="w-full h-full select-none" role="img" aria-label="Чиби-страж NetGuard">
-      <defs>
-        <radialGradient id="ch-glow" cx="50%" cy="50%" r="50%">
-          <stop offset="0%" stopColor={glow} stopOpacity="0.45" />
-          <stop offset="100%" stopColor={glow} stopOpacity="0" />
-        </radialGradient>
-        <linearGradient id="ch-body" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#292524" />
-          <stop offset="100%" stopColor="#0C0A09" />
-        </linearGradient>
-      </defs>
-
-      <circle cx="60" cy="60" r="56" fill="url(#ch-glow)" />
-
-      {/* Antennas */}
-      <line x1="40" y1="28" x2="32" y2="14" stroke={glow} strokeWidth="3" strokeLinecap="round" />
-      <circle cx="31" cy="12" r="4.5" fill={glow} />
-      <line x1="80" y1="28" x2="88" y2="14" stroke={glow} strokeWidth="3" strokeLinecap="round" />
-      <circle cx="89" cy="12" r="4.5" fill={glow} />
-
-      {/* Floating Body */}
-      <rect x="24" y="28" width="72" height="66" rx="28" fill="url(#ch-body)" stroke={glow} strokeWidth="3" />
-      {/* Visor Screen */}
-      <rect x="33" y="42" width="54" height="34" rx="14" fill="#050506" stroke={accent} strokeWidth="1.5" strokeOpacity="0.55" />
-
-      {/* Eyes */}
-      <g className="ng-agent-blink" style={{ transformOrigin: '60px 56px' }}>
-        {isHappy ? (
-          <>
-            <path d="M43 58 Q48 50 53 58" fill="none" stroke={glow} strokeWidth="3.5" strokeLinecap="round" />
-            <path d="M67 58 Q72 50 77 58" fill="none" stroke={glow} strokeWidth="3.5" strokeLinecap="round" />
-          </>
-        ) : mood === 'warning' ? (
-          <>
-            <path d="M43 52 L53 60 M53 52 L43 60" stroke="#FB7185" strokeWidth="3" strokeLinecap="round" />
-            <path d="M67 52 L77 60 M77 52 L67 60" stroke="#FB7185" strokeWidth="3" strokeLinecap="round" />
-          </>
-        ) : (
-          <>
-            <rect x="43" y="50" width="9" height="12" rx="4.5" fill={glow} />
-            <rect x="68" y="50" width="9" height="12" rx="4.5" fill={glow} />
-          </>
-        )}
-      </g>
-
-      {/* Mouth / Wave */}
-      {isTalking ? (
-        <rect x="52" y="65" width="16" height="6" rx="3" fill={glow} className="ng-agent-talk-mouth" style={{ transformOrigin: '60px 68px' }} />
-      ) : (
-        <path d="M53 67 Q60 72 67 67" fill="none" stroke={glow} strokeWidth="2.4" strokeLinecap="round" />
-      )}
-
-      {/* Side Ears */}
-      <rect x="16" y="50" width="8" height="22" rx="4" fill={accent} />
-      <rect x="96" y="50" width="8" height="22" rx="4" fill={accent} />
-
-      {/* Bottom hover jet */}
-      <ellipse cx="60" cy="102" rx="18" ry="4" fill={glow} opacity="0.45" />
-    </svg>
-  );
-}
-
 function MentorSvg({ mood, accent }: { mood: AgentMood; accent: string }) {
   const glow = moodStatusColor(mood, accent);
 
@@ -345,19 +335,20 @@ function MentorSvg({ mood, accent }: { mood: AgentMood; accent: string }) {
 export function CompanionAvatar({
   preset,
   mood,
+  emotion,
   accentColor,
   slot = 'portrait',
   size = 'md',
   className = '',
 }: CompanionAvatarProps) {
   const customUrl = useCustomAvatarUrl(slot);
-  const glow = moodStatusColor(mood, accentColor);
+  const expr = mood === 'talking' && emotion && emotion !== 'talking' ? emotion : mood;
+  const glow = moodStatusColor(expr === 'talking' ? mood : expr, accentColor);
+  const motionClass = expr === 'shy' ? 'ng-agent-shy-sway' : mood === 'idle' ? 'ng-agent-float' : '';
 
   return (
     <div
-      className={`relative flex items-center justify-center shrink-0 ${SIZE_CLASSES[size]} ${
-        mood === 'idle' ? 'ng-agent-float' : ''
-      } ${className}`}
+      className={`relative flex items-center justify-center shrink-0 ${SIZE_CLASSES[size]} ${motionClass} ${className}`}
     >
       {mood === 'listening' && (
         <span
@@ -379,10 +370,8 @@ export function CompanionAvatar({
             className="w-full h-full object-cover"
           />
         </div>
-      ) : slot === 'chibi' || preset === 'chibi' ? (
-        <ChibiSvg mood={mood} accent={accentColor} />
       ) : preset === 'waifu' ? (
-        <WaifuSvg mood={mood} accent={accentColor} />
+        <WaifuSvg mood={mood} emotion={emotion} accent={accentColor} />
       ) : preset === 'mentor' ? (
         <MentorSvg mood={mood} accent={accentColor} />
       ) : (

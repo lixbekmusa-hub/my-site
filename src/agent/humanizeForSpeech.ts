@@ -188,6 +188,7 @@ export function humanizeForSpeech(raw: string): string {
     .replace(/`([^`]*)`/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/\[jp:\s*[^\]]*\]/gi, ' ')
+    .replace(/\[\s*emotion\s*:\s*[^\]]*\]/gi, ' ')
     .replace(/https?:\/\/\S+/gi, ' ')
     .replace(/<[^>]+>/g, ' ');
 
@@ -281,7 +282,7 @@ export function smartChunkForSpeech(
         // Keep the very first chunk snappy (60-90 chars) at a natural clause boundary when possible
         if (isBuildingFirst) {
           const commaCut = s.slice(0, limit + 1).search(/[,;:—–]\s+(?=[^,;:—–]*$)/);
-          if (commaCut >= 35) {
+          if (commaCut >= 24) {
             const firstPart = s.slice(0, commaCut + 1).trim();
             const rest = s.slice(commaCut + 1).trim();
             if (firstPart) chunks.push(firstPart);

@@ -157,6 +157,7 @@ interface MasteringChain {
   eqMid: BiquadFilterNode;
   eqHigh: BiquadFilterNode;
   compressor: DynamicsCompressorNode;
+  analyser: AnalyserNode;
   fadeGain: GainNode;
   outGain: GainNode;
 }
@@ -164,10 +165,10 @@ interface MasteringChain {
 const FADE_IN_SEC = 0.025;
 const FADE_OUT_SEC = 0.03;
 const WATCHDOG_TIMEOUT_MS = 1500;
-const CLOUD_TIMEOUT_MS = 28_000;
+const CLOUD_TIMEOUT_MS = 22_000;
 const STT_RELEASE_COOLDOWN_MS = 150;
-const MEM_CACHE_LIMIT = 25;
-const IDB_CACHE_LIMIT = 40;
+const MEM_CACHE_LIMIT = 40;
+const IDB_CACHE_LIMIT = 60;
 const MAX_CACHE_BYTES = 520 * 1024;
 const TTS_IDB_NAME = 'netguard_tts_cache_v3';
 const TTS_IDB_STORE = 'phrases';
@@ -230,7 +231,7 @@ function getEffectiveCharacter(opts: SpeakOptions): AgentVoiceCharacter {
     return opts.voiceCharacter;
   }
   if (opts.preset === 'bro' || opts.preset === 'mentor') return 'wise_male';
-  if (opts.preset === 'waifu' || opts.preset === 'chibi') return 'gentle_female';
+  if (opts.preset === 'waifu') return 'gentle_female';
   return opts.gender === 'male' ? 'wise_male' : 'gentle_female';
 }
 
@@ -406,6 +407,7 @@ function ensureMasteringChain(ctx: AudioContext): MasteringChain {
   const eqMid = ctx.createBiquadFilter();
   const eqHigh = ctx.createBiquadFilter();
   const compressor = ctx.createDynamicsCompressor();
+  const analyser = ctx.createAnalyser();
   const fadeGain = ctx.createGain();
   const outGain = ctx.createGain();
 
@@ -431,18 +433,63 @@ function ensureMasteringChain(ctx: AudioContext): MasteringChain {
   compressor.attack.value = 0.015;
   compressor.release.value = 0.18;
 
+  analyser.fftSize = 256;
+  analyser.smoothingTimeConstant = 0.65;
+
   fadeGain.gain.value = 1.0;
   outGain.gain.value = 1.0;
 
   eqLow.connect(eqMid);
   eqMid.connect(eqHigh);
   eqHigh.connect(compressor);
-  compressor.connect(fadeGain);
+  compressor.connect(analyser);
+  analyser.connect(fadeGain);
   fadeGain.connect(outGain);
   outGain.connect(ctx.destination);
 
-  masteringChain = { input: eqLow, eqLow, eqMid, eqHigh, compressor, fadeGain, outGain };
+  masteringChain = { input: eqLow, eqLow, eqMid, eqHigh, compressor, analyser, fadeGain, outGain };
   return masteringChain;
+}
+
+const analyserBuf = new Uint8Array(128);
+
+/**
+ * Returns normalized RMS voice amplitude (0..1) from the live Web Audio AnalyserNode.
+ */
+export function getSpeechAmplitude(): number {
+  if (!currentStatus.speaking || !masteringChain) return 0;
+  try {
+    const analyser = masteringChain.analyser;
+    analyser.getByteTimeDomainData(analyserBuf);
+    let sumSq = 0;
+    for (let i = 0; i < analyserBuf.length; i += 1) {
+      const v = (analyserBuf[i] - 128) / 128;
+      sumSq += v * v;
+    }
+    const rms = Math.sqrt(sumSq / analyserBuf.length);
+    return Math.max(0, Math.min(1, rms * 5.2));
+  } catch {
+    return 0;
+  }
+}
+
+let unlockListenersInstalled = false;
+
+/**
+ * Installs one-shot gesture listeners so the very first click/tap/keypress unlocks AudioContext & <audio>.
+ */
+export function installAutoplayUnlockListeners(): void {
+  if (unlockListenersInstalled || typeof window === 'undefined') return;
+  unlockListenersInstalled = true;
+  const onFirstGesture = () => {
+    unlockAudioAndSpeech();
+    window.removeEventListener('pointerdown', onFirstGesture, true);
+    window.removeEventListener('click', onFirstGesture, true);
+    window.removeEventListener('keydown', onFirstGesture, true);
+  };
+  window.addEventListener('pointerdown', onFirstGesture, { once: true, capture: true, passive: true });
+  window.addEventListener('click', onFirstGesture, { once: true, capture: true, passive: true });
+  window.addEventListener('keydown', onFirstGesture, { once: true, capture: true, passive: true });
 }
 
 function applyMasteringPreset(
@@ -849,7 +896,8 @@ function cleanTextForSpeech(raw: string): string {
 }
 
 function chunkText(text: string): string[] {
-  return smartChunkForSpeech(text, 90, 320);
+  // Send a short first sentence (<=70 chars) for fast ~1.0-1.5s start, then larger body chunks
+  return smartChunkForSpeech(text, 70, 260);
 }
 
 function clearWatchdog(): void {
@@ -964,18 +1012,7 @@ export async function playReactionClip(
     revokeCurrentObjectUrl();
     const url = URL.createObjectURL(rec.blob);
     currentObjectUrl = url;
-    const activeCtx = getSharedAudioContext();
-    if (activeCtx && activeCtx.state === 'suspended') {
-      await activeCtx.resume().catch(() => {});
-    }
-    const chain = ensureElementMasteringAttached(el);
-    if (chain && activeCtx) {
-      applyMasteringPreset(chain, character, safeVol, true, activeCtx);
-      scheduleFadeIn(chain, activeCtx);
-      el.volume = 1;
-    } else {
-      el.volume = safeVol;
-    }
+    el.volume = safeVol;
     el.muted = false;
     el.src = url;
     el.onended = () => {
@@ -1209,7 +1246,7 @@ async function fetchServerTtsChunk(
     return {
       ok: false,
       error: isAbort
-        ? 'Таймаут облачного HD-голоса (28с)'
+        ? 'Таймаут облачного HD-голоса (22с)'
         : 'Сетевая ошибка запроса /api/agent/tts',
       status: isAbort ? 504 : 0,
     };
@@ -1322,48 +1359,29 @@ function playFetchedChunk(
     }
 
     const startElementPlayback = async () => {
-      let fadeOutTriggered = false;
       try {
+        // Play WAV Blob directly via HTMLAudioElement so Firefox/Chrome never mute via detached MediaElementSource
         const ctx = getSharedAudioContext();
-        // CRITICAL for Firefox: resume AudioContext BEFORE el.play() when using createMediaElementSource
         if (ctx && ctx.state === 'suspended') {
-          await ctx.resume().catch(() => {});
+          void ctx.resume().catch(() => {});
         }
-        const chain = ensureElementMasteringAttached(el);
-        if (chain && ctx && ctx.state === 'running') {
-          applyMasteringPreset(chain, character, safeVol, warmDeEsser, ctx);
-          scheduleFadeIn(chain, ctx);
-          el.volume = 1;
-        } else {
-          el.volume = safeVol;
-        }
-
         if (token !== currentSpeakToken) {
           finish({ ok: true, blocked: false, error: null });
           return;
         }
 
         revokeCurrentObjectUrl();
-        const blob = new Blob([fetched.bytes], { type: fetched.mimeType });
+        const blob = new Blob([fetched.bytes], { type: fetched.mimeType || 'audio/wav' });
         const url = URL.createObjectURL(blob);
         currentObjectUrl = url;
 
+        el.ontimeupdate = null;
+        el.volume = safeVol;
         el.muted = false;
         el.src = url;
 
-        el.ontimeupdate = () => {
-          if (fadeOutTriggered || !chain || !ctx || ctx.state !== 'running') return;
-          if (Number.isFinite(el.duration) && el.duration > 0.12 && el.duration - el.currentTime <= 0.045) {
-            fadeOutTriggered = true;
-            scheduleFadeOut(chain, ctx);
-          }
-        };
-
         el.onplay = () => {
           if (token !== currentSpeakToken) return;
-          if (chain && ctx && ctx.state === 'running') {
-            scheduleFadeIn(chain, ctx);
-          }
           autoplayUnlocked = true;
           updateStatus(
             {
@@ -1374,7 +1392,7 @@ function playFetchedChunk(
               lastErrorCode: null,
               selectedVoiceName: voiceLabel,
             },
-            `${badge} · ${chain ? masterLabel : 'Direct'}…`,
+            `${badge} · Direct WAV…`,
           );
           if (isFirst) opts.onStart?.();
         };
@@ -1385,7 +1403,7 @@ function playFetchedChunk(
           if (token === currentSpeakToken && isLast) {
             updateStatus(
               { speaking: false, engine: 'none', phase: 'done', selectedVoiceName: voiceLabel },
-              `${badge} · ${chain ? masterLabel : 'Direct'} → OK`,
+              `${badge} · Direct WAV → OK`,
             );
           }
           finish({ ok: true, blocked: false, error: null });
@@ -1410,7 +1428,8 @@ function playFetchedChunk(
         const isBlocked = playErr instanceof Error && playErr.name === 'NotAllowedError';
         if (isBlocked) {
           revokeCurrentObjectUrl();
-          const msg = 'Браузер заблокировал автовоспроизведение (NotAllowedError). Нажмите кнопку воспроизведения.';
+          const msg = `Браузер заблокировал автовоспроизведение (${playErr instanceof Error ? playErr.name : 'NotAllowedError'}). Нажмите кнопку воспроизведения.`;
+          console.warn('[TTS] Autoplay blocked:', playErr);
           updateStatus(
             { speaking: false, engine: 'none', phase: 'blocked', lastError: msg, lastErrorCode: 'NotAllowedError' },
             `${badge} → NotAllowedError`,
@@ -1455,22 +1474,33 @@ async function speakViaCloudCascade(
       `запрос HD Neural (${serverProvider})…`,
     );
 
-    let pendingFetch: Promise<{ ok: true; data: FetchedAudio } | { ok: false; error: string; status: number }> | null =
-      fetchServerTtsChunk(serverProvider, voiceId, chunks[0], opts, controller.signal);
+    const prefetchQueue = new Map<
+      number,
+      Promise<{ ok: true; data: FetchedAudio } | { ok: false; error: string; status: number }>
+    >();
+    const enqueuePrefetch = (idx: number) => {
+      if (idx < chunks.length && !prefetchQueue.has(idx)) {
+        prefetchQueue.set(idx, fetchServerTtsChunk(serverProvider, voiceId, chunks[idx], opts, controller.signal));
+      }
+    };
+
+    // Start chunk 0 immediately for fastest TTFA
+    enqueuePrefetch(0);
 
     for (let i = 0; i < chunks.length; i += 1) {
       if (token !== currentSpeakToken) return { ok: true, blocked: false, error: null };
-      const fetchedRes = await pendingFetch!;
-      pendingFetch = null;
+      const pendingFetch = prefetchQueue.get(i)!;
+      const fetchedRes = await pendingFetch;
+      prefetchQueue.delete(i);
 
       if (token !== currentSpeakToken) return { ok: true, blocked: false, error: null };
       if (!fetchedRes.ok) {
         return { ok: false, blocked: false, error: fetchedRes.error };
       }
 
-      if (i + 1 < chunks.length) {
-        pendingFetch = fetchServerTtsChunk(serverProvider, voiceId, chunks[i + 1], opts, controller.signal);
-      }
+      // While chunk i plays, prefetch chunks i+1 and i+2 in the background
+      enqueuePrefetch(i + 1);
+      enqueuePrefetch(i + 2);
 
       const playRes = await playFetchedChunk(
         fetchedRes.data,

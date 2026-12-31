@@ -181,7 +181,7 @@ export function AgentOverlay({
       role: 'assistant',
       mood: 'happy',
       text: config.preset === 'waifu'
-        ? `Привет${config.userName ? `, ${config.userName}` : ''}! Я рядом. Простые команды и диктовку в заметки делаю мгновенно, а сложные расчёты БЖУ считаю глубоко с проверкой цифр.`
+        ? `Привет${config.userName ? `, ${config.userName}` : ''}! Я Аой, живу прямо у тебя на экране. Помогу с делами, поболтаю голосом или просто присмотрю за твоим настроением — чего хочется сейчас?`
         : `Привет${config.userName ? `, ${config.userName}` : ''}! Простые команды выполняю мгновенно без ожидания ИИ, а расчёты питания и планов — в глубоком режиме.`,
       createdAt: Date.now(),
     },
@@ -710,6 +710,7 @@ export function AgentOverlay({
               <CompanionAvatar
                 preset={config.preset}
                 mood={effectiveMood}
+                emotion={mood}
                 accentColor={config.accentColor}
                 slot="portrait"
                 size="full"
@@ -724,9 +725,13 @@ export function AgentOverlay({
                     ? (activeTier === 2 ? 'Глубокий расчёт…' : 'Думаю…')
                     : effectiveMood === 'talking'
                       ? 'Говорю…'
-                      : effectiveMood === 'caring'
-                        ? 'Забочусь о тебе'
-                        : 'На связи · NetGuard'}
+                      : effectiveMood === 'shy'
+                        ? 'Немного смущаюсь…'
+                        : effectiveMood === 'happy'
+                          ? 'Рада тебе!'
+                          : effectiveMood === 'caring'
+                            ? 'Забочусь о тебе'
+                            : 'На связи · NetGuard'}
               </div>
               <div className="text-[10px] text-amber-200/50">
                 Режим: {config.speedMode === 'fast' ? 'Быстро' : config.speedMode === 'accurate' ? 'Точно' : 'Авто'}
@@ -744,8 +749,9 @@ export function AgentOverlay({
                 <CompanionAvatar
                   preset={config.preset}
                   mood={effectiveMood}
+                  emotion={mood}
                   accentColor={config.accentColor}
-                  slot={config.displayMode === 'chibi' ? 'chibi' : 'portrait'}
+                  slot="portrait"
                   size="sm"
                 />
               )}

@@ -3,7 +3,7 @@
  * Keeps heavy image/GIF bytes completely out of localStorage.
  */
 
-export type AvatarSlot = 'portrait' | 'chibi';
+export type AvatarSlot = 'portrait';
 
 const DB_NAME = 'netguard_agent_avatars';
 const DB_VERSION = 1;

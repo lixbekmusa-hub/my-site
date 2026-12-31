@@ -1,7 +1,7 @@
 export const AGENT_CONFIG_STORAGE_KEY = 'netguard_agent_config_v1';
 
-export type AgentDisplayMode = 'off' | 'minimal' | 'chibi' | 'full' | 'waifu';
-export type AgentPresetId = 'bro' | 'waifu' | 'chibi' | 'mentor';
+export type AgentDisplayMode = 'off' | 'minimal' | 'full' | 'waifu';
+export type AgentPresetId = 'bro' | 'waifu' | 'mentor';
 export type AgentCommStyle = 'friendly' | 'caring' | 'business' | 'humorous' | 'custom';
 export type AgentVoiceGender = 'female' | 'male';
 export type AgentVoiceCharacter = 'gentle_female' | 'wise_male' | 'manual';
@@ -23,7 +23,7 @@ export const GEMINI_VOICE_CATALOG: GeminiVoiceCatalogEntry[] = [
     id: 'Aoede',
     gender: 'female',
     title: 'Aoede',
-    desc: 'Нежный, обаятельный, тёплый (Пикми-няшка / Заботливая)',
+    desc: 'Нежный, обаятельный, тёплый (Аой / Заботливая)',
     previewText: 'Привет, солнышко! Я так рада тебя слышать, выпей глоточек тёплой воды и улыбнись.',
   },
   {
@@ -90,7 +90,7 @@ export type AgentPermissionCategory =
   | 'change_settings'
   | 'destructive';
 
-export type AgentMood = 'idle' | 'listening' | 'thinking' | 'talking' | 'happy' | 'caring' | 'warning';
+export type AgentMood = 'idle' | 'listening' | 'thinking' | 'talking' | 'happy' | 'shy' | 'caring' | 'warning';
 
 export interface AgentMigrationReport {
   migrated: boolean;
@@ -136,7 +136,6 @@ export interface AgentConfig {
   quietHoursStart: number; // 0..23
   quietHoursEnd: number; // 0..23
   mutedTodayDate: string; // YYYY-MM-DD when user clicked "Тихо на сегодня"
-  chibiPosition: { xRatio: number; yRatio: number };
 }
 
 export interface AgentPresetMeta {
@@ -172,30 +171,16 @@ export const AGENT_PRESETS: Record<AgentPresetId, AgentPresetMeta> = {
   waifu: {
     id: 'waifu',
     badge: '🎀',
-    title: 'Пикми-няшка',
-    subtitle: 'Тёплая, нежная и заботливая компаньонка на чистом русском',
-    defaultName: 'Няшка',
+    title: 'Аой',
+    subtitle: 'Тёплый голосовой компаньон: чуткая, слегка игривая и остроумная',
+    defaultName: 'Аой',
     defaultGender: 'female',
     defaultStyle: 'caring',
     defaultAccent: '#EC4899',
     defaultPitch: 1.0,
     defaultRate: 0.98,
     defaultMode: 'waifu',
-    sampleLine: 'Привет, солнышко! Я так рада тебя слышать, не забудь попить водички сегодня.',
-  },
-  chibi: {
-    id: 'chibi',
-    badge: '⚡',
-    title: 'Чиби-страж',
-    subtitle: 'Компактный кибер-маскот в углу экрана в стиле HUD',
-    defaultName: 'Пикси',
-    defaultGender: 'female',
-    defaultStyle: 'humorous',
-    defaultAccent: '#FBBF24',
-    defaultPitch: 1.02,
-    defaultRate: 1.0,
-    defaultMode: 'chibi',
-    sampleLine: 'Системы NetGuard в порядке! Чем помочь прямо сейчас?',
+    sampleLine: 'Привет, солнышко! Я Аой, всегда рядом — не забудь про глоток воды и тёплый настрой.',
   },
   mentor: {
     id: 'mentor',
@@ -226,9 +211,9 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   holdToAiEnabled: true,
   holdDurationMs: 500,
   autoListenOnHold: false,
-  displayMode: 'chibi',
+  displayMode: 'waifu',
   preset: 'waifu',
-  agentName: 'Няшка',
+  agentName: 'Аой',
   userName: '',
   accentColor: '#EC4899',
   commStyle: 'caring',
@@ -267,11 +252,10 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   quietHoursStart: 23,
   quietHoursEnd: 8,
   mutedTodayDate: '',
-  chibiPosition: { xRatio: 0.92, yRatio: 0.8 },
 };
 
-const VALID_MODES = new Set<AgentDisplayMode>(['off', 'minimal', 'chibi', 'full', 'waifu']);
-const VALID_PRESETS = new Set<AgentPresetId>(['bro', 'waifu', 'chibi', 'mentor']);
+const VALID_MODES = new Set<AgentDisplayMode>(['off', 'minimal', 'full', 'waifu']);
+const VALID_PRESETS = new Set<AgentPresetId>(['bro', 'waifu', 'mentor']);
 const VALID_STYLES = new Set<AgentCommStyle>(['friendly', 'caring', 'business', 'humorous', 'custom']);
 const VALID_PROVIDERS = new Set<AgentVoiceProvider>([
   'hybrid',
@@ -420,20 +404,24 @@ export function loadAgentConfig(): AgentConfig {
       return val;
     };
 
-    const pos = p.chibiPosition as { xRatio?: unknown; yRatio?: unknown } | undefined;
     const preset: AgentPresetId =
       typeof p.preset === 'string' && VALID_PRESETS.has(p.preset as AgentPresetId)
         ? (p.preset as AgentPresetId)
         : DEFAULT_AGENT_CONFIG.preset;
+    const displayMode: AgentDisplayMode =
+      typeof p.displayMode === 'string' && VALID_MODES.has(p.displayMode as AgentDisplayMode)
+        ? (p.displayMode as AgentDisplayMode)
+        : DEFAULT_AGENT_CONFIG.displayMode;
+    if (p.preset === 'chibi' || p.displayMode === 'chibi') {
+      needsSave = true;
+      issues.push('удалён режим Chibi');
+    }
 
     const config: AgentConfig = {
       holdToAiEnabled: typeof p.holdToAiEnabled === 'boolean' ? p.holdToAiEnabled : DEFAULT_AGENT_CONFIG.holdToAiEnabled,
       holdDurationMs: Math.round(clampNum(p.holdDurationMs, 350, 900, DEFAULT_AGENT_CONFIG.holdDurationMs)),
       autoListenOnHold: typeof p.autoListenOnHold === 'boolean' ? p.autoListenOnHold : DEFAULT_AGENT_CONFIG.autoListenOnHold,
-      displayMode:
-        typeof p.displayMode === 'string' && VALID_MODES.has(p.displayMode as AgentDisplayMode)
-          ? (p.displayMode as AgentDisplayMode)
-          : DEFAULT_AGENT_CONFIG.displayMode,
+      displayMode,
       preset,
       agentName:
         typeof p.agentName === 'string' && p.agentName.trim()
@@ -502,10 +490,6 @@ export function loadAgentConfig(): AgentConfig {
       quietHoursStart: Math.round(clampNum(p.quietHoursStart, 0, 23, 23)),
       quietHoursEnd: Math.round(clampNum(p.quietHoursEnd, 0, 23, 8)),
       mutedTodayDate: typeof p.mutedTodayDate === 'string' ? p.mutedTodayDate : '',
-      chibiPosition: {
-        xRatio: clampNum(pos?.xRatio, 0.04, 0.96, DEFAULT_AGENT_CONFIG.chibiPosition.xRatio),
-        yRatio: clampNum(pos?.yRatio, 0.08, 0.92, DEFAULT_AGENT_CONFIG.chibiPosition.yRatio),
-      },
     };
 
     if (needsSave) {

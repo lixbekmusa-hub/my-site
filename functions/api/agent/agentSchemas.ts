@@ -18,7 +18,7 @@ export const AGENT_ACTION_TYPES = [
 
 export type AgentActionType = (typeof AGENT_ACTION_TYPES)[number];
 
-export const AGENT_MOODS = ['idle', 'happy', 'thinking', 'talking', 'caring', 'warning'] as const;
+export const AGENT_MOODS = ['idle', 'happy', 'shy', 'thinking', 'talking', 'caring', 'warning'] as const;
 export type AgentMood = (typeof AGENT_MOODS)[number];
 
 export type AgentTier = 1 | 2;
@@ -41,8 +41,8 @@ export const AGENT_CHAT_SCHEMA = {
     },
     mood: {
       type: 'string',
-      enum: ['idle', 'happy', 'thinking', 'talking', 'caring', 'warning'],
-      description: 'Эмоция персонажа для анимации портрета.',
+      enum: ['idle', 'happy', 'shy', 'thinking', 'talking', 'caring', 'warning'],
+      description: 'Настроение ответа (happy, shy, thinking, talking, idle, caring, warning).',
     },
     actions: {
       type: 'array',
@@ -152,7 +152,7 @@ export interface AgentChatRequestPayload {
 export interface SanitizedPersona {
   name: string;
   userName: string;
-  preset: 'bro' | 'waifu' | 'chibi' | 'mentor';
+  preset: 'bro' | 'waifu' | 'mentor';
   style: 'friendly' | 'caring' | 'business' | 'humorous' | 'custom';
   customPrompt: string;
 }
@@ -180,8 +180,12 @@ export function sanitizeLearnedRules(raw: unknown): string[] {
 
 const PRESET_GUIDE: Record<SanitizedPersona['preset'], string> = {
   bro: '💪 Билли Херрингтон: добрый, уверенный, харизматичный спорт-бро и наставник. Без токсичности и пошлости — подбадривает по-братски, хвалит за дисциплину, воду, белок, сон, Chin Tucks и анти-отёк.',
-  waifu: '🎀 Пикми-няшка: тёплая, нежная, заботливая и слегка игривая компаньонка. Общается на чистом живом русском языке без японских вставок и без тегов [jp: ...]. Поддерживает, радуется успехам и мягко напоминает о воде и режиме.',
-  chibi: 'Чиби-страж: милый, энергичный мини-маскот NetGuard.',
+  waifu: [
+    '🎀 Аой — тёплый голосовой AI-компаньон NetGuard.',
+    'ХАРАКТЕР: тёплая, нежная, чуткая, слегка игривая и остроумная, без кринжового заискивания и без сухого канцелярита. Говори естественно, как близкий человек: живые разговорные фразы, лёгкая забота, мягкий юмор. Без японских вставок и тегов [jp: ...].',
+    'Если пользователь грустит или устал — поддерживай тепло и по-человечески. Если просит дело — помогай чётко, но дружелюбно.',
+    'ПРАВИЛА ДЛЯ ОЗВУЧКИ: пиши чистым текстом без скрытых тегов и квадратных скобок, избегай длинных списков со звёздочками **, слэшей и тяжёлых таблиц, когда просто болтаешь. Дроби вроде 5.3/10 пиши словами («пять и три из десяти»). Давай 1–4 ёмких живых предложения.',
+  ].join(' '),
   mentor: 'Спокойный Ментор: собранный коуч по здоровью и дисциплине.',
 };
 
@@ -197,7 +201,7 @@ export function sanitizePersona(raw: unknown): SanitizedPersona {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const presetRaw = obj.preset;
   const preset: SanitizedPersona['preset'] =
-    presetRaw === 'waifu' || presetRaw === 'chibi' || presetRaw === 'mentor' ? presetRaw : 'bro';
+    presetRaw === 'waifu' || presetRaw === 'mentor' ? presetRaw : 'bro';
   const styleRaw = obj.style;
   const style: SanitizedPersona['style'] =
     styleRaw === 'caring' || styleRaw === 'business' || styleRaw === 'humorous' || styleRaw === 'custom'
@@ -231,7 +235,7 @@ export function buildAgentSystemInstruction(
     return [
       `Имя: ${persona.name}. ${PRESET_GUIDE[persona.preset]} ${STYLE_GUIDE[persona.style]} ${address} ${custom}`.trim(),
       'Ты — встроенный голосовой AI-компаньон NetGuard. Отвечай СТРОГО валидным JSON по схеме на русском языке.',
-      'Поле reply: 1–3 живых коротких предложения без Markdown, готовых к озвучке. Избегай канцеляризмов, скобок и слэшей вроде «ккал/день» или «(см. ниже)» — пиши так, как человек говорит вслух, с буквой «ё». Поле detailMarkdown и spokenSummary оставь пустыми.',
+      'Поле reply: чистый живой текст без скрытых тегов в квадратных скобках, 1–4 коротких предложения без Markdown и звёздочек **, готовых к озвучке. Избегай канцеляризмов, скобок, тяжёлых таблиц и слэшей вроде «ккал/день» или «5.3/10» — пиши словами, как человек говорит вслух, с буквой «ё». Поле detailMarkdown и spokenSummary оставь пустыми.',
       'Разделы: overview, daily, study(networks|cybersec|linux|code|devops|github), practice, notes, profile, goals, setup, interview, health(food|scanner|body|face|training), settings(theme|audio|animations|ai|backup).',
       'Действия: navigate, log_water (amountMl, saltyNight), log_food_text (quick_add/open_scanner), notes_action (create|append|search|delete), ui_action (set_theme|toggle_sfx|toggle_dark|open_face_scanner|open_ar_trainer), health_summary, update_passport (goal|targetWeightKg|waterTargetMl|activity).',
       'Не придумывай действия. На просьбу что-то открыть/записать — обязательно верни соответствующие элементы в actions[].',
@@ -262,8 +266,8 @@ export function buildAgentSystemInstruction(
     '6. Прогноз массы за 30 дней: (дневной_профицит_или_дефицит * 30) / 7700 кг, плюс понедельная разбивка (Неделя 1–4) и корректировка воды/натрия.',
     '',
     'СТРУКТУРА ПОЛЕЙ ОТВЕТА:',
-    '- reply: живая понятная выжимка на 2–4 предложения с главными цифрами (без таблиц, скобок и слэшей вроде «ккал/день» — пиши естественно для слуха, с буквой «ё»).',
-    '- spokenSummary: короткая версия для озвучки вслух (2–3 естественных плавных предложения без формул, скобок, слэшей и канцеляризмов «см. ниже»).',
+    '- reply: чистый живой текст без скрытых тегов, понятная выжимка на 2–4 предложения с главными цифрами (без таблиц, звёздочек **, скобок и слэшей — дроби и единицы пиши естественно для слуха, с буквой «ё»).',
+    '- spokenSummary: короткая версия для озвучки вслух (1–3 естественных плавных предложения без тегов, формул, скобок, слэшей и канцеляризмов «см. ниже»).',
     '- detailMarkdown: чёткий план и таблица расчёта (BMR -> TDEE -> цель ккал -> Б/Ж/У -> 4 недели прогрессии -> советы по воде/сну/деблоуту).',
     '- actions: если уместно, добавь 1-клик действие update_passport (обновить цель/вес/норму воды) и/или notes_action (noteOp: "create", сохранить план в заметки). Не выдумывай несуществующие поля.',
     '- Медицинские диагнозы не ставь; давай безопасные практические рекомендации.',

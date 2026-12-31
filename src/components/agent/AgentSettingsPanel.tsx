@@ -94,7 +94,6 @@ interface AgentSettingsPanelProps {
 const DISPLAY_MODES: Array<{ id: AgentDisplayMode; label: string }> = [
   { id: 'off', label: 'Выкл' },
   { id: 'minimal', label: 'Только чат' },
-  { id: 'chibi', label: 'Chibi' },
   { id: 'full', label: 'Полный перс' },
   { id: 'waifu', label: 'Вайфу' },
 ];
@@ -155,9 +154,7 @@ export function AgentSettingsPanel({
   const [editingRuleDraft, setEditingRuleDraft] = useState('');
   const [confirmClearMemory, setConfirmClearMemory] = useState(false);
   const portraitInputRef = useRef<HTMLInputElement | null>(null);
-  const chibiInputRef = useRef<HTMLInputElement | null>(null);
   const customPortraitUrl = useCustomAvatarUrl('portrait');
-  const customChibiUrl = useCustomAvatarUrl('chibi');
 
   useEffect(() => {
     const unsubStatus = subscribeVoiceStatus(setVoiceStatus);
@@ -359,7 +356,7 @@ export function AgentSettingsPanel({
     });
   };
 
-  const handleUploadAvatar = async (slot: 'portrait' | 'chibi', file: File | undefined) => {
+  const handleUploadAvatar = async (slot: 'portrait', file: File | undefined) => {
     if (!file) return;
     setUploadError(null);
     try {
@@ -370,7 +367,7 @@ export function AgentSettingsPanel({
     }
   };
 
-  const handleClearAvatar = async (slot: 'portrait' | 'chibi') => {
+  const handleClearAvatar = async (slot: 'portrait') => {
     await deleteAgentAvatar(slot);
     notifyAvatarsChanged();
   };
@@ -587,16 +584,6 @@ export function AgentSettingsPanel({
                 e.target.value = '';
               }}
             />
-            <input
-              ref={chibiInputRef}
-              type="file"
-              accept="image/png,image/gif,image/webp,image/jpeg"
-              className="sr-only"
-              onChange={(e) => {
-                void handleUploadAvatar('chibi', e.target.files?.[0]);
-                e.target.value = '';
-              }}
-            />
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <button
                 type="button"
@@ -613,23 +600,6 @@ export function AgentSettingsPanel({
                   className="text-rose-500 hover:underline inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Trash2 size={12} aria-hidden="true" />Сброс портрета
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => chibiInputRef.current?.click()}
-                className="ng-knowledge-button text-xs py-1.5 px-3"
-              >
-                <Upload size={13} aria-hidden="true" />
-                Свой Chibi (PNG/GIF)
-              </button>
-              {customChibiUrl && (
-                <button
-                  type="button"
-                  onClick={() => void handleClearAvatar('chibi')}
-                  className="text-rose-500 hover:underline inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Trash2 size={12} aria-hidden="true" />Сброс Chibi
                 </button>
               )}
             </div>
@@ -1063,7 +1033,7 @@ export function AgentSettingsPanel({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 {(
                   [
-                    { id: 'gentle_female', label: '🌸 Нежный женский (Пикми-няшка)' },
+                    { id: 'gentle_female', label: '🌸 Нежный женский (Аой)' },
                     { id: 'wise_male', label: '🦉 Глубокий мудрый мужской (Билли / Ментор)' },
                     { id: 'manual', label: '⚙️ Ручной (свои Pitch / Rate)' },
                   ] as const
@@ -1791,8 +1761,8 @@ export function AgentSettingsPanel({
             preset={config.preset}
             mood={previewMood}
             accentColor={config.accentColor}
-            slot={config.displayMode === 'chibi' ? 'chibi' : 'portrait'}
-            size={config.displayMode === 'chibi' ? 'lg' : 'full'}
+            slot="portrait"
+            size="full"
           />
 
           <div className="text-center space-y-1">
@@ -1803,7 +1773,7 @@ export function AgentSettingsPanel({
           </div>
 
           <div className="flex flex-wrap justify-center gap-1.5 text-[10px]">
-            {(['idle', 'happy', 'thinking', 'talking', 'caring', 'warning'] as AgentMood[]).map((m) => (
+            {(['idle', 'happy', 'shy', 'thinking', 'talking', 'caring', 'warning'] as AgentMood[]).map((m) => (
               <button
                 key={m}
                 type="button"

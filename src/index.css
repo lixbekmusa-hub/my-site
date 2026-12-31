@@ -1873,12 +1873,46 @@ html[data-anim-level="balanced"] .obsidian-card-interactive:hover {
   100% { transform: scaleY(1); }
 }
 
+.ng-agent-float-heart {
+  animation: ng-heart-float 2.2s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+@keyframes ng-heart-float {
+  0% { transform: translateY(4px) scale(0.82); opacity: 0; }
+  25% { opacity: 0.95; }
+  75% { opacity: 0.9; }
+  100% { transform: translateY(-14px) scale(1.08); opacity: 0; }
+}
+
+.ng-agent-shy-sway {
+  animation: ng-shy-sway 2.8s ease-in-out infinite;
+  transform-origin: bottom center;
+}
+@keyframes ng-shy-sway {
+  0%, 100% { transform: rotate(-2deg) translateY(0); }
+  50% { transform: rotate(2deg) translateY(-2px); }
+}
+
+.ng-agent-think-dot {
+  animation: ng-think-pulse 1.3s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+@keyframes ng-think-pulse {
+  0%, 100% { transform: scale(0.75); opacity: 0.35; }
+  50% { transform: scale(1.18); opacity: 1; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ng-agent-blink,
   .ng-agent-talk-mouth,
   .ng-agent-float,
   .ng-agent-spin-slow,
-  .ng-voice-bar {
+  .ng-voice-bar,
+  .ng-agent-float-heart,
+  .ng-agent-shy-sway,
+  .ng-agent-think-dot {
     animation: none;
   }
 }
@@ -1886,7 +1920,10 @@ html[data-anim-level="balanced"] .obsidian-card-interactive:hover {
 [data-motion="off"] .ng-agent-talk-mouth,
 [data-motion="off"] .ng-agent-float,
 [data-motion="off"] .ng-agent-spin-slow,
-[data-motion="off"] .ng-voice-bar {
+[data-motion="off"] .ng-voice-bar,
+[data-motion="off"] .ng-agent-float-heart,
+[data-motion="off"] .ng-agent-shy-sway,
+[data-motion="off"] .ng-agent-think-dot {
   animation: none;
 }
 
