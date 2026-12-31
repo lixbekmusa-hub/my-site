@@ -883,7 +883,7 @@ async function synthesizeEdgeCloudflare(
     return {
       ok: false,
       status: isAbort ? 504 : 502,
-      reason: isAbort ? 'TIMEOUT_5S' : err instanceof Error ? err.message : 'EDGE_ERR',
+      reason: isAbort ? `TIMEOUT_${Math.round(timeoutMs / 1000)}S` : err instanceof Error ? err.message : 'EDGE_ERR',
     };
   } finally {
     clearTimeout(timer);
@@ -1596,7 +1596,7 @@ async function runGeminiInteractionsAttempt(
         store: false,
       }),
       GEMINI_TIMEOUT_MS,
-      '25S',
+      '18S',
     );
 
     const stepLatencyMs = Date.now() - stepStart;
@@ -1650,7 +1650,7 @@ async function runGeminiInteractionsAttempt(
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '';
     if (msg.startsWith('TIMEOUT_')) {
-      return fail(504, 'TIMEOUT_25S', `Таймаут Gemini Native Audio (25с) на модели ${GEMINI_TTS_MODEL}.`);
+      return fail(504, 'TIMEOUT_18S', `Таймаут Gemini Native Audio (18с) на модели ${GEMINI_TTS_MODEL}.`);
     }
     const info = extractGeminiError(err);
     const cooldownMs =

@@ -142,7 +142,7 @@ function expandNumbersAndUnits(text: string): string {
     const n = Number.parseFloat(num.replace(',', '.'));
     return `${num} ${pluralRu(n, 'миллилитр', 'миллилитра', 'миллилитров')}`;
   });
-  out = out.replace(/(\d+(?:[.,]\d+)?)\s*(?:гр|г)\b\.?(?![а-яё])/gi, (_m, num: string) => {
+  out = out.replace(/(\d+(?:[.,]\d+)?)\s*(?:гр|г)\.?(?![а-яё])/gi, (_m, num: string) => {
     const n = Number.parseFloat(num.replace(',', '.'));
     return `${num} ${pluralRu(n, 'грамм', 'грамма', 'граммов')}`;
   });
