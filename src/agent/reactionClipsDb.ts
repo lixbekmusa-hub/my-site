@@ -229,6 +229,27 @@ export async function getDecodedReactionBuffer(
   }
 }
 
+export async function loadReactionClip(
+  preset: AgentPresetId,
+  slot: ReactionClipSlot,
+): Promise<{ blob: Blob; mimeType: string } | null> {
+  const key = makeKey(preset, slot);
+  try {
+    const db = await openReactionDb();
+    const rec = await new Promise<StoredReactionClip | undefined>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(key);
+      req.onsuccess = () => resolve(req.result as StoredReactionClip | undefined);
+      req.onerror = () => reject(req.error ?? new Error('Ошибка чтения клипа.'));
+    });
+    db.close();
+    if (!rec?.blob) return null;
+    return { blob: rec.blob, mimeType: rec.mimeType || 'audio/mpeg' };
+  } catch {
+    return null;
+  }
+}
+
 export function formatClipSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} Б`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} КБ`;

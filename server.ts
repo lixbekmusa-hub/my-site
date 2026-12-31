@@ -34,10 +34,223 @@ import {
   sanitizeTierAndThinking,
   type AgentChatRequestPayload,
 } from './functions/api/agent/agentSchemas.ts';
+import crypto from 'node:crypto';
+import https from 'node:https';
 import {
+  EDGE_OUTPUT_FORMAT,
   handleCloudTtsStatusRequest,
   handleCloudTtsSynthesize,
+  type EdgeNodeSynthesizeFn,
 } from './functions/api/agent/tts.ts';
+import {
+  EDGE_ORIGIN,
+  EDGE_SEC_MS_GEC_VERSION,
+  EDGE_TRUSTED_CLIENT_TOKEN,
+  EDGE_USER_AGENT,
+  adjustEdgeClockSkew,
+  generateEdgeHexId,
+  generateEdgeMuid,
+  generateSecMsGecV2,
+} from './functions/api/agent/edgeGec.ts';
+
+function escapeXmlNode(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+const edgeSynthesizeNode: EdgeNodeSynthesizeFn = async ({ voiceName, xmlLang, pitch, rate, text, timeoutMs }) => {
+  const attemptOnce = (allowRetry: boolean): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; status: number; reason: string }> =>
+    new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = (result: { ok: true; bytes: Uint8Array } | { ok: false; status: number; reason: string }) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(result);
+      };
+
+      const gec = generateSecMsGecV2();
+      const connId = generateEdgeHexId();
+      const pathStr =
+        `/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${EDGE_TRUSTED_CLIENT_TOKEN}` +
+        `&ConnectionId=${connId}&Sec-MS-GEC=${gec}&Sec-MS-GEC-Version=${EDGE_SEC_MS_GEC_VERSION}`;
+
+      let activeSocket: import('node:stream').Duplex | null = null;
+      const req = https.request({
+        hostname: 'speech.platform.bing.com',
+        path: pathStr,
+        method: 'GET',
+        agent: false,
+        headers: {
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'),
+          Origin: EDGE_ORIGIN,
+          'User-Agent': EDGE_USER_AGENT,
+          Pragma: 'no-cache',
+          'Cache-Control': 'no-cache',
+          'Accept-Language': 'en-US,en;q=0.9',
+          Cookie: `muid=${generateEdgeMuid()};`,
+        },
+      });
+
+      timer = setTimeout(() => {
+        try {
+          activeSocket?.destroy();
+        } catch {
+          // Ignore destroy errors
+        }
+        req.destroy();
+        done({ ok: false, status: 504, reason: `TIMEOUT_${Math.round(timeoutMs / 1000)}S` });
+      }, timeoutMs);
+
+      req.on('upgrade', (_res, socket, head) => {
+        activeSocket = socket;
+        const closeSocket = () => {
+          try {
+            socket.destroy();
+          } catch {
+            // Ignore destroy errors
+          }
+        };
+        socket.on('error', (err: NodeJS.ErrnoException) => {
+          closeSocket();
+          done({ ok: false, status: 502, reason: err?.code ? `WS_${err.code}` : 'WS_SOCKET_ERR' });
+        });
+
+        const sendText = (str: string) => {
+          const payload = Buffer.from(str, 'utf8');
+          const mask = crypto.randomBytes(4);
+          let hdr: Buffer;
+          if (payload.length < 126) {
+            hdr = Buffer.alloc(6);
+            hdr[0] = 0x81;
+            hdr[1] = 0x80 | payload.length;
+            mask.copy(hdr, 2);
+          } else if (payload.length < 65536) {
+            hdr = Buffer.alloc(8);
+            hdr[0] = 0x81;
+            hdr[1] = 0x80 | 126;
+            hdr.writeUInt16BE(payload.length, 2);
+            mask.copy(hdr, 4);
+          } else {
+            throw new Error('SSML_TOO_LARGE');
+          }
+          const masked = Buffer.alloc(payload.length);
+          for (let i = 0; i < payload.length; i += 1) {
+            masked[i] = payload[i] ^ mask[i & 3];
+          }
+          socket.write(Buffer.concat([hdr, masked]));
+        };
+
+        try {
+          const ts = new Date().toUTCString().replace('GMT', 'GMT+0000 (Coordinated Universal Time)');
+          sendText(
+            `X-Timestamp:${ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n` +
+              `{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"${EDGE_OUTPUT_FORMAT}"}}}}\r\n`,
+          );
+          const ssml =
+            `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${xmlLang}'>` +
+            `<voice name='${voiceName}'>` +
+            `<prosody pitch='${pitch}' rate='${rate}' volume='+0%'>${escapeXmlNode(text)}</prosody>` +
+            `</voice></speak>`;
+          sendText(
+            `X-RequestId:${generateEdgeHexId()}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}Z\r\nPath:ssml\r\n\r\n${ssml}`,
+          );
+        } catch {
+          closeSocket();
+          done({ ok: false, status: 502, reason: 'WS_SEND_ERR' });
+          return;
+        }
+
+        let buf = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+        const audioParts: Buffer[] = [];
+        let totalBytes = 0;
+
+        socket.on('data', (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          while (buf.length >= 2) {
+            const opcode = buf[0] & 0x0f;
+            let len = buf[1] & 0x7f;
+            let off = 2;
+            if (len === 126) {
+              if (buf.length < 4) return;
+              len = buf.readUInt16BE(2);
+              off = 4;
+            } else if (len === 127) {
+              if (buf.length < 10) return;
+              len = Number(buf.readBigUInt64BE(2));
+              off = 10;
+            }
+            if (buf.length < off + len) return;
+            const frame = buf.subarray(off, off + len);
+            buf = buf.subarray(off + len);
+
+            if (opcode === 1) {
+              if (frame.toString('utf8').includes('Path:turn.end')) {
+                closeSocket();
+                const merged = Buffer.concat(audioParts);
+                if (merged.length === 0) {
+                  done({ ok: false, status: 502, reason: 'EMPTY_AUDIO' });
+                } else {
+                  done({ ok: true, bytes: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength) });
+                }
+                return;
+              }
+            } else if (opcode === 2 && frame.length >= 2) {
+              const hLen = frame.readUInt16BE(0);
+              const start = 2 + hLen;
+              if (start < frame.length) {
+                const slice = frame.subarray(start);
+                totalBytes += slice.length;
+                if (totalBytes > 4 * 1024 * 1024) {
+                  closeSocket();
+                  done({ ok: false, status: 502, reason: 'AUDIO_TOO_LARGE' });
+                  return;
+                }
+                audioParts.push(Buffer.from(slice));
+              }
+            } else if (opcode === 8) {
+              closeSocket();
+              const merged = Buffer.concat(audioParts);
+              if (merged.length > 0) {
+                done({ ok: true, bytes: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength) });
+              } else {
+                done({ ok: false, status: 502, reason: 'WS_CLOSED_EARLY' });
+              }
+              return;
+            }
+          }
+        });
+      });
+
+      req.on('response', (res) => {
+        res.resume();
+        if (res.statusCode === 403 && allowRetry) {
+          adjustEdgeClockSkew(res.headers.date ?? null);
+          if (timer) clearTimeout(timer);
+          settled = true;
+          void attemptOnce(false).then(resolve);
+          return;
+        }
+        done({ ok: false, status: res.statusCode || 502, reason: `HTTP_${res.statusCode || 502}` });
+      });
+
+      req.on('error', () => {
+        done({ ok: false, status: 502, reason: 'EDGE_NET_ERR' });
+      });
+
+      req.end();
+    });
+
+  return attemptOnce(true);
+};
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
@@ -891,6 +1104,7 @@ async function startServer() {
   app.get('/api/agent/tts/status', async (_req, res) => {
     const out = await handleCloudTtsStatusRequest({
       GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
       FISH_AUDIO_API_KEY: process.env.FISH_AUDIO_API_KEY,
       ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
     });
@@ -903,12 +1117,18 @@ async function startServer() {
   app.post('/api/agent/tts', async (req, res) => {
     const out = await handleCloudTtsSynthesize(req.body, {
       GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
       FISH_AUDIO_API_KEY: process.env.FISH_AUDIO_API_KEY,
       ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
+      edgeSynthesizeNode,
     });
     res.status(out.status);
     res.setHeader('content-type', out.headers.get('content-type') || 'application/json; charset=utf-8');
     res.setHeader('cache-control', 'no-store');
+    for (const h of ['x-tts-provider', 'x-tts-voice', 'x-tts-bitrate', 'x-tts-latency', 'x-tts-mime', 'x-tts-attempts']) {
+      const val = out.headers.get(h);
+      if (val) res.setHeader(h, val);
+    }
     res.send(Buffer.from(await out.arrayBuffer()));
   });
 

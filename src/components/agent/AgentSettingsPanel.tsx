@@ -21,17 +21,20 @@ import {
 } from 'lucide-react';
 import {
   AGENT_PRESETS,
+  GEMINI_VOICE_CATALOG,
   PERMISSION_LABELS,
   resolveCloudVoiceIdForPreset,
   type AgentCommStyle,
   type AgentConfig,
   type AgentDisplayMode,
+  type AgentGeminiVoice,
   type AgentMood,
   type AgentPermissionCategory,
   type AgentPermissionPolicy,
   type AgentPresetId,
   type AgentProactiveFrequency,
   type AgentSpeedMode,
+  type AgentVoiceCharacter,
   type AgentVoiceGender,
   type AgentVoiceProvider,
 } from '../../agent/agentConfig';
@@ -248,6 +251,7 @@ export function AgentSettingsPanel({
       preset: id,
       agentName: p.defaultName,
       voiceGender: p.defaultGender,
+      voiceCharacter: id === 'bro' || id === 'mentor' ? 'wise_male' : 'gentle_female',
       voiceUri: '',
       commStyle: p.defaultStyle,
       accentColor: p.defaultAccent,
@@ -259,14 +263,37 @@ export function AgentSettingsPanel({
     window.setTimeout(() => setPreviewMood('idle'), 1400);
   };
 
+  const refreshCloudDiagnostics = async () => {
+    const next = await fetchCloudTtsStatus();
+    setCloudStatus(next);
+  };
+
   const handleTestVoice = (overridePreset?: AgentPresetId) => {
     unlockAudioAndSpeech();
     const targetPreset = overridePreset ?? config.preset;
     const p = AGENT_PRESETS[targetPreset];
+    const character: AgentVoiceCharacter = overridePreset
+      ? targetPreset === 'bro' || targetPreset === 'mentor'
+        ? 'wise_male'
+        : 'gentle_female'
+      : config.voiceCharacter;
+    const geminiVoice: AgentGeminiVoice = overridePreset
+      ? targetPreset === 'bro' || targetPreset === 'mentor'
+        ? 'Charon'
+        : 'Aoede'
+      : config.geminiVoice;
     void speakText({
       text: p.sampleLine,
       preset: targetPreset,
       gender: overridePreset ? p.defaultGender : config.voiceGender,
+      voiceCharacter: character,
+      voicePriority: config.voicePriority,
+      femaleEdgeVoice: config.femaleEdgeVoice,
+      femaleGeminiVoice: config.femaleGeminiVoice,
+      geminiVoice,
+      geminiFallbackToEdge: config.geminiFallbackToEdge,
+      warmDeEsser: config.warmDeEsser,
+      hdOnlyVoices: config.hdOnlyVoices,
       voiceUri: overridePreset ? '' : config.voiceUri,
       pitch: overridePreset ? p.defaultPitch : config.voicePitch,
       rate: overridePreset ? p.defaultRate : config.voiceRate,
@@ -274,8 +301,49 @@ export function AgentSettingsPanel({
       provider: config.voiceProvider,
       cloudVoiceId: resolveCloudVoiceIdForPreset(config, targetPreset),
       onStart: () => setPreviewMood('talking'),
-      onEnd: () => setPreviewMood('idle'),
-      onError: () => setPreviewMood('warning'),
+      onEnd: () => {
+        setPreviewMood('idle');
+        void refreshCloudDiagnostics();
+      },
+      onError: () => {
+        setPreviewMood('warning');
+        void refreshCloudDiagnostics();
+      },
+    });
+  };
+
+  const handlePreviewGeminiVoice = (voiceId: AgentGeminiVoice) => {
+    const entry = GEMINI_VOICE_CATALOG.find((v) => v.id === voiceId);
+    if (!entry) return;
+    unlockAudioAndSpeech();
+    onUpdateConfig((prev) => ({
+      ...prev,
+      geminiVoice: voiceId,
+      voiceGender: entry.gender,
+      voiceCharacter: entry.gender === 'male' ? 'wise_male' : 'gentle_female',
+      ...(entry.id === 'Zephyr' || entry.id === 'Kore' ? { femaleGeminiVoice: entry.id } : {}),
+    }));
+    void speakText({
+      text: entry.previewText,
+      preset: entry.gender === 'male' ? 'bro' : 'waifu',
+      gender: entry.gender,
+      voiceCharacter: entry.gender === 'male' ? 'wise_male' : 'gentle_female',
+      voicePriority: 'quality',
+      geminiVoice: entry.id,
+      geminiFallbackToEdge: false,
+      warmDeEsser: config.warmDeEsser,
+      hdOnlyVoices: true,
+      volume: config.voiceVolume,
+      provider: 'gemini_tts',
+      onStart: () => setPreviewMood('talking'),
+      onEnd: () => {
+        setPreviewMood('idle');
+        void refreshCloudDiagnostics();
+      },
+      onError: () => {
+        setPreviewMood('warning');
+        void refreshCloudDiagnostics();
+      },
     });
   };
 
@@ -609,6 +677,73 @@ export function AgentSettingsPanel({
               </div>
             )}
 
+            {/* Honest 3-mode voice engine selector */}
+            <div className="space-y-2 text-xs">
+              <div className="text-[11px] font-semibold text-warm-700 dark:text-amber-100/85">
+                Режим голосового движка (без тихой подмены)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {(() => {
+                  const isGeminiMode = config.voiceProvider === 'gemini_tts';
+                  const isStudioMode =
+                    config.voiceProvider === 'elevenlabs' ||
+                    config.voiceProvider === 'openai_tts' ||
+                    config.voiceProvider === 'fish_audio';
+                  const isReserveMode = !isGeminiMode && !isStudioMode;
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onUpdateConfig((prev) => ({ ...prev, voiceProvider: 'gemini_tts' }))}
+                        className={`px-2.5 py-2 rounded-lg border text-left text-[11px] leading-snug cursor-pointer transition-all ${
+                          isGeminiMode
+                            ? 'border-emerald-400 bg-emerald-500/20 text-emerald-900 dark:text-emerald-200 font-bold'
+                            : 'border-[color:var(--ng-border)] text-warm-700 dark:text-amber-100/75 hover:border-emerald-400/50'
+                        }`}
+                      >
+                        <div>✨ Нативные голоса Gemini</div>
+                        <div className="text-[10px] font-normal opacity-75 mt-0.5">Aoede / Charon / Leda / Fenrir</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateConfig((prev) => ({
+                            ...prev,
+                            voiceProvider: isStudioMode ? prev.voiceProvider : 'elevenlabs',
+                          }))
+                        }
+                        className={`px-2.5 py-2 rounded-lg border text-left text-[11px] leading-snug cursor-pointer transition-all ${
+                          isStudioMode
+                            ? 'border-amber-400 bg-amber-500/20 text-amber-900 dark:text-amber-200 font-bold'
+                            : 'border-[color:var(--ng-border)] text-warm-700 dark:text-amber-100/75 hover:border-amber-400/50'
+                        }`}
+                      >
+                        <div>🎙 Студийные сторонние</div>
+                        <div className="text-[10px] font-normal opacity-75 mt-0.5">ElevenLabs / OpenAI / Fish Audio</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateConfig((prev) => ({
+                            ...prev,
+                            voiceProvider: isReserveMode ? prev.voiceProvider : 'edge_tts',
+                          }))
+                        }
+                        className={`px-2.5 py-2 rounded-lg border text-left text-[11px] leading-snug cursor-pointer transition-all ${
+                          isReserveMode
+                            ? 'border-sky-400 bg-sky-500/20 text-sky-900 dark:text-sky-200 font-bold'
+                            : 'border-[color:var(--ng-border)] text-warm-700 dark:text-amber-100/75 hover:border-sky-400/50'
+                        }`}
+                      >
+                        <div>⚡ Упрощённый резерв</div>
+                        <div className="text-[10px] font-normal opacity-75 mt-0.5">Edge 96kbps / Системный</div>
+                      </button>
+                    </>
+                  );
+                })()}
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
               <label className="flex items-center justify-between gap-2 rounded-lg border border-[color:var(--ng-border)] px-3 py-2 cursor-pointer">
                 <span>Авто-озвучка ответов</span>
@@ -642,12 +777,310 @@ export function AgentSettingsPanel({
                 onChange={(e) => onUpdateConfig((prev) => ({ ...prev, voiceProvider: e.target.value as AgentVoiceProvider }))}
                 className="ng-knowledge-input w-full text-xs"
               >
-                <option value="hybrid">Гибрид (Cloud / Gemini → Браузер)</option>
-                <option value="gemini_tts">Gemini HD TTS (сервер)</option>
-                <option value="web_speech">Только браузер (0 мс)</option>
-                <option value="fish_audio">Fish Audio (через сервер)</option>
-                <option value="elevenlabs">ElevenLabs (через сервер)</option>
+                <option value="gemini_tts">✨ Gemini Native TTS (WAV 24kHz)</option>
+                <option value="elevenlabs">🎙 ElevenLabs (через сервер)</option>
+                <option value="openai_tts">🎙 OpenAI TTS (nova / onyx)</option>
+                <option value="fish_audio">🎙 Fish Audio (через сервер)</option>
+                <option value="edge_tts">⚡ Edge Neural 96kbps (Svetlana / Brian)</option>
+                <option value="hybrid">⚡ Авто-каскад (по приоритету)</option>
+                <option value="web_speech">⚡ Только браузер (0 мс)</option>
               </select>
+            </div>
+
+            {/* Honest Gemini Native Audio live diagnostic box (NO API key inputs in browser UI) */}
+            <div
+              className={`rounded-xl border p-3.5 space-y-2 text-xs ${
+                cloudStatus.geminiConfigured
+                  ? 'border-emerald-500/40 bg-emerald-500/10'
+                  : 'border-amber-500/45 bg-amber-500/10'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-display text-xs font-bold text-warm-900 dark:text-amber-50">
+                  Статус Gemini Native Audio (серверная диагностика)
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refreshCloudDiagnostics()}
+                  className="ng-knowledge-button px-2 py-1 text-[11px] inline-flex items-center gap-1"
+                >
+                  <RefreshCw size={11} aria-hidden="true" />
+                  Проверить
+                </button>
+              </div>
+              <div className="font-mono text-[11px] leading-relaxed space-y-1 text-warm-800 dark:text-amber-100/90 break-words">
+                <div>
+                  Ключ сервера (<code>GEMINI_API_KEY</code>):{' '}
+                  <strong className={cloudStatus.geminiConfigured ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-300'}>
+                    {cloudStatus.geminiConfigured ? 'задан' : 'не задан'}
+                  </strong>
+                  {cloudStatus.geminiModel && (
+                    <span className="opacity-75">
+                      {' '}· модели: {cloudStatus.geminiModel} / {cloudStatus.geminiFallbackModel || 'gemini-2.5-flash-preview-tts'}
+                    </span>
+                  )}
+                </div>
+                {cloudStatus.lastGeminiDiagnostic && (
+                  <div
+                    className={
+                      cloudStatus.lastGeminiDiagnostic.ok
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : 'text-rose-700 dark:text-rose-300'
+                    }
+                  >
+                    HTTP {cloudStatus.lastGeminiDiagnostic.status} · {cloudStatus.lastGeminiDiagnostic.code} · {cloudStatus.lastGeminiDiagnostic.model}:{' '}
+                    {cloudStatus.lastGeminiDiagnostic.message}
+                  </div>
+                )}
+              </div>
+              <p className="text-[11px] text-warm-700 dark:text-amber-200/80 leading-snug">
+                В целях безопасности API-ключи не вводятся в браузере и не хранятся в <code>localStorage</code>. Задайте{' '}
+                <code>GEMINI_API_KEY</code> в секретах сервера: локально — <code>Settings → Secrets</code>, на Cloudflare —{' '}
+                <code>wrangler secret put GEMINI_API_KEY</code>.
+              </p>
+              <label className="flex items-center justify-between gap-2 rounded-lg border border-[color:var(--ng-border)] bg-black/[0.03] dark:bg-black/20 px-3 py-2 cursor-pointer">
+                <span className="text-[11px]">
+                  Разрешить откат на Edge 96kbps, если Gemini недоступен
+                </span>
+                <input
+                  type="checkbox"
+                  checked={config.geminiFallbackToEdge}
+                  onChange={(e) => onUpdateConfig((prev) => ({ ...prev, geminiFallbackToEdge: e.target.checked }))}
+                  className="w-4 h-4 accent-emerald-500 cursor-pointer shrink-0"
+                />
+              </label>
+            </div>
+
+            {/* All 7 Gemini Native voices with live preview buttons */}
+            <div className="space-y-2.5 text-xs">
+              <div className="text-[11px] font-semibold text-warm-700 dark:text-amber-100/85">
+                Голоса Gemini Native Audio (24 kHz WAV · 7 голосов с эмоциональной режиссурой)
+              </div>
+              <div className="space-y-2">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-warm-600 dark:text-amber-200/65">
+                  Женские голоса (Aoede, Leda, Zephyr, Kore)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {GEMINI_VOICE_CATALOG.filter((v) => v.gender === 'female').map((entry) => {
+                    const active = config.geminiVoice === entry.id;
+                    return (
+                      <div
+                        key={entry.id}
+                        className={`rounded-lg border p-2.5 flex items-start justify-between gap-2 transition-all ${
+                          active
+                            ? 'border-emerald-400 bg-emerald-500/15'
+                            : 'border-[color:var(--ng-border)] hover:border-emerald-400/50'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateConfig((prev) => ({
+                              ...prev,
+                              voiceProvider: 'gemini_tts',
+                              geminiVoice: entry.id,
+                              voiceGender: 'female',
+                              voiceCharacter: 'gentle_female',
+                              ...(entry.id === 'Zephyr' || entry.id === 'Kore' ? { femaleGeminiVoice: entry.id } : {}),
+                            }))
+                          }
+                          className="text-left min-w-0 flex-1 cursor-pointer"
+                        >
+                          <div className="font-display text-xs font-bold text-warm-900 dark:text-amber-50">
+                            {entry.title}
+                          </div>
+                          <div className="text-[10px] text-warm-600 dark:text-amber-200/75 leading-snug mt-0.5">
+                            {entry.desc}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handlePreviewGeminiVoice(entry.id)}
+                          className="ng-knowledge-button px-2 py-1 text-[10px] font-semibold shrink-0 cursor-pointer"
+                        >
+                          ▶ Превью
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="space-y-2">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-warm-600 dark:text-amber-200/65">
+                  Мужские голоса (Charon, Orus, Fenrir)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {GEMINI_VOICE_CATALOG.filter((v) => v.gender === 'male').map((entry) => {
+                    const active = config.geminiVoice === entry.id;
+                    return (
+                      <div
+                        key={entry.id}
+                        className={`rounded-lg border p-2.5 flex flex-col justify-between gap-2 transition-all ${
+                          active
+                            ? 'border-emerald-400 bg-emerald-500/15'
+                            : 'border-[color:var(--ng-border)] hover:border-emerald-400/50'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateConfig((prev) => ({
+                              ...prev,
+                              voiceProvider: 'gemini_tts',
+                              geminiVoice: entry.id,
+                              voiceGender: 'male',
+                              voiceCharacter: 'wise_male',
+                            }))
+                          }
+                          className="text-left min-w-0 cursor-pointer"
+                        >
+                          <div className="font-display text-xs font-bold text-warm-900 dark:text-amber-50">
+                            {entry.title}
+                          </div>
+                          <div className="text-[10px] text-warm-600 dark:text-amber-200/75 leading-snug mt-0.5">
+                            {entry.desc}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handlePreviewGeminiVoice(entry.id)}
+                          className="ng-knowledge-button px-2 py-1 text-[10px] font-semibold w-full justify-center cursor-pointer"
+                        >
+                          ▶ Превью
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="text-[11px] font-semibold text-warm-700 dark:text-amber-100/85">
+                Приоритет озвучки (для режима «Авто»)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {(
+                  [
+                    {
+                      id: 'quality',
+                      label: '✨ Максимум живости (Gemini HD TTS → Edge 96kbps)',
+                    },
+                    {
+                      id: 'speed',
+                      label: '⚡ Максимальная скорость (Edge 96kbps → Gemini HD)',
+                    },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onUpdateConfig((prev) => ({ ...prev, voicePriority: item.id }))}
+                    className={`px-2.5 py-2 rounded-lg border text-left text-[11px] leading-snug cursor-pointer transition-all ${
+                      config.voicePriority === item.id
+                        ? 'border-emerald-400 bg-emerald-500/20 text-emerald-900 dark:text-emerald-200 font-bold'
+                        : 'border-[color:var(--ng-border)] text-warm-700 dark:text-amber-100/75 hover:border-emerald-400/50'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="text-[11px] font-semibold text-warm-700 dark:text-amber-100/85">
+                Характер подачи голоса (натуральный тембр + Warm De-Esser)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {(
+                  [
+                    { id: 'gentle_female', label: '🌸 Нежный женский (Пикми-няшка)' },
+                    { id: 'wise_male', label: '🦉 Глубокий мудрый мужской (Билли / Ментор)' },
+                    { id: 'manual', label: '⚙️ Ручной (свои Pitch / Rate)' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() =>
+                      onUpdateConfig((prev) => ({
+                        ...prev,
+                        voiceCharacter: item.id,
+                        voiceGender: item.id === 'wise_male' ? 'male' : item.id === 'gentle_female' ? 'female' : prev.voiceGender,
+                        voicePitch: item.id === 'wise_male' ? 0.98 : item.id === 'gentle_female' ? 1.0 : prev.voicePitch,
+                        voiceRate: item.id === 'manual' ? prev.voiceRate : 0.98,
+                      }))
+                    }
+                    className={`px-2.5 py-2 rounded-lg border text-left text-[11px] leading-snug cursor-pointer transition-all ${
+                      config.voiceCharacter === item.id
+                        ? 'border-emerald-400 bg-emerald-500/20 text-emerald-900 dark:text-emerald-200 font-bold'
+                        : 'border-[color:var(--ng-border)] text-warm-700 dark:text-amber-100/75 hover:border-emerald-400/50'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-warm-600 dark:text-amber-200/70">Женский голос (Edge 96kbps)</span>
+                  <select
+                    value={config.femaleEdgeVoice}
+                    onChange={(e) =>
+                      onUpdateConfig((prev) => ({
+                        ...prev,
+                        femaleEdgeVoice: e.target.value === 'dariya' ? 'dariya' : 'svetlana',
+                      }))
+                    }
+                    className="ng-knowledge-input w-full text-xs"
+                  >
+                    <option value="svetlana">Светлана (ru-RU-SvetlanaNeural · чистый)</option>
+                    <option value="dariya">Дария (резерв → Светлана, если недоступна)</option>
+                  </select>
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-warm-600 dark:text-amber-200/70">Женский голос (Gemini HD WAV)</span>
+                  <select
+                    value={config.femaleGeminiVoice}
+                    onChange={(e) =>
+                      onUpdateConfig((prev) => ({
+                        ...prev,
+                        femaleGeminiVoice: e.target.value === 'Kore' ? 'Kore' : 'Zephyr',
+                      }))
+                    }
+                    className="ng-knowledge-input w-full text-xs"
+                  >
+                    <option value="Zephyr">Zephyr (нежный, расслабленный)</option>
+                    <option value="Kore">Kore (тёплый, спокойный)</option>
+                  </select>
+                </label>
+              </div>
+
+              <label className="flex items-center justify-between gap-2 rounded-lg border border-[color:var(--ng-border)] px-3 py-2 cursor-pointer">
+                <span className="text-[11px]">
+                  Сглаживание тембра (Warm De-Esser): −3 dB @ 3.2 кГц, −4 dB @ 6.5 кГц, fade 25/30 мс
+                </span>
+                <input
+                  type="checkbox"
+                  checked={config.warmDeEsser}
+                  onChange={(e) => onUpdateConfig((prev) => ({ ...prev, warmDeEsser: e.target.checked }))}
+                  className="w-4 h-4 accent-emerald-500 cursor-pointer shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-2 rounded-lg border border-[color:var(--ng-border)] px-3 py-2 cursor-pointer">
+                <span className="text-[11px]">
+                  Только HD Neural голоса (не падать на роботизированный резерв)
+                </span>
+                <input
+                  type="checkbox"
+                  checked={config.hdOnlyVoices}
+                  onChange={(e) => onUpdateConfig((prev) => ({ ...prev, hdOnlyVoices: e.target.checked }))}
+                  className="w-4 h-4 accent-emerald-500 cursor-pointer shrink-0"
+                />
+              </label>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -660,8 +1093,10 @@ export function AgentSettingsPanel({
                       onUpdateConfig((prev) => ({
                         ...prev,
                         voiceGender: g,
+                        voiceCharacter: g === 'male' ? 'wise_male' : 'gentle_female',
                         voiceUri: '',
-                        voicePitch: g === 'male' ? 0.78 : 1.12,
+                        voicePitch: g === 'male' ? 0.98 : 1.0,
+                        voiceRate: 0.98,
                       }))
                     }
                     className={`flex-1 py-2 rounded-lg border font-semibold cursor-pointer ${
@@ -771,7 +1206,7 @@ export function AgentSettingsPanel({
               className={`rounded-xl border p-3 text-[11px] font-mono space-y-1.5 ${
                 voiceStatus.phase === 'error' || voiceStatus.phase === 'blocked'
                   ? 'border-rose-500/45 bg-rose-500/10 text-rose-800 dark:text-rose-200'
-                  : voiceStatus.phase === 'playing'
+                  : voiceStatus.phase === 'playing' || voiceStatus.phase === 'done'
                     ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
                     : 'border-[color:var(--ng-border)] bg-black/[0.03] dark:bg-white/[0.03] text-warm-700 dark:text-amber-100/80'
               }`}
@@ -878,8 +1313,14 @@ export function AgentSettingsPanel({
                   Облачный Voice API (опционально)
                 </div>
                 <div className="flex flex-wrap gap-2 text-[10px] font-mono">
+                  <span className={cloudStatus.edgeAvailable !== false ? 'text-emerald-600 dark:text-emerald-300' : 'text-warm-500 dark:text-amber-200/55'}>
+                    Edge Neural: {cloudStatus.edgeAvailable !== false ? 'готов' : 'пауза'}
+                  </span>
                   <span className={cloudStatus.geminiConfigured ? 'text-emerald-600 dark:text-emerald-300' : 'text-warm-500 dark:text-amber-200/55'}>
-                    Gemini TTS: {cloudStatus.geminiConfigured ? 'ключ задан' : 'нет ключа'}
+                    Gemini HD: {cloudStatus.geminiConfigured ? 'ключ задан' : 'нет ключа'}
+                  </span>
+                  <span className={cloudStatus.openaiConfigured ? 'text-emerald-600 dark:text-emerald-300' : 'text-warm-500 dark:text-amber-200/55'}>
+                    OpenAI TTS: {cloudStatus.openaiConfigured ? 'ключ задан' : 'нет ключа'}
                   </span>
                   <span className={cloudStatus.fishAudioConfigured ? 'text-emerald-600 dark:text-emerald-300' : 'text-warm-500 dark:text-amber-200/55'}>
                     Fish Audio: {cloudStatus.fishAudioConfigured ? 'ключ задан' : 'нет ключа'}

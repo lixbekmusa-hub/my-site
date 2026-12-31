@@ -4,7 +4,80 @@ export type AgentDisplayMode = 'off' | 'minimal' | 'chibi' | 'full' | 'waifu';
 export type AgentPresetId = 'bro' | 'waifu' | 'chibi' | 'mentor';
 export type AgentCommStyle = 'friendly' | 'caring' | 'business' | 'humorous' | 'custom';
 export type AgentVoiceGender = 'female' | 'male';
-export type AgentVoiceProvider = 'hybrid' | 'gemini_tts' | 'web_speech' | 'fish_audio' | 'elevenlabs';
+export type AgentVoiceCharacter = 'gentle_female' | 'wise_male' | 'manual';
+export type AgentVoicePriority = 'quality' | 'speed';
+export type AgentFemaleEdgeVoice = 'svetlana' | 'dariya';
+export type AgentFemaleGeminiVoice = 'Zephyr' | 'Kore';
+export type AgentGeminiVoice = 'Aoede' | 'Leda' | 'Zephyr' | 'Kore' | 'Charon' | 'Orus' | 'Fenrir';
+
+export interface GeminiVoiceCatalogEntry {
+  id: AgentGeminiVoice;
+  gender: AgentVoiceGender;
+  title: string;
+  desc: string;
+  previewText: string;
+}
+
+export const GEMINI_VOICE_CATALOG: GeminiVoiceCatalogEntry[] = [
+  {
+    id: 'Aoede',
+    gender: 'female',
+    title: 'Aoede',
+    desc: 'Нежный, обаятельный, тёплый (Пикми-няшка / Заботливая)',
+    previewText: 'Привет, солнышко! Я так рада тебя слышать, выпей глоточек тёплой воды и улыбнись.',
+  },
+  {
+    id: 'Leda',
+    gender: 'female',
+    title: 'Leda',
+    desc: 'Молодой, воздушный, милый (лёгкий естественный тембр)',
+    previewText: 'Всё идёт замечательно! Давай сделаем ещё один лёгкий шаг к твоей цели.',
+  },
+  {
+    id: 'Zephyr',
+    gender: 'female',
+    title: 'Zephyr',
+    desc: 'Яркий, живой, энергичный (дружелюбный, позитивный)',
+    previewText: 'Отличный настрой! Сегодня всё получится легко и в удовольствие.',
+  },
+  {
+    id: 'Kore',
+    gender: 'female',
+    title: 'Kore',
+    desc: 'Мягкий, уверенный, бархатный (спокойная подача)',
+    previewText: 'Держи спокойный ритм и помни, что забота о себе важнее спешки.',
+  },
+  {
+    id: 'Charon',
+    gender: 'male',
+    title: 'Charon',
+    desc: 'Глубокий, мудрый, спокойный (наставник)',
+    previewText: 'Спокойно выдохни, расправь плечи и держи фокус на главном шаге.',
+  },
+  {
+    id: 'Orus',
+    gender: 'male',
+    title: 'Orus',
+    desc: 'Уверенный, тёплый, мужской (собранный голос)',
+    previewText: 'Хорошая работа. Продолжаем ровно и уверенно, результат уже рядом.',
+  },
+  {
+    id: 'Fenrir',
+    gender: 'male',
+    title: 'Fenrir',
+    desc: 'Харизматичный, живой, выразительный (Билли / Старший бро)',
+    previewText: 'Здорово, чемпион! Стакан воды, ровная спина — и вперёд к новым победам.',
+  },
+];
+
+export type AgentVoiceProvider =
+  | 'hybrid'
+  | 'edge_tts'
+  | 'gemini_tts'
+  | 'openai_tts'
+  | 'web_speech'
+  | 'fish_audio'
+  | 'elevenlabs';
 export type AgentSpeedMode = 'auto' | 'fast' | 'accurate';
 export type AgentPermissionPolicy = 'allow' | 'ask' | 'deny';
 export type AgentProactiveFrequency = 'rare' | 'moderate' | 'frequent';
@@ -37,6 +110,14 @@ export interface AgentConfig {
   commStyle: AgentCommStyle;
   customPrompt: string;
   voiceProvider: AgentVoiceProvider;
+  voiceCharacter: AgentVoiceCharacter;
+  voicePriority: AgentVoicePriority;
+  femaleEdgeVoice: AgentFemaleEdgeVoice;
+  femaleGeminiVoice: AgentFemaleGeminiVoice;
+  geminiVoice: AgentGeminiVoice;
+  geminiFallbackToEdge: boolean;
+  warmDeEsser: boolean;
+  hdOnlyVoices: boolean;
   voiceGender: AgentVoiceGender;
   voiceUri: string; // '' = auto
   voicePitch: number; // 0.70..1.30
@@ -83,8 +164,8 @@ export const AGENT_PRESETS: Record<AgentPresetId, AgentPresetMeta> = {
     defaultGender: 'male',
     defaultStyle: 'friendly',
     defaultAccent: '#F59E0B',
-    defaultPitch: 0.78,
-    defaultRate: 0.96,
+    defaultPitch: 0.98,
+    defaultRate: 0.98,
     defaultMode: 'full',
     sampleLine: 'Здорово, чемпион! Выпей стакан воды и расправь плечи — держим форму на максимум.',
   },
@@ -97,8 +178,8 @@ export const AGENT_PRESETS: Record<AgentPresetId, AgentPresetMeta> = {
     defaultGender: 'female',
     defaultStyle: 'caring',
     defaultAccent: '#EC4899',
-    defaultPitch: 1.12,
-    defaultRate: 1.04,
+    defaultPitch: 1.0,
+    defaultRate: 0.98,
     defaultMode: 'waifu',
     sampleLine: 'Привет, солнышко! Я так рада тебя слышать, не забудь попить водички сегодня.',
   },
@@ -111,8 +192,8 @@ export const AGENT_PRESETS: Record<AgentPresetId, AgentPresetMeta> = {
     defaultGender: 'female',
     defaultStyle: 'humorous',
     defaultAccent: '#FBBF24',
-    defaultPitch: 1.16,
-    defaultRate: 1.06,
+    defaultPitch: 1.02,
+    defaultRate: 1.0,
     defaultMode: 'chibi',
     sampleLine: 'Системы NetGuard в порядке! Чем помочь прямо сейчас?',
   },
@@ -125,7 +206,7 @@ export const AGENT_PRESETS: Record<AgentPresetId, AgentPresetMeta> = {
     defaultGender: 'male',
     defaultStyle: 'business',
     defaultAccent: '#34D399',
-    defaultPitch: 0.88,
+    defaultPitch: 0.98,
     defaultRate: 0.98,
     defaultMode: 'full',
     sampleLine: 'Держим спокойный темп. Сфокусируемся на следующем шаге.',
@@ -153,10 +234,18 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   commStyle: 'caring',
   customPrompt: '',
   voiceProvider: 'hybrid',
+  voiceCharacter: 'gentle_female',
+  voicePriority: 'quality',
+  femaleEdgeVoice: 'svetlana',
+  femaleGeminiVoice: 'Zephyr',
+  geminiVoice: 'Aoede',
+  geminiFallbackToEdge: false,
+  warmDeEsser: true,
+  hdOnlyVoices: true,
   voiceGender: 'female',
   voiceUri: '',
-  voicePitch: 1.12,
-  voiceRate: 1.04,
+  voicePitch: 1.0,
+  voiceRate: 0.98,
   voiceVolume: 1,
   reactionClipsEnabled: true,
   billyVoiceId: '',
@@ -186,11 +275,15 @@ const VALID_PRESETS = new Set<AgentPresetId>(['bro', 'waifu', 'chibi', 'mentor']
 const VALID_STYLES = new Set<AgentCommStyle>(['friendly', 'caring', 'business', 'humorous', 'custom']);
 const VALID_PROVIDERS = new Set<AgentVoiceProvider>([
   'hybrid',
+  'edge_tts',
   'gemini_tts',
+  'openai_tts',
   'web_speech',
   'fish_audio',
   'elevenlabs',
 ]);
+const VALID_CHARACTERS = new Set<AgentVoiceCharacter>(['gentle_female', 'wise_male', 'manual']);
+const VALID_GEMINI_VOICES = new Set<AgentGeminiVoice>(['Aoede', 'Leda', 'Zephyr', 'Kore', 'Charon', 'Orus', 'Fenrir']);
 const VALID_POLICIES = new Set<AgentPermissionPolicy>(['allow', 'ask', 'deny']);
 const VALID_FREQS = new Set<AgentProactiveFrequency>(['rare', 'moderate', 'frequent']);
 const VALID_SPEED_MODES = new Set<AgentSpeedMode>(['auto', 'fast', 'accurate']);
@@ -357,6 +450,24 @@ export function loadAgentConfig(): AgentConfig {
           : DEFAULT_AGENT_CONFIG.commStyle,
       customPrompt: typeof p.customPrompt === 'string' ? p.customPrompt.slice(0, 600) : '',
       voiceProvider,
+      voiceCharacter:
+        typeof p.voiceCharacter === 'string' && VALID_CHARACTERS.has(p.voiceCharacter as AgentVoiceCharacter)
+          ? (p.voiceCharacter as AgentVoiceCharacter)
+          : preset === 'bro' || preset === 'mentor'
+            ? 'wise_male'
+            : 'gentle_female',
+      voicePriority: p.voicePriority === 'speed' ? 'speed' : 'quality',
+      femaleEdgeVoice: p.femaleEdgeVoice === 'dariya' ? 'dariya' : 'svetlana',
+      femaleGeminiVoice: p.femaleGeminiVoice === 'Kore' ? 'Kore' : 'Zephyr',
+      geminiVoice:
+        typeof p.geminiVoice === 'string' && VALID_GEMINI_VOICES.has(p.geminiVoice as AgentGeminiVoice)
+          ? (p.geminiVoice as AgentGeminiVoice)
+          : preset === 'bro' || preset === 'mentor'
+            ? 'Charon'
+            : 'Aoede',
+      geminiFallbackToEdge: typeof p.geminiFallbackToEdge === 'boolean' ? p.geminiFallbackToEdge : false,
+      warmDeEsser: typeof p.warmDeEsser === 'boolean' ? p.warmDeEsser : DEFAULT_AGENT_CONFIG.warmDeEsser,
+      hdOnlyVoices: typeof p.hdOnlyVoices === 'boolean' ? p.hdOnlyVoices : DEFAULT_AGENT_CONFIG.hdOnlyVoices,
       voiceGender: p.voiceGender === 'male' ? 'male' : 'female',
       voiceUri: typeof p.voiceUri === 'string' ? p.voiceUri : '',
       voicePitch: clampNum(p.voicePitch, 0.7, 1.3, AGENT_PRESETS[preset].defaultPitch),
