@@ -5,19 +5,21 @@ import type { StudyCategoryId } from '../data/studyResources';
 export type HealthRouteTab = 'food' | 'scanner' | 'body' | 'face' | 'training';
 export type SettingsRouteTab = 'theme' | 'audio' | 'animations' | 'ai' | 'backup';
 
+export type StudyRouteTab = StudyCategoryId | `custom-${string}`;
+
 export type PortalRoute =
   | { section: Exclude<NavSection, 'study' | 'notes' | 'health' | 'settings'> }
   | { section: 'notes'; noteId?: string }
   | { section: 'health'; tab?: HealthRouteTab }
   | { section: 'settings'; tab?: SettingsRouteTab }
-  | { section: 'study'; tab: StudyCategoryId; lessonId?: string };
+  | { section: 'study'; tab: StudyRouteTab; lessonId?: string };
 
 const studyTabs: ReadonlySet<string> = new Set(['networks', 'cybersec', 'linux', 'code', 'devops', 'github']);
 const healthTabs: ReadonlySet<string> = new Set(['food', 'scanner', 'body', 'face', 'training']);
 const settingsTabs: ReadonlySet<string> = new Set(['theme', 'audio', 'animations', 'ai', 'backup']);
 
-function isStudyTab(value: string): value is StudyCategoryId {
-  return studyTabs.has(value);
+function isStudyTab(value: string): value is StudyRouteTab {
+  return studyTabs.has(value) || /^custom-[a-z0-9_-]{3,48}$/i.test(value);
 }
 
 function normalizeHealthTab(raw: string): HealthRouteTab | undefined {

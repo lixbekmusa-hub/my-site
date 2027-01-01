@@ -186,3 +186,32 @@ export function saveHealthNote(
     return id;
   });
 }
+
+export function saveStudyNote(
+  sectionId: string,
+  title: string,
+  body: string,
+): Promise<string> {
+  return notesTransaction('readwrite', async ({ notes, folders }) => {
+    const folderId = 'study:cheatsheets';
+    const existingFolder = await requestResult(folders.get(folderId)) as NoteFolder | undefined;
+    if (!existingFolder) {
+      await requestResult(folders.put({ id: folderId, title: 'Шпаргалки к экзамену', parentId: null, section: 'study' }));
+    } else if (existingFolder.deleteToken) {
+      await requestResult(folders.put({ ...existingFolder, deleteToken: undefined }));
+    }
+    const all = await requestResult(notes.getAll()) as NoteRecord[];
+    const id = `study:${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const record: NoteRecord = {
+      id,
+      title: uniqueNoteTitle(title, all, id),
+      body,
+      section: sectionId,
+      folderId,
+      updatedAt: Date.now(),
+    };
+    await requestResult(notes.put(record));
+    return id;
+  });
+}
+

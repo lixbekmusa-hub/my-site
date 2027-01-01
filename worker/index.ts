@@ -7,6 +7,8 @@ import { onRequestGet as handleFetchMeta } from '../functions/api/fetch-meta.ts'
 import { onRequestGet as handleHealthStatus } from '../functions/api/health/status.ts';
 import { onRequestPost as handleFaceAudit } from '../functions/api/health/face-audit.ts';
 import { onRequestPost as handleFoodScan } from '../functions/api/health/food-scan.ts';
+import { onRequestPost as handleStudyAnalyze } from '../functions/api/study/analyze.ts';
+import { onRequestPost as handleStudyGenerateLesson } from '../functions/api/study/generate-lesson.ts';
 import { onRequestPost as handleAgentChat } from '../functions/api/agent/chat.ts';
 import { onRequestPost as handleWeeklyReview } from '../functions/api/agent/weekly-review.ts';
 import {
@@ -94,6 +96,20 @@ export default {
       const rl = checkRateLimit(request, 'food-scan', 25, 60_000);
       if (!rl.ok) return rl.response;
       return handleFoodScan({ request, env });
+    }
+
+    if (pathname === '/api/study/analyze') {
+      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
+      const rl = checkRateLimit(request, 'study-analyze', 30, 60_000);
+      if (!rl.ok) return rl.response;
+      return handleStudyAnalyze({ request, env });
+    }
+
+    if (pathname === '/api/study/generate-lesson') {
+      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
+      const rl = checkRateLimit(request, 'study-generate-lesson', 40, 60_000);
+      if (!rl.ok) return rl.response;
+      return handleStudyGenerateLesson({ request, env });
     }
 
     if (pathname === '/api/agent/chat') {

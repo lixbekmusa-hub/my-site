@@ -14,6 +14,8 @@ import { onRequestGet as handleFetchMeta } from './functions/api/fetch-meta.ts';
 import { onRequestGet as handleHealthStatus } from './functions/api/health/status.ts';
 import { onRequestPost as handleFaceAudit } from './functions/api/health/face-audit.ts';
 import { onRequestPost as handleFoodScan } from './functions/api/health/food-scan.ts';
+import { onRequestPost as handleStudyAnalyze } from './functions/api/study/analyze.ts';
+import { onRequestPost as handleStudyGenerateLesson } from './functions/api/study/generate-lesson.ts';
 import { onRequestPost as handleAgentChat } from './functions/api/agent/chat.ts';
 import { onRequestPost as handleWeeklyReview } from './functions/api/agent/weekly-review.ts';
 import { onRequestGet as handleAiStatus } from './functions/api/ai/status.ts';
@@ -363,6 +365,24 @@ async function startServer() {
       return;
     }
     void handleFoodScan({ request: toWebRequest(req), env: getEnv() }).then((out) => sendWebResponse(out, res));
+  });
+
+  app.post('/api/study/analyze', (req, res) => {
+    const blocked = guardPost(req, 'study-analyze', 30);
+    if (blocked) {
+      void sendWebResponse(blocked, res);
+      return;
+    }
+    void handleStudyAnalyze({ request: toWebRequest(req), env: getEnv() }).then((out) => sendWebResponse(out, res));
+  });
+
+  app.post('/api/study/generate-lesson', (req, res) => {
+    const blocked = guardPost(req, 'study-generate-lesson', 40);
+    if (blocked) {
+      void sendWebResponse(blocked, res);
+      return;
+    }
+    void handleStudyGenerateLesson({ request: toWebRequest(req), env: getEnv() }).then((out) => sendWebResponse(out, res));
   });
 
   app.post('/api/agent/chat', (req, res) => {

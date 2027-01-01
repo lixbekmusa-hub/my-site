@@ -524,6 +524,15 @@ export default function App() {
     }));
   };
 
+  const handleCleanDeletedStudyIds = useCallback((ids: string[]) => {
+    if (ids.length === 0) return;
+    const removed = new Set(ids);
+    setState((prev) => ({
+      ...prev,
+      studyDoneIds: prev.studyDoneIds.filter((x) => !removed.has(x)),
+    }));
+  }, []);
+
   const toggleTheme = () => setState((prev) => ({ ...prev, darkMode: !prev.darkMode }));
 
   const handleResetProgress = () => {
@@ -658,6 +667,7 @@ export default function App() {
             customResources={state.customResources}
             onAddCustomResource={handleAddCustomResource}
             onRemoveCustomResource={handleRemoveCustomResource}
+            onCleanDeletedStudyIds={handleCleanDeletedStudyIds}
           />
         )}
 

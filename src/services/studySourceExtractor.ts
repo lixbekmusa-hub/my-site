@@ -1,0 +1,556 @@
+/**
+ * Hybrid client-first multimodal extractor for Study sources.
+ * Keeps heavy .pdf / .mp4 / .mp3 binaries out of Cloudflare Worker RAM (128 MB):
+ * - Text (.txt/.md/.csv/.log): UTF-8 with Windows-1251 fallback
+ * - PDF (.pdf): dynamic import('pdfjs-dist') + CDN worker, scan-PDF detector (<50 chars/page)
+ * - Video (.mp4/.webm/.mov): hidden <video> + <canvas> keyframes + 16kHz mono WAV audio chunks
+ * - Audio (.mp3/.wav/.m4a): chunked 16kHz mono WAV slices
+ */
+import type { StudySourceKind } from '../../functions/api/study/studySchemas';
+
+export const ACCEPTED_STUDY_EXTENSIONS = '.pdf,.txt,.md,.csv,.log,.mp4,.webm,.mov,.mkv,.m4v,.mp3,.wav,.m4a,.ogg,.aac';
+
+export interface ExtractedImageFrame {
+  marker: string;
+  base64: string;
+  mimeType: 'image/jpeg';
+  timestampSeconds?: number;
+  pageNumber?: number;
+}
+
+export interface ExtractedAudioChunk {
+  index: number;
+  total: number;
+  startSeconds: number;
+  durationSeconds: number;
+  base64: string;
+  mimeType: string;
+}
+
+export interface TextChunk {
+  index: number;
+  total: number;
+  markerRange: string;
+  text: string;
+}
+
+export interface PdfExtractionResult {
+  text: string;
+  totalPages: number;
+  ocrPages: ExtractedImageFrame[];
+  isScannedLikely: boolean;
+}
+
+export interface VideoExtractionResult {
+  durationSeconds: number;
+  keyframes: ExtractedImageFrame[];
+  audioChunks: ExtractedAudioChunk[];
+  audioFallbackNote?: string;
+}
+
+export function detectStudyFileKind(fileName: string, mimeType = ''): StudySourceKind {
+  const lower = fileName.toLowerCase();
+  const mime = mimeType.toLowerCase();
+  if (lower.endsWith('.pdf') || mime === 'application/pdf') return 'pdf';
+  if (/\.(mp4|webm|mov|mkv|m4v)$/.test(lower) || mime.startsWith('video/')) return 'video';
+  if (/\.(mp3|wav|m4a|ogg|aac)$/.test(lower) || mime.startsWith('audio/')) return 'audio';
+  return 'text';
+}
+
+export function formatMmSs(totalSeconds: number): string {
+  const sec = Math.max(0, Math.floor(Number.isFinite(totalSeconds) ? totalSeconds : 0));
+  const mm = Math.floor(sec / 60);
+  const ss = sec % 60;
+  return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 Б';
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+}
+
+/**
+ * Decodes raw bytes as UTF-8 strictly; if invalid UTF-8 sequences are detected
+ * (common in Cyrillic .txt notes exported from Windows), falls back to windows-1251.
+ */
+export function decodeTextBuffer(buffer: ArrayBuffer | Uint8Array): { text: string; encoding: 'utf-8' | 'windows-1251' } {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  // Strip UTF-8 BOM if present
+  const slice = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+    ? bytes.subarray(3)
+    : bytes;
+  try {
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    return { text: decoder.decode(slice), encoding: 'utf-8' };
+  } catch {
+    try {
+      const winDecoder = new TextDecoder('windows-1251');
+      return { text: winDecoder.decode(slice), encoding: 'windows-1251' };
+    } catch {
+      return { text: new TextDecoder('utf-8').decode(slice), encoding: 'utf-8' };
+    }
+  }
+}
+
+export async function extractTextFile(file: File): Promise<{ text: string; encoding: 'utf-8' | 'windows-1251' }> {
+  const buf = await file.arrayBuffer();
+  return decodeTextBuffer(buf);
+}
+
+/**
+ * Splits long text into overlapping chunks (~13k chars) preserving paragraph/page boundaries
+ * for Map-Reduce analysis.
+ */
+export function splitIntoOverlappingChunks(
+  text: string,
+  chunkSize = 13_000,
+  overlap = 1_200,
+): TextChunk[] {
+  const clean = text.trim();
+  if (!clean) return [];
+  if (clean.length <= chunkSize) {
+    return [{ index: 1, total: 1, markerRange: detectMarkerRange(clean, 1), text: clean }];
+  }
+
+  const rawChunks: string[] = [];
+  let start = 0;
+  while (start < clean.length) {
+    let end = Math.min(clean.length, start + chunkSize);
+    if (end < clean.length) {
+      const nextBreak = clean.lastIndexOf('\n\n', end);
+      if (nextBreak > start + chunkSize * 0.55) {
+        end = nextBreak;
+      } else {
+        const lineBreak = clean.lastIndexOf('\n', end);
+        if (lineBreak > start + chunkSize * 0.65) end = lineBreak;
+      }
+    }
+    const piece = clean.slice(start, end).trim();
+    if (piece) rawChunks.push(piece);
+    if (end >= clean.length) break;
+    start = Math.max(start + 1, end - overlap);
+  }
+
+  return rawChunks.map((chunk, idx) => ({
+    index: idx + 1,
+    total: rawChunks.length,
+    markerRange: detectMarkerRange(chunk, idx + 1),
+    text: chunk,
+  }));
+}
+
+function detectMarkerRange(chunk: string, fallbackIdx: number): string {
+  const pageMatches = [...chunk.matchAll(/\[Стр\.\s*(\d+)\]/g)].map((m) => Number(m[1]));
+  if (pageMatches.length >= 2) return `[Стр. ${pageMatches[0]}–${pageMatches[pageMatches.length - 1]}]`;
+  if (pageMatches.length === 1) return `[Стр. ${pageMatches[0]}]`;
+  const timeMatches = [...chunk.matchAll(/\[(\d{2}:\d{2})\]/g)].map((m) => m[1]);
+  if (timeMatches.length >= 2) return `[${timeMatches[0]}–${timeMatches[timeMatches.length - 1]}]`;
+  if (timeMatches.length === 1) return `[${timeMatches[0]}]`;
+  return `Фрагмент ${fallbackIdx}`;
+}
+
+export function isPdfPageScanned(pageText: string): boolean {
+  const compact = pageText.replace(/\s+/g, '');
+  return compact.length < 50;
+}
+
+function canvasToJpegBase64(canvas: HTMLCanvasElement, quality = 0.78): string {
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
+  return dataUrl.replace(/^data:image\/jpeg;base64,/, '');
+}
+
+/**
+ * Dynamically imports `pdfjs-dist` strictly in the browser (never bundled into Worker!).
+ * Extracts text per page with `[Стр. N]` markers and renders scanned pages (<50 chars)
+ * to JPEG <= 1200px for Vision OCR.
+ */
+export async function extractPdfClient(
+  file: File,
+  onProgress: (message: string, ratio: number) => void,
+  signal?: AbortSignal,
+): Promise<PdfExtractionResult> {
+  onProgress('Загрузка движка PDF…', 0.05);
+  const pdfjsLib = await import('pdfjs-dist');
+  pdfjsLib.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
+
+  const arrayBuffer = await file.arrayBuffer();
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) });
+  const pdfDoc = await loadingTask.promise;
+  const totalPages = pdfDoc.numPages;
+
+  const pageTexts: string[] = [];
+  const scannedPageNums: number[] = [];
+
+  for (let p = 1; p <= totalPages; p += 1) {
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    onProgress(`Чтение текста PDF: стр. ${p}/${totalPages}`, 0.05 + (p / totalPages) * 0.55);
+    const page = await pdfDoc.getPage(p);
+    const content = await page.getTextContent();
+    const lines: string[] = [];
+    for (const item of content.items) {
+      if ('str' in item && typeof item.str === 'string') {
+        lines.push(item.str);
+        if (item.hasEOL) lines.push('\n');
+        else lines.push(' ');
+      }
+    }
+    const pageText = lines.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    if (isPdfPageScanned(pageText)) {
+      scannedPageNums.push(p);
+      pageTexts.push(`[Стр. ${p}]\n{{OCR_PENDING_${p}}}`);
+    } else {
+      pageTexts.push(`[Стр. ${p}]\n${pageText}`);
+    }
+  }
+
+  // Cap OCR rendering at first 24 scanned pages to keep UX crisp and fast
+  const ocrPages: ExtractedImageFrame[] = [];
+  const toRender = scannedPageNums.slice(0, 24);
+  if (toRender.length > 0) {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      for (let i = 0; i < toRender.length; i += 1) {
+        if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+        const pageNum = toRender[i];
+        onProgress(`Подготовка сканов для OCR: ${i + 1}/${toRender.length}`, 0.6 + ((i + 1) / toRender.length) * 0.35);
+        const page = await pdfDoc.getPage(pageNum);
+        const baseViewport = page.getViewport({ scale: 1 });
+        const maxSide = 1200;
+        const scale = Math.min(2.0, maxSide / Math.max(baseViewport.width, baseViewport.height, 1));
+        const viewport = page.getViewport({ scale });
+        canvas.width = Math.max(1, Math.round(viewport.width));
+        canvas.height = Math.max(1, Math.round(viewport.height));
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+        ocrPages.push({
+          marker: `[Стр. ${pageNum}]`,
+          pageNumber: pageNum,
+          mimeType: 'image/jpeg',
+          base64: canvasToJpegBase64(canvas, 0.78),
+        });
+      }
+    }
+  }
+
+  const isScannedLikely = totalPages > 0 && scannedPageNums.length / totalPages >= 0.45;
+  return {
+    text: pageTexts.join('\n\n'),
+    totalPages,
+    ocrPages,
+    isScannedLikely,
+  };
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunk = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function encodeWav16kMono(samples: Float32Array, sampleRate: number): ArrayBuffer {
+  const numSamples = samples.length;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i += 1) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+  return buffer;
+}
+
+/**
+ * Decodes audio in browser via AudioContext -> resamples to 16kHz mono WAV chunks (~150s each,
+ * ~4.8MB raw / ~6.4MB base64 — safely under Worker's 12MB payload limit).
+ */
+export async function extractAudioChunksClient(
+  file: File,
+  onProgress: (message: string, ratio: number) => void,
+  signal?: AbortSignal,
+  chunkDurationSec = 150,
+): Promise<{ chunks: ExtractedAudioChunk[]; durationSeconds: number; fallbackNote?: string }> {
+  // Fast path: small native audio file <= 7MB sends directly
+  if (file.size <= 7 * 1024 * 1024 && /\.(mp3|wav|m4a|ogg|aac)$/i.test(file.name)) {
+    onProgress('Подготовка аудиофайла…', 0.3);
+    const buf = await file.arrayBuffer();
+    const ext = file.name.toLowerCase().split('.').pop() || 'mp3';
+    const mime =
+      ext === 'wav' ? 'audio/wav'
+        : ext === 'm4a' ? 'audio/mp4'
+          : ext === 'ogg' ? 'audio/ogg'
+            : ext === 'aac' ? 'audio/aac'
+              : 'audio/mpeg';
+    return {
+      chunks: [{
+        index: 1,
+        total: 1,
+        startSeconds: 0,
+        durationSeconds: 0,
+        base64: arrayBufferToBase64(buf),
+        mimeType: mime,
+      }],
+      durationSeconds: 0,
+    };
+  }
+
+  if (file.size > 180 * 1024 * 1024) {
+    return {
+      chunks: [],
+      durationSeconds: 0,
+      fallbackNote: 'Файл больше 180 МБ: аудиодорожка не декодировалась в RAM браузера — использованы ключевые слайды.',
+    };
+  }
+
+  onProgress('Декодирование аудиодорожки (16 кГц моно)…', 0.25);
+  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    return {
+      chunks: [],
+      durationSeconds: 0,
+      fallbackNote: 'Браузер не поддерживает AudioContext — анализ выполнен только по слайдам.',
+    };
+  }
+
+  const ctx = new AudioCtx();
+  try {
+    const rawBuf = await file.arrayBuffer();
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
+    const targetRate = 16000;
+    const totalDuration = decoded.duration;
+    const numChannels = decoded.numberOfChannels;
+    const srcRate = decoded.sampleRate;
+
+    // Mix down to mono float array
+    const monoSrc = new Float32Array(decoded.length);
+    for (let ch = 0; ch < numChannels; ch += 1) {
+      const chData = decoded.getChannelData(ch);
+      for (let i = 0; i < decoded.length; i += 1) {
+        monoSrc[i] += chData[i] / numChannels;
+      }
+    }
+
+    const totalChunks = Math.max(1, Math.ceil(totalDuration / chunkDurationSec));
+    const cappedChunks = Math.min(totalChunks, 16); // Cap ~40 min per pass
+    const chunks: ExtractedAudioChunk[] = [];
+
+    for (let c = 0; c < cappedChunks; c += 1) {
+      if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+      const startSec = c * chunkDurationSec;
+      const endSec = Math.min(totalDuration, startSec + chunkDurationSec);
+      const dur = Math.max(0.1, endSec - startSec);
+      onProgress(`Нарезка аудио: чанк ${c + 1}/${cappedChunks}`, 0.3 + ((c + 1) / cappedChunks) * 0.65);
+
+      const srcStart = Math.floor(startSec * srcRate);
+      const srcEnd = Math.min(monoSrc.length, Math.floor(endSec * srcRate));
+      const outLen = Math.max(1, Math.floor(dur * targetRate));
+      const resampled = new Float32Array(outLen);
+      const ratio = (srcEnd - srcStart) / outLen;
+      for (let i = 0; i < outLen; i += 1) {
+        const idx = Math.min(srcEnd - 1, Math.floor(srcStart + i * ratio));
+        resampled[i] = monoSrc[idx] ?? 0;
+      }
+
+      const wavBuf = encodeWav16kMono(resampled, targetRate);
+      chunks.push({
+        index: c + 1,
+        total: cappedChunks,
+        startSeconds: Math.floor(startSec),
+        durationSeconds: Math.round(dur),
+        base64: arrayBufferToBase64(wavBuf),
+        mimeType: 'audio/wav',
+      });
+    }
+
+    const fallbackNote = totalChunks > cappedChunks
+      ? `Обработаны первые ${cappedChunks} аудиочанков (~${Math.round((cappedChunks * chunkDurationSec) / 60)} мин).`
+      : undefined;
+    return { chunks, durationSeconds: Math.round(totalDuration), fallbackNote };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    return {
+      chunks: [],
+      durationSeconds: 0,
+      fallbackNote: 'Не удалось извлечь аудиодорожку в браузере (кодек/память). Используется анализ слайдов.',
+    };
+  } finally {
+    void ctx.close().catch(() => {});
+  }
+}
+
+function computeFrameSignature(ctx: CanvasRenderingContext2D, w: number, h: number): Uint8Array {
+  const sampleW = 24;
+  const sampleH = 18;
+  const data = ctx.getImageData(0, 0, w, h).data;
+  const sig = new Uint8Array(sampleW * sampleH);
+  for (let sy = 0; sy < sampleH; sy += 1) {
+    const py = Math.min(h - 1, Math.floor(((sy + 0.5) / sampleH) * h));
+    for (let sx = 0; sx < sampleW; sx += 1) {
+      const px = Math.min(w - 1, Math.floor(((sx + 0.5) / sampleW) * w));
+      const off = (py * w + px) * 4;
+      sig[sy * sampleW + sx] = Math.round(0.299 * data[off] + 0.587 * data[off + 1] + 0.114 * data[off + 2]);
+    }
+  }
+  return sig;
+}
+
+function signatureDiff(a: Uint8Array, b: Uint8Array): number {
+  let sum = 0;
+  for (let i = 0; i < a.length; i += 1) sum += Math.abs(a[i] - b[i]);
+  return sum / Math.max(1, a.length);
+}
+
+/**
+ * Extracts keyframes from a local video file via hidden <video> + <canvas>
+ * (adaptive 8–15s interval + scene-change check, max 28 frames <= 1024px)
+ * and extracts 16kHz mono audio chunks for transcription.
+ */
+export async function extractVideoClient(
+  file: File,
+  onProgress: (message: string, ratio: number) => void,
+  signal?: AbortSignal,
+): Promise<VideoExtractionResult> {
+  const url = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.src = url;
+
+  const keyframes: ExtractedImageFrame[] = [];
+  let durationSeconds = 0;
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Таймаут загрузки метаданных видео.')), 15_000);
+      video.onloadedmetadata = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      video.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error('Браузер не смог открыть видеофайл. Проверьте кодек (рекомендуется MP4/H.264 или WebM).'));
+      };
+    });
+
+    durationSeconds = Number.isFinite(video.duration) ? video.duration : 0;
+    const vw = video.videoWidth || 1280;
+    const vh = video.videoHeight || 720;
+    const maxSide = 1024;
+    const scale = Math.min(1, maxSide / Math.max(vw, vh, 1));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(vw * scale));
+    canvas.height = Math.max(1, Math.round(vh * scale));
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+    if (ctx && durationSeconds > 0.5) {
+      const maxSamples = 28;
+      const step = Math.max(8, Math.ceil(durationSeconds / maxSamples));
+      const timestamps: number[] = [];
+      for (let t = 0.5; t < durationSeconds - 0.5 && timestamps.length < maxSamples; t += step) {
+        timestamps.push(t);
+      }
+      if (timestamps.length === 0) timestamps.push(0.5);
+
+      let prevSig: Uint8Array | null = null;
+      for (let i = 0; i < timestamps.length; i += 1) {
+        if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+        const ts = timestamps[i];
+        onProgress(`Извлечение слайдов: ${i + 1}/${timestamps.length} (${formatMmSs(ts)})`, 0.05 + ((i + 1) / timestamps.length) * 0.45);
+        await new Promise<void>((resolve) => {
+          const tmr = setTimeout(resolve, 4000);
+          video.onseeked = () => {
+            clearTimeout(tmr);
+            resolve();
+          };
+          video.currentTime = ts;
+        });
+
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const sig = computeFrameSignature(ctx, canvas.width, canvas.height);
+        const diff = prevSig ? signatureDiff(prevSig, sig) : 999;
+        // Keep first frame, every meaningful slide change, or every 3rd sample
+        if (!prevSig || diff > 10 || i % 3 === 0) {
+          prevSig = sig;
+          keyframes.push({
+            marker: `[${formatMmSs(ts)}]`,
+            timestampSeconds: Math.floor(ts),
+            mimeType: 'image/jpeg',
+            base64: canvasToJpegBase64(canvas, 0.74),
+          });
+        }
+      }
+    }
+  } finally {
+    video.src = '';
+    video.load();
+    URL.revokeObjectURL(url);
+  }
+
+  const audioResult = await extractAudioChunksClient(
+    file,
+    (msg, r) => onProgress(msg, 0.52 + r * 0.45),
+    signal,
+    150,
+  );
+
+  return {
+    durationSeconds: Math.round(durationSeconds || audioResult.durationSeconds),
+    keyframes,
+    audioChunks: audioResult.chunks,
+    audioFallbackNote: audioResult.fallbackNote,
+  };
+}
+
+export function mergeTimestampedNotes(
+  slideItems: Array<{ marker: string; text: string; visualNotes?: string }>,
+  transcriptSegments: Array<{ timestamp: string; text: string }>,
+): string {
+  const toSec = (marker: string): number => {
+    const m = marker.match(/(\d+):(\d{2})/);
+    if (!m) return 0;
+    return Number(m[1]) * 60 + Number(m[2]);
+  };
+
+  const entries: Array<{ sec: number; text: string }> = [];
+  for (const s of slideItems) {
+    const parts = [`${s.marker} [СЛАЙД/ЭКРАН] ${s.text.trim()}`];
+    if (s.visualNotes?.trim()) parts.push(`Схема: ${s.visualNotes.trim()}`);
+    entries.push({ sec: toSec(s.marker), text: parts.join('\n') });
+  }
+  for (const seg of transcriptSegments) {
+    const mk = seg.timestamp.startsWith('[') ? seg.timestamp : `[${seg.timestamp}]`;
+    entries.push({ sec: toSec(mk), text: `${mk} [РЕЧЬ] ${seg.text.trim()}` });
+  }
+
+  entries.sort((a, b) => a.sec - b.sec);
+  return entries.map((e) => e.text).join('\n\n');
+}
