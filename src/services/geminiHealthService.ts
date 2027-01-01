@@ -88,7 +88,13 @@ interface RawDeficiencyZone {
   fix?: string;
 }
 
+interface RawDefectCheckEntry {
+  severity?: string;
+  evidence?: string;
+}
+
 interface Phase1RawPayload {
+  defectChecklist?: Record<string, RawDefectCheckEntry | undefined>;
   currentScore?: number;
   overallScore?: number;
   potentialScore?: number;
@@ -534,10 +540,54 @@ export async function runPhase1Audit(input: {
     }
   }
 
+  const parsedZones: DeficiencyZoneItem[] = [];
+  if (Array.isArray(raw.deficiencyZones)) {
+    for (const item of raw.deficiencyZones) {
+      const zone = item?.zone as DeficiencyZoneId;
+      if (!VALID_ZONE_IDS.has(zone) || parsedZones.some((z) => z.zone === zone)) continue;
+      const priority: DeficiencyPriority = VALID_PRIORITIES.has(item?.priority as DeficiencyPriority)
+        ? (item.priority as DeficiencyPriority)
+        : 'moderate';
+      parsedZones.push({
+        zone,
+        priority,
+        title: typeof item?.title === 'string' && item.title.trim() ? item.title.trim() : zone,
+        reason: typeof item?.reason === 'string' && item.reason.trim() ? item.reason.trim() : '—',
+        mechanism: typeof item?.mechanism === 'string' && item.mechanism.trim() ? item.mechanism.trim() : '—',
+        fix: typeof item?.fix === 'string' && item.fix.trim() ? item.fix.trim() : '—',
+      });
+    }
+  }
+
+  // Count distinct moderate/severe visual defects from checklist + deficiencyZones
+  const defectKeys = new Set<string>();
+  const CHECKLIST_TO_ZONE: Record<string, string> = {
+    eyes: 'orbital',
+    midface: 'midface_edema',
+    jawChin: 'jawline_ramus',
+    skin: 'skin_dermal',
+    edemaFat: 'midface_edema',
+    symmetry: 'asymmetry',
+  };
+  if (raw.defectChecklist && typeof raw.defectChecklist === 'object') {
+    for (const [key, entry] of Object.entries(raw.defectChecklist)) {
+      if (entry && (entry.severity === 'moderate' || entry.severity === 'severe')) {
+        defectKeys.add(CHECKLIST_TO_ZONE[key] ?? key);
+      }
+    }
+  }
+  for (const z of parsedZones) {
+    if (z.priority === 'critical' || z.priority === 'moderate') {
+      defectKeys.add(z.zone === 'chin_projection' ? 'jawline_ramus' : z.zone);
+    }
+  }
+
   const byId = new Map(parsedMetrics.map((m) => [m.id, m]));
   const rawOverall = clampScore(raw.currentScore ?? raw.overallScore);
-  // Enforce bottleneck / harmonic penalty check so AI cannot hide failing skin/eyes/jaw behind soft average
-  const overallScore = reconcileAiOverallScore(rawOverall, parsedMetrics);
+  // Enforce bottleneck / harmonic penalty + defect contradiction guard
+  const overallScore = reconcileAiOverallScore(rawOverall, parsedMetrics, {
+    defectCount: defectKeys.size,
+  });
   const debloatMetricScore = byId.get('debloat')?.score;
   const potentialScore = enforceStrictPotential(
     overallScore,
@@ -565,25 +615,6 @@ export async function runPhase1Audit(input: {
         fwhrRatio: raw.morphologyBreakdown.fwhrRatio?.trim() || '—',
       }
     : undefined;
-
-  const parsedZones: DeficiencyZoneItem[] = [];
-  if (Array.isArray(raw.deficiencyZones)) {
-    for (const item of raw.deficiencyZones) {
-      const zone = item?.zone as DeficiencyZoneId;
-      if (!VALID_ZONE_IDS.has(zone) || parsedZones.some((z) => z.zone === zone)) continue;
-      const priority: DeficiencyPriority = VALID_PRIORITIES.has(item?.priority as DeficiencyPriority)
-        ? (item.priority as DeficiencyPriority)
-        : 'moderate';
-      parsedZones.push({
-        zone,
-        priority,
-        title: typeof item?.title === 'string' && item.title.trim() ? item.title.trim() : zone,
-        reason: typeof item?.reason === 'string' && item.reason.trim() ? item.reason.trim() : '—',
-        mechanism: typeof item?.mechanism === 'string' && item.mechanism.trim() ? item.mechanism.trim() : '—',
-        fix: typeof item?.fix === 'string' && item.fix.trim() ? item.fix.trim() : '—',
-      });
-    }
-  }
 
   const focalLengthWarning = typeof raw.focalLengthWarning === 'string' ? raw.focalLengthWarning.trim() : '';
 
@@ -987,10 +1018,6 @@ export async function runFaceCompareAudit(input: {
     ? (raw.verdict as FaceCompareVerdict)
     : 'inconclusive';
 
-  const beforeScore = clampScore(raw.overallScoreBefore);
-  const afterScore = clampScore(raw.overallScoreAfter);
-  const deltaScore = Math.round(((typeof raw.deltaScore === 'number' && Number.isFinite(raw.deltaScore)) ? raw.deltaScore : afterScore - beforeScore) * 10) / 10;
-
   const metricsDelta: FaceCompareMetricDelta[] = Array.isArray(raw.metricsDelta)
     ? raw.metricsDelta
         .filter((m) => VALID_METRIC_IDS.has(m?.id as BiometricMetricId))
@@ -998,7 +1025,7 @@ export async function runFaceCompareAudit(input: {
           const id = m.id as BiometricMetricId;
           const b = clampScore(m.beforeScore);
           const a = clampScore(m.afterScore);
-          const d = Math.round(((typeof m.delta === 'number' && Number.isFinite(m.delta)) ? m.delta : a - b) * 10) / 10;
+          const d = Math.round((a - b) * 10) / 10;
           const status = m.status === 'improved' || m.status === 'stable' || m.status === 'worsened'
             ? m.status
             : d > 0.15 ? 'improved' : d < -0.15 ? 'worsened' : 'stable';
@@ -1013,6 +1040,16 @@ export async function runFaceCompareAudit(input: {
           };
         })
     : [];
+
+  const beforeScore = reconcileAiOverallScore(
+    clampScore(raw.overallScoreBefore),
+    metricsDelta.map((m) => ({ id: m.id, score: m.beforeScore })),
+  );
+  const afterScore = reconcileAiOverallScore(
+    clampScore(raw.overallScoreAfter),
+    metricsDelta.map((m) => ({ id: m.id, score: m.afterScore })),
+  );
+  const deltaScore = Math.round((afterScore - beforeScore) * 10) / 10;
 
   const keyChanges: FaceCompareKeyChange[] = Array.isArray(raw.keyChanges)
     ? raw.keyChanges

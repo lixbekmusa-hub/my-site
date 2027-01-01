@@ -42,9 +42,9 @@ export const STRICT_TIERS: readonly StrictTierSpec[] = [
 
 export interface WeightedMetricScore {
   id: string;
-  score: number; // 1.0..10.0
+  score: number | null | undefined; // 1.0..10.0 (null = unmeasured, excluded from average!)
   weight: number;
-  /** Core structural/visual zones trigger bottleneck drag if < 3.5 */
+  /** Core structural/visual zones trigger bottleneck cap if < 3.5 */
   core?: boolean;
 }
 
@@ -98,16 +98,19 @@ export function strictStatusForScore(score: number): 'good' | 'warning' | 'dange
 }
 
 /**
- * Strict Harmonic + Bottleneck Penalty composite score (1.0–10.0).
- * No artificial floors (no Math.max(4, ...), no +2.8 baseline gifts).
- * Strong soft-tissue metrics (e.g. low bloat) cannot mask failing core zones
- * like skin (dermal < 3.5), eyes (orbital < 3.5), or weak jaw/chin.
+ * Strict Harmonic + Hard Bottleneck Cap composite score (1.0–10.0).
+ * - Unmeasured (null/undefined/NaN) metrics are excluded rather than replaced with 5.0.
+ * - Strong soft-tissue metrics (e.g. low bloat) cannot mask failing core zones.
+ * - Hard cap: 1 core zone < 3.5 => max weakest + 1.1; 2+ core zones < 3.5 => max weakest + 0.6.
  */
 export function computeStrictCompositeScore(
   items: readonly WeightedMetricScore[],
   options: StrictCompositeOptions = {},
 ): number {
-  const valid = items.filter((item) => Number.isFinite(item.score) && item.weight > 0);
+  const valid = items.filter(
+    (item): item is WeightedMetricScore & { score: number } =>
+      typeof item.score === 'number' && Number.isFinite(item.score) && item.weight > 0,
+  );
   if (valid.length === 0) return 1.0;
 
   const totalWeight = valid.reduce((acc, item) => acc + item.weight, 0) || 1;
@@ -116,6 +119,7 @@ export function computeStrictCompositeScore(
   let coreMin = 10;
   let bottleneckDrag = 0;
   let weakCoreCount = 0;
+  let hasCore = false;
 
   for (const item of valid) {
     const s = clamp(item.score, 1.0, 10.0);
@@ -124,11 +128,11 @@ export function computeStrictCompositeScore(
     invSum += w / s;
 
     if (item.core !== false) {
+      hasCore = true;
       if (s < coreMin) coreMin = s;
       if (s < 3.5) {
         weakCoreCount += 1;
-        // Steep drag when a core zone fails below 3.5
-        bottleneckDrag += (3.5 - s) * 0.28;
+        bottleneckDrag += (3.5 - s) * 0.08;
       }
     }
   }
@@ -136,35 +140,46 @@ export function computeStrictCompositeScore(
   const geometricMean = Math.exp(logSum);
   const harmonicMean = 1 / Math.max(1e-6, invSum);
 
-  // Blend 50% geometric + 50% harmonic (harmonic naturally punishes weak links)
-  let score = geometricMean * 0.5 + harmonicMean * 0.5;
+  // Blend 45% geometric + 55% harmonic (harmonic naturally punishes weak links)
+  let score = geometricMean * 0.45 + harmonicMean * 0.55;
 
-  // Additional penalty when worst core zone drops under 3.0 or multiple core zones fail
-  if (coreMin < 3.0) {
-    bottleneckDrag += (3.0 - coreMin) * 0.35;
+  if (hasCore && coreMin < 3.0) {
+    bottleneckDrag += (3.0 - coreMin) * 0.1;
   }
   if (weakCoreCount >= 2) {
-    bottleneckDrag += (weakCoreCount - 1) * 0.15;
+    bottleneckDrag += (weakCoreCount - 1) * 0.06;
   }
 
-  // Clamp bottleneck drag so it pulls steeply without collapsing normal 4.5–5.5 faces
-  score -= Math.min(1.65, bottleneckDrag);
+  score -= Math.min(0.45, bottleneckDrag);
 
-  if (options.squintPenalty) score -= clamp(options.squintPenalty, 0, 1.5);
-  if (options.asymmetryPenalty) score -= clamp(options.asymmetryPenalty, 0, 1.2);
-  if (options.midfacePenalty) score -= clamp(options.midfacePenalty, 0, 1.0);
+  // Hard Bottleneck Ceiling: no soft-tissue score can rescue failing core zones
+  if (hasCore && weakCoreCount >= 2) {
+    score = Math.min(score, coreMin + 0.6);
+  } else if (hasCore && weakCoreCount === 1) {
+    score = Math.min(score, coreMin + 1.1);
+  }
+
+  if (options.squintPenalty) score -= clamp(options.squintPenalty, 0, 1.6);
+  if (options.asymmetryPenalty) score -= clamp(options.asymmetryPenalty, 0, 1.3);
+  if (options.midfacePenalty) score -= clamp(options.midfacePenalty, 0, 1.2);
 
   return round1(clamp(score, 1.0, 10.0));
 }
 
+export interface ReconcileAiOptions {
+  /** Number of distinct moderate/severe defects listed by the model */
+  defectCount?: number;
+}
+
 /**
- * Reconciles an AI-returned overall score with its own sub-metrics:
- * prevents lenient models from returning 5.2 overall when sub-metrics average 3.0
- * or when 2+ core zones are below 3.5.
+ * Consistency Guard reconciling an AI-returned overall score with its own
+ * sub-metrics and listed defect count. Prevents flattering models from returning
+ * 4.8–5.2 overall when 3+ defects exist or sub-metrics drop below 3.8.
  */
 export function reconcileAiOverallScore(
   aiOverall: number,
   metrics: ReadonlyArray<{ id: string; score: number }>,
+  options: ReconcileAiOptions = {},
 ): number {
   const clampedAi = clamp(Number.isFinite(aiOverall) ? aiOverall : 1.0, 1.0, 10.0);
   if (metrics.length === 0) return round1(clampedAi);
@@ -187,9 +202,23 @@ export function reconcileAiOverallScore(
     return { id: m.id, score: m.score, weight: meta.w, core: meta.core };
   });
 
-  const strictFloor = computeStrictCompositeScore(weighted);
-  // Allow slight upward/downward nuance from visual gestalt (at most +0.35 over strict harmonic score)
-  const capped = Math.min(clampedAi, round1(strictFloor + 0.35));
+  const strictComposite = computeStrictCompositeScore(weighted);
+  const weakSubCount = weighted.filter(
+    (m) => m.core !== false && typeof m.score === 'number' && m.score < 3.8,
+  ).length;
+  const defectCount = Math.max(0, options.defectCount ?? 0);
+
+  // Tight cap: allow at most +0.15 nuance over strict bottleneck composite
+  let capped = Math.min(clampedAi, round1(strictComposite + 0.15));
+
+  // Hard contradiction guard: >=3 real defects or >=2 weak core zones cannot score > 4.3
+  if ((defectCount >= 3 || weakSubCount >= 2) && capped > 4.3) {
+    capped = Math.min(strictComposite, 4.3);
+  }
+  if (weakSubCount >= 2 && defectCount >= 4) {
+    capped = Math.min(capped, strictComposite);
+  }
+
   return round1(clamp(capped, 1.0, 10.0));
 }
 

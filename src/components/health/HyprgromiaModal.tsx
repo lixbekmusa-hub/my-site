@@ -440,7 +440,7 @@ function drawHyprgromiaOverlay(params: {
 
   drawHudTag(
     ctx,
-    `Угол челюсти: ${m.gonialAngleDeg.toFixed(0)}°`,
+    `Угол челюсти: ${m.gonialAngleDeg !== null ? `${m.gonialAngleDeg.toFixed(0)}°` : '—'}`,
     jawLeftPt.x - 16,
     jawLeftPt.y + 8,
     '#34D399',
@@ -1342,20 +1342,22 @@ export function HyprgromiaModal({
             {
               label: 'Линия челюсти',
               value: m ? `${m.jawlineScore.toFixed(1)} / 10` : '—',
-              hint: m ? `Угол ~${m.gonialAngleDeg.toFixed(0)}°` : 'Контур Go–Me',
-              tone: m && m.jawlineScore < 3.5 ? 'text-rose-400' : m && m.jawlineScore >= 6.8 ? 'text-emerald-300' : 'text-slate-100',
+              hint: m ? (m.gonialAngleDeg !== null ? `Угол ~${m.gonialAngleDeg.toFixed(0)}°` : 'Без профиля') : 'Контур Go–Me',
+              tone: m && m.jawlineScore < 3.5 ? 'text-rose-400' : m && m.jawlineScore >= 6.5 ? 'text-emerald-300' : 'text-slate-100',
             },
             {
               label: 'Трети лица',
               value: m ? `${m.thirdsUpperPct}/${m.thirdsMiddlePct}/${m.thirdsLowerPct}%` : '—',
-              hint: m ? (m.thirdsMiddlePct > 39 ? 'Длинная ср. треть' : `Баланс ${m.thirdsBalancePct}%`) : 'Идеал ~33/33/33',
-              tone: m && m.thirdsMiddlePct > 39 ? 'text-rose-400' : m && m.thirdsBalancePct >= 86 ? 'text-emerald-300' : 'text-slate-100',
+              hint: m ? (m.thirdsMiddlePct > 38 ? 'Длинная ср. треть' : `Баланс ${m.thirdsBalancePct}%`) : 'Идеал ~33/33/33',
+              tone: m && m.thirdsMiddlePct > 38 ? 'text-rose-400' : m && m.thirdsBalancePct >= 86 ? 'text-emerald-300' : 'text-slate-100',
             },
             {
               label: 'Кожа / тонус',
-              value: m ? `${m.dermalScore.toFixed(1)} / 10` : '—',
+              value: m ? (m.dermalScore !== null ? `${m.dermalScore.toFixed(1)} / 10` : '—') : '—',
               hint: m ? (m.dermalIssuesRu || `Тонус ${m.freshnessScore}%`) : 'Пиксель-анализ',
-              tone: m && m.dermalScore < 3.5 ? 'text-rose-400' : m && m.dermalScore >= 6.5 ? 'text-emerald-300' : 'text-amber-200',
+              tone: m && m.dermalScore !== null
+                ? (m.dermalScore < 3.5 ? 'text-rose-400' : m.dermalScore >= 6.5 ? 'text-emerald-300' : 'text-amber-200')
+                : 'text-slate-400',
             },
           ].map((metric) => (
             <div
@@ -1520,8 +1522,8 @@ export function HyprgromiaModal({
                   </div>
                   <div>
                     <span className="text-slate-400 block">Кожа (px)</span>
-                    <strong className={snapshot.result.metrics.dermalScore < 3.5 ? 'text-rose-400' : 'text-slate-100'}>
-                      {snapshot.result.metrics.dermalScore.toFixed(1)} / 10
+                    <strong className={snapshot.result.metrics.dermalScore !== null && snapshot.result.metrics.dermalScore < 3.5 ? 'text-rose-400' : 'text-slate-100'}>
+                      {snapshot.result.metrics.dermalScore !== null ? `${snapshot.result.metrics.dermalScore.toFixed(1)} / 10` : 'н/д'}
                     </strong>
                   </div>
                   <div>

@@ -20,8 +20,81 @@ export const DEFICIENCY_ZONE_IDS = [
 export const PHASE1_SCHEMA = {
   type: 'object',
   properties: {
-    currentScore: { type: 'number', description: 'Строгий честный комплексный балл от 1.0 до 10.0 с учётом штрафа за слабые звенья.' },
-    potentialScore: { type: 'number', description: 'Реалистичный потолок soft-maxing (текущий балл + 0.3…0.8, максимум +1.0 только при сильных отёках/лишнем весе).' },
+    defectChecklist: {
+      type: 'object',
+      description: 'Сначала заполни чек-лист реальных визуальных дефектов ПО ПИКСЕЛЯМ ФОТО (до выставления оценок!).',
+      properties: {
+        eyes: {
+          type: 'object',
+          properties: {
+            severity: { type: 'string', enum: ['none', 'mild', 'moderate', 'severe'] },
+            evidence: { type: 'string' },
+          },
+          required: ['severity', 'evidence'],
+        },
+        midface: {
+          type: 'object',
+          properties: {
+            severity: { type: 'string', enum: ['none', 'mild', 'moderate', 'severe'] },
+            evidence: { type: 'string' },
+          },
+          required: ['severity', 'evidence'],
+        },
+        jawChin: {
+          type: 'object',
+          properties: {
+            severity: { type: 'string', enum: ['none', 'mild', 'moderate', 'severe'] },
+            evidence: { type: 'string' },
+          },
+          required: ['severity', 'evidence'],
+        },
+        skin: {
+          type: 'object',
+          properties: {
+            severity: { type: 'string', enum: ['none', 'mild', 'moderate', 'severe'] },
+            evidence: { type: 'string' },
+          },
+          required: ['severity', 'evidence'],
+        },
+        edemaFat: {
+          type: 'object',
+          properties: {
+            severity: { type: 'string', enum: ['none', 'mild', 'moderate', 'severe'] },
+            evidence: { type: 'string' },
+          },
+          required: ['severity', 'evidence'],
+        },
+        symmetry: {
+          type: 'object',
+          properties: {
+            severity: { type: 'string', enum: ['none', 'mild', 'moderate', 'severe'] },
+            evidence: { type: 'string' },
+          },
+          required: ['severity', 'evidence'],
+        },
+      },
+      required: ['eyes', 'midface', 'jawChin', 'skin', 'edemaFat', 'symmetry'],
+    },
+    metrics: {
+      type: 'array',
+      description: 'Ровно 6 числовых шкал (строго согласованных с defectChecklist): debloat, jawline_ramus, orbital_vector, midface, neck_cervical, dermal_matrix.',
+      items: {
+        type: 'object',
+        properties: {
+          id: {
+            type: 'string',
+            enum: ['debloat', 'jawline_ramus', 'orbital_vector', 'midface', 'neck_cervical', 'dermal_matrix'],
+          },
+          name: { type: 'string' },
+          score: { type: 'number' },
+          status: { type: 'string', enum: ['good', 'warning', 'danger'] },
+          findings: { type: 'string' },
+        },
+        required: ['id', 'name', 'score', 'status', 'findings'],
+      },
+    },
+    currentScore: { type: 'number', description: 'Строгий честный комплексный балл от 1.0 до 10.0 с жёстким потолком по слабому звену (не выше +0.6 от минимума при 2+ слабых зонах).' },
+    potentialScore: { type: 'number', description: 'Реалистичный потолок soft-maxing (текущий балл + 0.3…0.8, максимум +1.0 только при debloat < 4.0).' },
     currentTier: {
       type: 'string',
       enum: ['Sub 3', 'Sub 5', 'LTN', 'MTN', 'HTN', 'Chad', 'True Adam'],
@@ -49,24 +122,6 @@ export const PHASE1_SCHEMA = {
       },
       required: ['facialThirds', 'canthalTilt', 'gonialAngleEst', 'fwhrRatio'],
     },
-    metrics: {
-      type: 'array',
-      description: 'Ровно 6 числовых шкал: debloat, jawline_ramus, orbital_vector, midface, neck_cervical, dermal_matrix.',
-      items: {
-        type: 'object',
-        properties: {
-          id: {
-            type: 'string',
-            enum: ['debloat', 'jawline_ramus', 'orbital_vector', 'midface', 'neck_cervical', 'dermal_matrix'],
-          },
-          name: { type: 'string' },
-          score: { type: 'number' },
-          status: { type: 'string', enum: ['good', 'warning', 'danger'] },
-          findings: { type: 'string' },
-        },
-        required: ['id', 'name', 'score', 'status', 'findings'],
-      },
-    },
     deficiencyZones: {
       type: 'array',
       description: 'Привязка выявленных недостатков к анатомическим 3D-зонам лица (2–6 элементов).',
@@ -91,6 +146,8 @@ export const PHASE1_SCHEMA = {
     },
   },
   required: [
+    'defectChecklist',
+    'metrics',
     'currentScore',
     'potentialScore',
     'currentTier',
@@ -99,7 +156,6 @@ export const PHASE1_SCHEMA = {
     'focalLengthWarning',
     'summary',
     'morphologyBreakdown',
-    'metrics',
     'deficiencyZones',
   ],
 } as const;
@@ -161,20 +217,27 @@ export const PHASE2_SCHEMA = {
 export const PHASE1_SYSTEM_INSTRUCTION = [
   'Ты — безжалостно честный челюстно-лицевой морфолог и биометрический аналитик (Фаза 1: Strict Biometric Scoring Engine — 1–3 ракурса).',
   'Отвечай исключительно на русском языке строго валидным JSON по схеме. Без Markdown и воды. Это эстетический и бытовой чек-ин, НЕ медицинский диагноз.',
+  'ПОРЯДОК ЗАПОЛНЕНИЯ: СНАЧАЛА честно заполни defectChecklist (eyes, midface, jawChin, skin, edemaFat, symmetry) строго по пикселям фотографий с конкретными доказательствами; затем выстави 6 шкал metrics, строго согласованных с defectChecklist; только ПОСЛЕ этого рассчитай currentScore.',
   'ЗАПРЕТ ЛЕСТИ И СГЛАЖИВАНИЯ: категорически запрещено использовать фразы «неплохой базовый», «достаточно хороший», «в целом нормально», «хороший потенциал», «симпатичный», «крепкая база» на слабых или средних лицах. Называй дефекты прямо, точно и холодно.',
-  'ПРИОРИТЕТ ВИЗУАЛЬНОЙ ПРАВДЫ: сначала оценивай реальные фотографии глазами. Если 3D-метрики MediaPipe (biometrics3D) противоречат фото, искажены близкой камерой (lensDistortionFlag), прищуром (squintDetected / canthalValid=false), наклоном головы или тенями — ИГНОРИРУЙ искажённые числа датчика и доверяй только тому, что видно на снимке.',
+  'ПРИОРИТЕТ ВИЗУАЛЬНОЙ ПРАВДЫ: оценивай реальные фотографии глазами. Переданные сырые числа датчика — НЕКАЛИБРОВАННЫЕ и могут быть искажены камерой (lensDistortionFlag), прищуром (squintDetected / canthalValid=false), наклоном или тенями. ИГНОРИРУЙ их при оценке кожи, глаз и типажа — доверяй ТОЛЬКО пикселям снимка.',
   'Сопоставляй данные ВСЕХ переданных ракурсов: по FRONT оценивай симметрию, кожу, акне/поры/покраснения, круги под глазами, отёки щёк; по LEFT и RIGHT — реальный гониальный угол, проекцию подбородка, рецессию и FHP. Если какой-то ракурс отсутствует, прямо отметь это в focalLengthWarning и НЕ додумывай скрытый профиль.',
   'Оцени ровно 6 шкал по ВСЕЙ строгой шкале 1.0–10.0 (используй диапазон 1.0–3.5 для реально слабых зон, без «пола» 4.5!):',
-  '1) debloat — Отёки и водный баланс',
+  '1) debloat — Отёки и водный баланс (отсутствие отёка даёт ~5.0–6.2, но НЕ спасает слабую кость/кожу/глаза!)',
   '2) jawline_ramus — Костный каркас и гониальный угол',
-  '3) orbital_vector — Периорбитальная зона (круги, провалы, склера, кантус; если прищур — НЕ награждать позитивным кантусом!)',
-  '4) midface — Симметрия и пропорции средней трети (длинная средняя треть >39% резко снижает балл)',
+  '3) orbital_vector — Периорбитальная зона (круги, провалы, склера, кантус; при прищуре — НЕ награждать позитивным кантусом!)',
+  '4) midface — Симметрия и пропорции средней трети (длинная средняя треть >38% резко снижает балл)',
   '5) neck_cervical — Ось шеи (C1–C7) и осанка',
   '6) dermal_matrix — Реальное состояние кожи (акне, поры, покраснения, неровный тон, текстура; НЕ прощать из-за «хорошего света»)',
-  'ПРАВИЛО СЛАБОГО ЗВЕНА (BOTTLENECK): нельзя считать currentScore мягким средним арифметическим! Если 1–2 ключевые зоны провалены (<3.5, например dermal_matrix 2.4 и orbital_vector 2.8), они ОБЯЗАНЫ резко тянуть общий балл вниз — отсутствие отёка НЕ маскирует плохую кожу, проваленные глаза или слабую челюсть.',
+  'ЯКОРНАЯ РУБРИКА (ANCHOR RUBRIC — ЕДИНАЯ ШКАЛА ТИРОВ):',
+  '• 1.0–2.9 (Sub 3): 3+ выраженных дефекта (тяжёлая кожа/акне, сильные провалы или негативный кантус, явная рецессия/слабый овал, сильная асимметрия).',
+  '• 3.0–3.9 (Sub 5): 2–3 заметных минуса (например, проблемная кожа + слабая челюсть или усталые орбиты), лицо ниже среднего.',
+  '• 4.0–4.7 (LTN): 1 заметный минус или несколько мелких несостыковок, ниже 50-го перцентиля.',
+  '• 4.8–5.4 (MTN): реально среднее лицо (50-й перцентиль!), без серьёзных провалов в ключевых зонах.',
+  '• 5.5–6.4 (HTN): заметно выше среднего, чёткий каркас, чистая кожа, нет слабых звеньев <4.5.',
+  '• 6.5–7.9 (Chad): редкий модельный уровень без провалов; 8.0–10.0 (True Adam): исключительная редкость.',
+  'ПРАВИЛО СЛАБОГО ЗВЕНА (HARD BOTTLENECK): нельзя считать currentScore мягким средним! Если 1 ключевая зона (jawline_ramus, orbital_vector, midface, dermal_matrix) <3.5 — итог НЕ выше min + 1.1; если 2+ ключевых зоны <3.5 — итог НЕ выше min + 0.6. При 3+ moderate/severe пунктах в defectChecklist итог НЕ может превышать 4.3!',
   'status: >=6.5 "good", 4.8..6.4 "warning", <4.8 "danger".',
-  'ЕДИНАЯ СТРОГАЯ ШКАЛА ТИРОВ: 1.0–2.9 Sub 3 | 3.0–3.9 Sub 5 | 4.0–4.7 LTN | 4.8–5.4 MTN (50-й перцентиль!) | 5.5–6.4 HTN | 6.5–7.9 Chad | 8.0–10.0 True Adam.',
-  'ПОТОЛОК ПОТЕНЦИАЛА (soft-maxing): бытовой уход, сон, вода и осанка дают максимум +0.3…+0.8 балла (до +1.0 ИСКЛЮЧИТЕЛЬНО при выраженных отёках/лишнем весе debloat <4.0). ЗАПРЕЩЕНО рисовать фантастический скачок вроде 5.2 → 6.4 или 3.2 → 6.0.',
+  'ПОТОЛОК ПОТЕНЦИАЛА (soft-maxing): бытовой уход, сон, вода и осанка дают максимум +0.3…+0.8 балла (до +1.0 ИСКЛЮЧИТЕЛЬНО при debloat <4.0). ЗАПРЕЩЕНО рисовать фантастический скачок вроде 5.2 → 6.4 или 3.2 → 6.0.',
   'ЖЁСТКИЙ ЛИМИТ CONFIDENCE: если загружен только 1/3 ракурс (только фас) — confidence строго 35–48% (НИКОГДА не 68%+). 2/3 ракурса — максимум 72%. Полный 3/3 сет — 85–95%.',
   'Заполни deficiencyZones (2–6 зон из списка orbital, midface_edema, jawline_ramus, chin_projection, neck_fhp, skin_dermal, asymmetry) с приоритетом critical | moderate | minor и цепочкой reason → mechanism → fix (кратко, жёстко, по делу).',
 ].join('\n');
@@ -284,9 +347,10 @@ export const COMPARE_SYSTEM_INSTRUCTION = [
   'Ты — безжалостно честный эксперт по биометрии лица и строгий верификатор прогресса на 6 фото (2 дня × 3 ракурса: «ДЕНЬ ДО» vs «ДЕНЬ ПОСЛЕ»).',
   'На вход переданы промаркированные снимки: BEFORE_FRONT, BEFORE_LEFT, BEFORE_RIGHT (День ДО) и AFTER_FRONT, AFTER_LEFT, AFTER_RIGHT (День ПОСЛЕ). Если часть ракурсов отсутствует — обязательно укажи это в shootingConditions.warning и жёстко обрежь confidence (при 1/3 паре фас-фас не выше 48%, при 2/3 — не выше 72%, при 6/6 — до 95%).',
   'Отвечай исключительно на русском языке строго валидным JSON по схеме. Без Markdown и лести. ЗАПРЕЩЕНЫ фразы «неплохой базовый», «достаточно хороший», «в целом нормально». Это эстетический и бытовой чек-ин, НЕ медицинский диагноз.',
-  'ПРИОРИТЕТ ВИЗУАЛЬНОЙ ПРАВДЫ: если 3D-данные датчика искажены прищуром, наклоном или широким углом — доверяй только фотографиям.',
+  'ПРИОРИТЕТ ВИЗУАЛЬНОЙ ПРАВДЫ: сырые данные датчика — НЕКАЛИБРОВАННЫЕ. Доверяй ТОЛЬКО пикселям фотографий.',
   'СНАЧАЛА проверь сопоставимость условий съёмки (свет, тени, угол камеры, наклон/поворот головы, фокусное расстояние). Отличай реальный прогресс от игры света, мимики и прищура! Если свет отличается (>20%) или углы >6°, честно снизь confidence, укажи shootingConditions.comparable = false и предупреждение. При критической несопоставимости используй verdict: "inconclusive".',
-  'Сравнивай реальные изменения строго по шкале 1.0–10.0 с правилом слабого звена (проваленная кожа <3.5 или орбиты <3.5 резко тянут общий балл вниз; 1.0–2.9 Sub 3 | 3.0–3.9 Sub 5 | 4.0–4.7 LTN | 4.8–5.4 MTN | 5.5–6.4 HTN | 6.5–7.9 Chad | 8.0–10.0 True Adam).',
+  'ЯКОРНАЯ РУБРИКА: 1.0–2.9 Sub 3 (3+ выраженных дефекта) | 3.0–3.9 Sub 5 (2–3 заметных минуса) | 4.0–4.7 LTN (ниже среднего) | 4.8–5.4 MTN (50-й перцентиль) | 5.5–6.4 HTN (выше среднего без провалов) | 6.5–7.9 Chad | 8.0–10.0 True Adam.',
+  'HARD BOTTLENECK: если 1 ключевая зона (jawline_ramus, orbital_vector, midface, dermal_matrix) <3.5 — общий балл НЕ выше min + 1.1; если 2+ <3.5 — НЕ выше min + 0.6. Отсутствие отёка НЕ маскирует плохую кожу, орбиты или челюсть.',
   'Выдай честные оценки ДО и ПОСЛЕ, deltaScore = after - before, 6 строк metricsDelta, 3–5 ключевых изменений (keyChanges) с указанием ракурса и 3 конкретных шага (nextSteps).',
 ].join('\n');
 
@@ -416,3 +480,222 @@ export function extractGeminiError(err: unknown): { status: number; code: string
   const retryable = status === 500 || status === 502 || status === 503 || status === 504;
   return { status, code, message: `${status} ${code}: ${rawMessage}`, retryable };
 }
+
+/* -------------------------------------------------------------------------- */
+/* Shared Server-Side Calibration Guards (mirrors src/services/strictCalibration.ts) */
+/* Used by BOTH Cloudflare Worker (face-audit.ts) and Express server.ts       */
+/* -------------------------------------------------------------------------- */
+
+const SERVER_METRIC_WEIGHTS: Record<string, { w: number; core: boolean }> = {
+  orbital_vector: { w: 0.22, core: true },
+  eyes: { w: 0.22, core: true },
+  jawline_ramus: { w: 0.24, core: true },
+  jawline: { w: 0.24, core: true },
+  midface: { w: 0.18, core: true },
+  dermal_matrix: { w: 0.18, core: true },
+  skin: { w: 0.18, core: true },
+  debloat: { w: 0.10, core: false },
+  neck_cervical: { w: 0.08, core: false },
+  posture: { w: 0.08, core: false },
+};
+
+const CHECKLIST_TO_ZONE_KEY: Record<string, string> = {
+  eyes: 'orbital',
+  midface: 'midface_edema',
+  jawChin: 'jawline_ramus',
+  skin: 'skin_dermal',
+  edemaFat: 'midface_edema',
+  symmetry: 'asymmetry',
+};
+
+function srvClamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+function srvRound1(val: number): number {
+  if (!Number.isFinite(val)) return 1.0;
+  return Math.round(val * 10) / 10;
+}
+
+function srvDeriveTier(score: number): string {
+  const s = srvClamp(Number.isFinite(score) ? score : 1.0, 1.0, 10.0);
+  if (s < 3.0) return 'Sub 3';
+  if (s < 4.0) return 'Sub 5';
+  if (s < 4.8) return 'LTN';
+  if (s < 5.5) return 'MTN';
+  if (s < 6.5) return 'HTN';
+  if (s < 8.0) return 'Chad';
+  return 'True Adam';
+}
+
+function srvStrictComposite(items: ReadonlyArray<{ id: string; score: number }>): number {
+  const weighted = items
+    .filter((m) => Number.isFinite(m.score))
+    .map((m) => {
+      const meta = SERVER_METRIC_WEIGHTS[m.id] ?? { w: 0.12, core: true };
+      return { score: srvClamp(m.score, 1.0, 10.0), weight: meta.w, core: meta.core };
+    });
+  if (weighted.length === 0) return 1.0;
+
+  const totalWeight = weighted.reduce((acc, item) => acc + item.weight, 0) || 1;
+  let logSum = 0;
+  let invSum = 0;
+  let coreMin = 10;
+  let weakCoreCount = 0;
+  let bottleneckDrag = 0;
+  let hasCore = false;
+
+  for (const item of weighted) {
+    const w = item.weight / totalWeight;
+    logSum += w * Math.log(item.score);
+    invSum += w / item.score;
+    if (item.core) {
+      hasCore = true;
+      if (item.score < coreMin) coreMin = item.score;
+      if (item.score < 3.5) {
+        weakCoreCount += 1;
+        bottleneckDrag += (3.5 - item.score) * 0.08;
+      }
+    }
+  }
+
+  let score = Math.exp(logSum) * 0.45 + (1 / Math.max(1e-6, invSum)) * 0.55;
+  if (hasCore && coreMin < 3.0) bottleneckDrag += (3.0 - coreMin) * 0.1;
+  if (weakCoreCount >= 2) bottleneckDrag += (weakCoreCount - 1) * 0.06;
+  score -= Math.min(0.45, bottleneckDrag);
+
+  if (hasCore && weakCoreCount >= 2) {
+    score = Math.min(score, coreMin + 0.6);
+  } else if (hasCore && weakCoreCount === 1) {
+    score = Math.min(score, coreMin + 1.1);
+  }
+
+  return srvRound1(srvClamp(score, 1.0, 10.0));
+}
+
+function srvReconcileOverall(
+  rawAi: number,
+  metrics: ReadonlyArray<{ id: string; score: number }>,
+  defectCount = 0,
+): number {
+  const clampedAi = srvClamp(Number.isFinite(rawAi) ? rawAi : 1.0, 1.0, 10.0);
+  if (metrics.length === 0) return srvRound1(clampedAi);
+
+  const strictComposite = srvStrictComposite(metrics);
+  const weakSubCount = metrics.filter((m) => {
+    const meta = SERVER_METRIC_WEIGHTS[m.id] ?? { w: 0.12, core: true };
+    return meta.core && Number.isFinite(m.score) && m.score < 3.8;
+  }).length;
+
+  let capped = Math.min(clampedAi, srvRound1(strictComposite + 0.15));
+  if ((defectCount >= 3 || weakSubCount >= 2) && capped > 4.3) {
+    capped = Math.min(strictComposite, 4.3);
+  }
+  if (weakSubCount >= 2 && defectCount >= 4) {
+    capped = Math.min(capped, strictComposite);
+  }
+  return srvRound1(srvClamp(capped, 1.0, 10.0));
+}
+
+/**
+ * Enforces strict bottleneck cap, defect contradiction guard, potential ceiling,
+ * and unified tier labels directly on the Phase 1 JSON before emitting SSE complete.
+ */
+export function enforceServerPhase1Calibration(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object') return raw;
+  const obj = { ...(raw as Record<string, unknown>) };
+
+  const rawMetrics = Array.isArray(obj.metrics) ? obj.metrics : [];
+  const cleanMetrics: Array<{ id: string; score: number }> = [];
+  const normalizedMetrics = rawMetrics.map((entry) => {
+    if (!entry || typeof entry !== 'object') return entry;
+    const m = { ...(entry as Record<string, unknown>) };
+    const id = typeof m.id === 'string' ? m.id : '';
+    const score = srvRound1(srvClamp(typeof m.score === 'number' ? m.score : 1.0, 1.0, 10.0));
+    if (id) cleanMetrics.push({ id, score });
+    m.score = score;
+    m.status = score >= 6.5 ? 'good' : score >= 4.8 ? 'warning' : 'danger';
+    return m;
+  });
+  obj.metrics = normalizedMetrics;
+
+  const defectKeys = new Set<string>();
+  if (obj.defectChecklist && typeof obj.defectChecklist === 'object') {
+    for (const [k, v] of Object.entries(obj.defectChecklist as Record<string, unknown>)) {
+      if (v && typeof v === 'object') {
+        const sev = (v as { severity?: unknown }).severity;
+        if (sev === 'moderate' || sev === 'severe') {
+          defectKeys.add(CHECKLIST_TO_ZONE_KEY[k] ?? k);
+        }
+      }
+    }
+  }
+  if (Array.isArray(obj.deficiencyZones)) {
+    for (const entry of obj.deficiencyZones) {
+      if (entry && typeof entry === 'object') {
+        const z = entry as { zone?: unknown; priority?: unknown };
+        if (z.priority === 'critical' || z.priority === 'moderate') {
+          const zKey = typeof z.zone === 'string' ? z.zone : '';
+          if (zKey) defectKeys.add(zKey === 'chin_projection' ? 'jawline_ramus' : zKey);
+        }
+      }
+    }
+  }
+
+  const rawScore = typeof obj.currentScore === 'number' ? obj.currentScore : 1.0;
+  const calibratedScore = srvReconcileOverall(rawScore, cleanMetrics, defectKeys.size);
+  obj.currentScore = calibratedScore;
+  obj.currentTier = srvDeriveTier(calibratedScore);
+
+  const debloatMetric = cleanMetrics.find((m) => m.id === 'debloat')?.score;
+  const heavyBloat = debloatMetric !== undefined && debloatMetric < 4.0;
+  const maxDelta = heavyBloat ? 1.0 : 0.8;
+  const rawPot = typeof obj.potentialScore === 'number' && Number.isFinite(obj.potentialScore)
+    ? obj.potentialScore
+    : calibratedScore + (heavyBloat ? 0.8 : 0.5);
+  const potentialScore = srvRound1(srvClamp(rawPot, calibratedScore, Math.min(10.0, calibratedScore + maxDelta)));
+  obj.potentialScore = potentialScore;
+  obj.potentialTier = srvDeriveTier(potentialScore);
+
+  return obj;
+}
+
+/**
+ * Enforces strict bottleneck reconciliation on Compare before/after overall scores
+ * and always recomputes deltaScore = after - before.
+ */
+export function enforceServerCompareCalibration(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object') return raw;
+  const obj = { ...(raw as Record<string, unknown>) };
+
+  const rawDelta = Array.isArray(obj.metricsDelta) ? obj.metricsDelta : [];
+  const beforeMetrics: Array<{ id: string; score: number }> = [];
+  const afterMetrics: Array<{ id: string; score: number }> = [];
+  const normalizedDelta = rawDelta.map((entry) => {
+    if (!entry || typeof entry !== 'object') return entry;
+    const m = { ...(entry as Record<string, unknown>) };
+    const id = typeof m.id === 'string' ? m.id : '';
+    const b = srvRound1(srvClamp(typeof m.beforeScore === 'number' ? m.beforeScore : 1.0, 1.0, 10.0));
+    const a = srvRound1(srvClamp(typeof m.afterScore === 'number' ? m.afterScore : 1.0, 1.0, 10.0));
+    if (id) {
+      beforeMetrics.push({ id, score: b });
+      afterMetrics.push({ id, score: a });
+    }
+    m.beforeScore = b;
+    m.afterScore = a;
+    m.delta = srvRound1(a - b);
+    return m;
+  });
+  obj.metricsDelta = normalizedDelta;
+
+  const rawBefore = typeof obj.overallScoreBefore === 'number' ? obj.overallScoreBefore : 1.0;
+  const rawAfter = typeof obj.overallScoreAfter === 'number' ? obj.overallScoreAfter : 1.0;
+  const beforeScore = srvReconcileOverall(rawBefore, beforeMetrics);
+  const afterScore = srvReconcileOverall(rawAfter, afterMetrics);
+  obj.overallScoreBefore = beforeScore;
+  obj.overallScoreAfter = afterScore;
+  obj.deltaScore = srvRound1(afterScore - beforeScore);
+
+  return obj;
+}
+

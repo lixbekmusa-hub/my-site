@@ -773,13 +773,13 @@ export function analyzeSkinAndOrbitalBuffer(
   const skinTextureNoise = round(clamp(((avgNoise - 4.5) / 28) * 55 + (avgSpotPct / 24) * 30 + (avgLumaStd / 32) * 15, 0, 100), 1);
   const unevennessPenalty = clamp((toneSpreadNorm - 4) / 20, 0, 1) * 1.4;
 
-  // Strict DERMAL score (1.0..9.2)
+  // Strict DERMAL score (1.0..8.8): realistic clean smartphone skin ~6.4, average ~5.0, acne/spots <3.2
   const rawDermal =
-    8.2
-    - (skinTextureNoise / 100) * 4.4
-    - (skinRednessIndex / 100) * 2.4
-    - unevennessPenalty;
-  const dermalPixelScore = round(clamp(rawDermal, 1.0, 9.2), 1);
+    7.6
+    - (skinTextureNoise / 100) * 5.2
+    - (skinRednessIndex / 100) * 3.0
+    - unevennessPenalty * 1.25;
+  const dermalPixelScore = round(clamp(rawDermal, 1.0, 8.8), 1);
 
   const dermalIssues: string[] = [];
   if (skinTextureNoise >= 52) dermalIssues.push('неровная текстура/высыпания');
@@ -832,9 +832,9 @@ export function analyzeSkinAndOrbitalBuffer(
   const openRatio = ((eyeHIsoL / eyeSpanIsoL) + (eyeHIsoR / eyeSpanIsoR)) * 0.5;
   const scleralShowPct = round(clamp(((openRatio - 0.31) / 0.18) * 100, 0, 100), 1);
 
-  const orbitalDropPenalty = clamp((underEyeDropPct - 4) / 28, 0, 1.35) * 3.8;
-  const scleralPenalty = clamp((scleralShowPct - 18) / 82, 0, 1) * 1.9;
-  const orbitalPixelScore = round(clamp(8.0 - orbitalDropPenalty - scleralPenalty, 1.0, 9.2), 1);
+  const orbitalDropPenalty = clamp((underEyeDropPct - 4) / 26, 0, 1.5) * 4.2;
+  const scleralPenalty = clamp((scleralShowPct - 14) / 76, 0, 1.2) * 2.4;
+  const orbitalPixelScore = round(clamp(7.4 - orbitalDropPenalty - scleralPenalty, 1.0, 8.8), 1);
 
   const orbitalIssues: string[] = [];
   if (underEyeDropPct >= 22) orbitalIssues.push(`тёмные круги/провалы (-${underEyeDropPct}%)`);

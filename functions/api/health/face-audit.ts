@@ -13,6 +13,8 @@ import {
   PHASE2_SCHEMA,
   PHASE2_SYSTEM_INSTRUCTION,
   extractGeminiError,
+  enforceServerCompareCalibration,
+  enforceServerPhase1Calibration,
   repairAndParseJson,
 } from './auditSchemas.ts';
 
@@ -130,6 +132,25 @@ function formatSse(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
+const STRIPPED_BIO_KEYS = new Set([
+  'dermalPixelScore',
+  'orbitalPixelScore',
+  'lightingScore',
+  'contrastScore',
+  'dermalIssuesRu',
+  'orbitalIssuesRu',
+]);
+
+function sanitizeBioForAi(bio: unknown): Record<string, unknown> | undefined {
+  if (!bio || typeof bio !== 'object') return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(bio as Record<string, unknown>)) {
+    if (STRIPPED_BIO_KEYS.has(k)) continue;
+    out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function buildPhasePrompt(
   body: AuditBody,
   phase: 1 | 2,
@@ -147,15 +168,15 @@ function buildPhasePrompt(
 
   const bioByAngle: Record<string, unknown> = {};
   for (const img of images) {
-    if (img.biometrics3D) {
-      bioByAngle[img.label] = img.biometrics3D;
-    }
+    const clean = sanitizeBioForAi(img.biometrics3D);
+    if (clean) bioByAngle[img.label] = clean;
   }
   const hasPerAngleBio = Object.keys(bioByAngle).length > 0;
+  const fallbackBio = sanitizeBioForAi(body.biometrics3D);
   const bio3dText = hasPerAngleBio
-    ? `Точные 3D-измерения MediaPipe (478 точек) по ракурсам: ${JSON.stringify(bioByAngle)}`
-    : body.biometrics3D && typeof body.biometrics3D === 'object'
-      ? `Точные 3D-измерения MediaPipe (478 точек): ${JSON.stringify(body.biometrics3D)}`
+    ? `СЫРЫЕ НЕКАЛИБРОВАННЫЕ ДАННЫЕ ДАТЧИКА (только справочно! ИГНОРИРОВАТЬ при визуальной оценке кожи/глаз/типажа — доверять ТОЛЬКО пикселям фотографий): ${JSON.stringify(bioByAngle)}`
+    : fallbackBio
+      ? `СЫРЫЕ НЕКАЛИБРОВАННЫЕ ДАННЫЕ ДАТЧИКА (только справочно! ИГНОРИРОВАТЬ при визуальной оценке кожи/глаз/типажа — доверять ТОЛЬКО пикселям фотографий): ${JSON.stringify(fallbackBio)}`
       : '';
 
   const coverageText = missingAngles.length > 0
@@ -202,23 +223,27 @@ function buildComparePrompt(
 
   const beforeBioByAngle: Record<string, unknown> = {};
   for (const item of beforeItems) {
-    if (item.biometrics3D) beforeBioByAngle[item.label] = item.biometrics3D;
+    const clean = sanitizeBioForAi(item.biometrics3D);
+    if (clean) beforeBioByAngle[item.label] = clean;
   }
   const afterBioByAngle: Record<string, unknown> = {};
   for (const item of afterItems) {
-    if (item.biometrics3D) afterBioByAngle[item.label] = item.biometrics3D;
+    const clean = sanitizeBioForAi(item.biometrics3D);
+    if (clean) afterBioByAngle[item.label] = clean;
   }
 
+  const fallbackBeforeBio = sanitizeBioForAi(body.beforeBiometrics3D);
+  const fallbackAfterBio = sanitizeBioForAi(body.afterBiometrics3D);
   const beforeBio = Object.keys(beforeBioByAngle).length > 0
-    ? `3D-данные ДЕНЬ ДО: ${JSON.stringify(beforeBioByAngle)}`
-    : body.beforeBiometrics3D && typeof body.beforeBiometrics3D === 'object'
-      ? `3D-данные ДЕНЬ ДО: ${JSON.stringify(body.beforeBiometrics3D)}`
-      : '3D-данные ДЕНЬ ДО: отсутствуют.';
+    ? `СЫРЫЕ НЕКАЛИБРОВАННЫЕ ДАННЫЕ ДАТЧИКА ДЕНЬ ДО (только справочно! Доверять ТОЛЬКО пикселям фото): ${JSON.stringify(beforeBioByAngle)}`
+    : fallbackBeforeBio
+      ? `СЫРЫЕ НЕКАЛИБРОВАННЫЕ ДАННЫЕ ДАТЧИКА ДЕНЬ ДО (только справочно! Доверять ТОЛЬКО пикселям фото): ${JSON.stringify(fallbackBeforeBio)}`
+      : 'Данные датчика ДЕНЬ ДО: отсутствуют.';
   const afterBio = Object.keys(afterBioByAngle).length > 0
-    ? `3D-данные ДЕНЬ ПОСЛЕ: ${JSON.stringify(afterBioByAngle)}`
-    : body.afterBiometrics3D && typeof body.afterBiometrics3D === 'object'
-      ? `3D-данные ДЕНЬ ПОСЛЕ: ${JSON.stringify(body.afterBiometrics3D)}`
-      : '3D-данные ДЕНЬ ПОСЛЕ: отсутствуют.';
+    ? `СЫРЫЕ НЕКАЛИБРОВАННЫЕ ДАННЫЕ ДАТЧИКА ДЕНЬ ПОСЛЕ (только справочно! Доверять ТОЛЬКО пикселям фото): ${JSON.stringify(afterBioByAngle)}`
+    : fallbackAfterBio
+      ? `СЫРЫЕ НЕКАЛИБРОВАННЫЕ ДАННЫЕ ДАТЧИКА ДЕНЬ ПОСЛЕ (только справочно! Доверять ТОЛЬКО пикселям фото): ${JSON.stringify(fallbackAfterBio)}`
+      : 'Данные датчика ДЕНЬ ПОСЛЕ: отсутствуют.';
 
   const beforeSet = new Set(beforeItems.map((i) => i.angle));
   const afterSet = new Set(afterItems.map((i) => i.angle));
@@ -532,9 +557,16 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           return;
         }
 
+        let calibratedData: unknown = parsed.value;
+        if (isCompare) {
+          calibratedData = enforceServerCompareCalibration(parsed.value);
+        } else if (phase === 1) {
+          calibratedData = enforceServerPhase1Calibration(parsed.value);
+        }
+
         safeEnqueue(formatSse('complete', {
           phase,
-          data: parsed.value,
+          data: calibratedData,
           repaired: parsed.repaired,
           model: DEEP_AUDIT_MODEL,
           durationMs: Date.now() - startedAt,
