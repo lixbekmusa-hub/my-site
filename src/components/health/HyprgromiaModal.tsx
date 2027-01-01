@@ -402,7 +402,7 @@ function drawHyprgromiaOverlay(params: {
       : 'Кантус недействителен: прищур/наклон',
     faceLeftX - outerPad * 0.55,
     eyeRowY - 26,
-    m.canthalValid ? '#38BDF8' : '#FB7185',
+    m.canthalValid ? '#38BDF8' : '#FBBF24',
     'right',
     viewW,
     viewH,
@@ -1335,28 +1335,50 @@ export function HyprgromiaModal({
             },
             {
               label: 'Наклон глаз',
-              value: m ? (m.canthalValid ? `${m.canthalTiltDeg > 0 ? '+' : ''}${m.canthalTiltDeg.toFixed(1)}°` : 'Блок') : '—',
-              hint: m ? (m.canthalValid ? `Орбиты ${m.orbitalScore.toFixed(1)}/10` : 'Прищур/наклон') : 'Угол кантуса',
-              tone: m && !m.canthalValid ? 'text-rose-400' : m && m.orbitalScore < 3.5 ? 'text-rose-300' : m && m.canthalTiltDeg >= 2.5 ? 'text-sky-300' : 'text-slate-100',
+              value: m ? (m.canthalValid ? `${m.canthalTiltDeg > 0 ? '+' : ''}${m.canthalTiltDeg.toFixed(1)}°` : 'Пауза') : '—',
+              hint: m
+                ? (!m.canthalValid
+                  ? 'Выпрямите голову / не щурьтесь'
+                  : m.orbitalScore !== null
+                    ? `Орбиты ${m.orbitalScore.toFixed(1)}/10`
+                    : 'Угол кантуса')
+                : 'Угол кантуса',
+              tone: m && !m.canthalValid
+                ? 'text-amber-300'
+                : m && m.orbitalScore !== null && m.orbitalScore < 3.6
+                  ? 'text-rose-300'
+                  : m && m.canthalTiltDeg >= 2.5
+                    ? 'text-sky-300'
+                    : 'text-slate-100',
             },
             {
               label: 'Линия челюсти',
               value: m ? `${m.jawlineScore.toFixed(1)} / 10` : '—',
               hint: m ? (m.gonialAngleDeg !== null ? `Угол ~${m.gonialAngleDeg.toFixed(0)}°` : 'Без профиля') : 'Контур Go–Me',
-              tone: m && m.jawlineScore < 3.5 ? 'text-rose-400' : m && m.jawlineScore >= 6.5 ? 'text-emerald-300' : 'text-slate-100',
+              tone: m && m.jawlineScore < 3.6 ? 'text-rose-400' : m && m.jawlineScore >= 6.5 ? 'text-emerald-300' : 'text-slate-100',
             },
             {
               label: 'Трети лица',
               value: m ? `${m.thirdsUpperPct}/${m.thirdsMiddlePct}/${m.thirdsLowerPct}%` : '—',
-              hint: m ? (m.thirdsMiddlePct > 38 ? 'Длинная ср. треть' : `Баланс ${m.thirdsBalancePct}%`) : 'Идеал ~33/33/33',
-              tone: m && m.thirdsMiddlePct > 38 ? 'text-rose-400' : m && m.thirdsBalancePct >= 86 ? 'text-emerald-300' : 'text-slate-100',
+              hint: m
+                ? (m.lowerToMiddleRatio < 0.82
+                  ? `Длинная ср. (${m.lowerToMiddleRatio.toFixed(2)})`
+                  : m.lowerToMiddleRatio > 1.24
+                    ? `Длинная нижн. (${m.lowerToMiddleRatio.toFixed(2)})`
+                    : `Низ/ср ${m.lowerToMiddleRatio.toFixed(2)} · ${m.thirdsBalancePct}%`)
+                : 'Норма низ/ср ~1.0–1.1',
+              tone: m && (m.lowerToMiddleRatio < 0.82 || m.lowerToMiddleRatio > 1.24)
+                ? 'text-rose-400'
+                : m && m.thirdsBalancePct >= 86
+                  ? 'text-emerald-300'
+                  : 'text-slate-100',
             },
             {
               label: 'Кожа / тонус',
               value: m ? (m.dermalScore !== null ? `${m.dermalScore.toFixed(1)} / 10` : '—') : '—',
               hint: m ? (m.dermalIssuesRu || `Тонус ${m.freshnessScore}%`) : 'Пиксель-анализ',
               tone: m && m.dermalScore !== null
-                ? (m.dermalScore < 3.5 ? 'text-rose-400' : m.dermalScore >= 6.5 ? 'text-emerald-300' : 'text-amber-200')
+                ? (m.dermalScore < 3.6 ? 'text-rose-400' : m.dermalScore >= 6.5 ? 'text-emerald-300' : 'text-amber-200')
                 : 'text-slate-400',
             },
           ].map((metric) => (
@@ -1514,7 +1536,7 @@ export function HyprgromiaModal({
                   </div>
                   <div>
                     <span className="text-slate-400 block">Наклон глаз</span>
-                    <strong className={snapshot.result.metrics.canthalValid ? 'text-slate-100' : 'text-rose-400'}>
+                    <strong className={snapshot.result.metrics.canthalValid ? 'text-slate-100' : 'text-amber-300'}>
                       {snapshot.result.metrics.canthalValid
                         ? `${snapshot.result.metrics.canthalTiltDeg > 0 ? '+' : ''}${snapshot.result.metrics.canthalTiltDeg.toFixed(1)}°`
                         : 'Недействителен'}

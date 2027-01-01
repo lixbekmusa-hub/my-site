@@ -1,6 +1,7 @@
 import type { FaceAngle } from '../components/health/healthPhotoDb';
 import { formatBiometrics3DSummary, type Biometrics3D } from './faceBiometrics3D';
 import {
+  buildCalibrated3DSummary,
   capStrictConfidence,
   deriveStrictTier,
   enforceStrictPotential,
@@ -504,6 +505,11 @@ export async function runPhase1Audit(input: {
   signal?: AbortSignal;
   onProgress?: (ev: SseProgressEvent) => void;
 }): Promise<{ record: FaceAuditRecord; durationMs: number; bytes: number; approxTokens: number }> {
+  const frontBio =
+    input.images?.find((i) => i.angle === 'front' && i.biometrics3D)?.biometrics3D
+    ?? input.biometrics3D;
+  const calibrated3D = frontBio ? buildCalibrated3DSummary(frontBio) : undefined;
+
   const result = await streamAuditPhase<Phase1RawPayload>(
     1,
     {
@@ -513,6 +519,7 @@ export async function runPhase1Audit(input: {
       profileImageBase64: input.profileImageBase64,
       profileMimeType: input.profileMimeType,
       biometrics3D: input.biometrics3D,
+      calibrated3D,
       angle: input.angle,
       strictness: input.strictness,
       saltyNight: input.saltyNight,
@@ -991,6 +998,15 @@ export async function runFaceCompareAudit(input: {
   signal?: AbortSignal;
   onProgress?: (ev: SseProgressEvent) => void;
 }): Promise<{ record: FaceCompareRecord; durationMs: number; bytes: number; approxTokens: number }> {
+  const beforeFrontBio =
+    input.beforeImages?.find((i) => i.angle === 'front' && i.biometrics3D)?.biometrics3D
+    ?? input.beforeBiometrics3D;
+  const afterFrontBio =
+    input.afterImages?.find((i) => i.angle === 'front' && i.biometrics3D)?.biometrics3D
+    ?? input.afterBiometrics3D;
+  const beforeCalibrated3D = beforeFrontBio ? buildCalibrated3DSummary(beforeFrontBio) : undefined;
+  const afterCalibrated3D = afterFrontBio ? buildCalibrated3DSummary(afterFrontBio) : undefined;
+
   const result = await streamAuditPhase<CompareRawPayload>(
     1,
     {
@@ -1008,6 +1024,8 @@ export async function runFaceCompareAudit(input: {
       afterMimeType: input.afterMimeType,
       beforeBiometrics3D: input.beforeBiometrics3D,
       afterBiometrics3D: input.afterBiometrics3D,
+      beforeCalibrated3D,
+      afterCalibrated3D,
       goalContext: input.goalContext,
     },
     { signal: input.signal, onProgress: input.onProgress },

@@ -42,9 +42,11 @@ export interface BlendshapesTension {
 }
 
 export interface FacialThirdsRatio {
-  upperPct: number; // Tr-G
+  upperPct: number; // Tr-G (estimated; MediaPipe point 10 sits below hairline)
   middlePct: number; // G-Sn
   lowerPct: number; // Sn-Me
+  /** Anatomical ratio lower/middle (ideal ~1.00–1.10; immune to point 10 hairline error) */
+  lowerToMiddleRatio?: number;
   label: string; // e.g. "32% : 34% : 34%"
 }
 
@@ -209,6 +211,10 @@ export class LandmarksOneEuroFilter {
 export interface PixelSkinAndOrbitalMetrics {
   dermalPixelScore: number; // 1.0..10.0
   orbitalPixelScore: number; // 1.0..10.0
+  /** 0..1 confidence of pixel dermal estimate (drops on dark/noisy/compressed webcams) */
+  dermalReliability: number;
+  /** 0..1 confidence of pixel orbital estimate (drops under overhead shadows or dark frames) */
+  orbitalReliability: number;
   skinRednessIndex: number; // 0..100 (higher = more redness/inflammation/uneven tone)
   skinTextureNoise: number; // 0..100 (higher = more blemishes/spots/grain/roughness)
   underEyeDropPct: number; // % luma drop under-eye vs mid-cheek (higher = darker bags/hollows)
@@ -254,6 +260,8 @@ export interface Biometrics3D {
   /** Optional real canvas pixel metrics for skin & under-eye analysis */
   dermalPixelScore?: number;
   orbitalPixelScore?: number;
+  dermalReliability?: number;
+  orbitalReliability?: number;
   skinRednessIndex?: number;
   skinTextureNoise?: number;
   underEyeDropPct?: number;
@@ -768,29 +776,46 @@ export function analyzeSkinAndOrbitalBuffer(
     (skinPatches.reduce((a, p) => a + Math.abs(p.lumaMean - meanLumaAll), 0) / skinPatches.length)
     * clamp(128 / meanLumaAll, 0.55, 2.2);
 
-  // Normalize harshness indices (0..100, higher = worse skin quality)
-  const skinRednessIndex = round(clamp(((avgRed - 9) / 38) * 100, 0, 100), 1);
-  const skinTextureNoise = round(clamp(((avgNoise - 4.5) / 28) * 55 + (avgSpotPct / 24) * 30 + (avgLumaStd / 32) * 15, 0, 100), 1);
-  const unevennessPenalty = clamp((toneSpreadNorm - 4) / 20, 0, 1) * 1.4;
+  // Relative baseline noise floor (smoothest skin patch suppresses ISO grain & JPEG ringing)
+  const noiseFloor = Math.min(...skinPatches.map((p) => p.highFreqNoiseNorm));
+  const excessNoise = Math.max(0, avgNoise - Math.min(noiseFloor * 0.65, 9));
 
-  // Strict DERMAL score (1.0..8.8): realistic clean smartphone skin ~6.4, average ~5.0, acne/spots <3.2
+  // Normalize harshness indices (0..100, higher = worse skin quality)
+  // Relative comparisons keep normal smartphone skin from being crushed by JPEG noise
+  const skinRednessIndex = round(clamp(((avgRed - 11) / 38) * 100, 0, 100), 1);
+  const skinTextureNoise = round(
+    clamp(((excessNoise - 4.0) / 30) * 52 + (Math.max(0, avgSpotPct - 4) / 26) * 32 + (Math.max(0, avgLumaStd - 8) / 32) * 16, 0, 100),
+    1,
+  );
+  const unevennessPenalty = clamp((toneSpreadNorm - 6) / 22, 0, 1) * 1.1;
+
+  // Sensor reliability: drops cleanly on dark rooms or high ISO noise floors instead of faking a 2.0 score
+  const exposureRel = wb.meanLuma >= 95
+    ? 1.0
+    : clamp((wb.meanLuma - 32) / 63, 0.25, 0.95);
+  const grainRel = noiseFloor <= 10
+    ? 1.0
+    : clamp(1 - (noiseFloor - 10) / 26, 0.3, 0.95);
+  const dermalReliability = round(clamp(exposureRel * 0.65 + grainRel * 0.35, 0.25, 1.0), 2);
+
+  // Calibrated DERMAL score (1.0..8.8): clean normal smartphone skin ~5.2–6.4, mild texture ~4.3–4.9, acne/spots <3.5
   const rawDermal =
-    7.6
-    - (skinTextureNoise / 100) * 5.2
-    - (skinRednessIndex / 100) * 3.0
-    - unevennessPenalty * 1.25;
+    7.8
+    - (skinTextureNoise / 100) * 4.9
+    - (skinRednessIndex / 100) * 2.8
+    - unevennessPenalty * 1.0;
   const dermalPixelScore = round(clamp(rawDermal, 1.0, 8.8), 1);
 
   const dermalIssues: string[] = [];
-  if (skinTextureNoise >= 52) dermalIssues.push('неровная текстура/высыпания');
-  else if (skinTextureNoise >= 32) dermalIssues.push('умеренный шум/поры');
-  if (skinRednessIndex >= 50) dermalIssues.push('выраженная краснота');
-  else if (skinRednessIndex >= 30) dermalIssues.push('пятна/покраснение');
-  if (unevennessPenalty >= 0.6) dermalIssues.push('неоднородный тон');
-  if (wb.meanLuma < 65) dermalIssues.push('тёмный кадр (снижена точность)');
+  if (dermalReliability < 0.55) dermalIssues.push('слабый свет/шум (точность снижена)');
+  if (skinTextureNoise >= 56) dermalIssues.push('неровная текстура/высыпания');
+  else if (skinTextureNoise >= 36 && dermalReliability >= 0.5) dermalIssues.push('умеренные поры/текстура');
+  if (skinRednessIndex >= 52) dermalIssues.push('выраженная краснота');
+  else if (skinRednessIndex >= 34 && dermalReliability >= 0.5) dermalIssues.push('пятна/покраснение');
+  if (unevennessPenalty >= 0.55) dermalIssues.push('неоднородный тон');
   const dermalIssuesRu = dermalIssues.length > 0 ? dermalIssues.join(', ') : 'ровный тон';
 
-  // 2. Under-eye vs mid-cheek luminance drop (guarded against dark rooms)
+  // 2. Under-eye vs mid-cheek luminance drop (compensated for overhead ceiling light & dim rooms)
   const eyeSpanPxL = Math.max(4, Math.hypot(enL.x - exL.x, enL.y - exL.y));
   const eyeSpanPxR = Math.max(4, Math.hypot(exR.x - enR.x, exR.y - enR.y));
   const underL = samplePatchStats(data, width, height, eyeBotL.x, eyeBotL.y + eyeSpanPxL * 0.28, eyeSpanPxL * 0.34, eyeSpanPxL * 0.16, wb);
@@ -809,11 +834,19 @@ export function analyzeSkinAndOrbitalBuffer(
     : cheekBaseLuma;
 
   const rawDropPct = clamp(((cheekBaseLuma - underLuma) / cheekBaseLuma) * 100, 0, 65);
-  // Attenuate false dark-circle spikes when the room/frame is heavily underexposed
-  const shadowReliability = cheekBaseLuma < 50 || wb.meanLuma < 65
-    ? clamp((Math.min(cheekBaseLuma, wb.meanLuma) - 20) / 45, 0.35, 0.9)
+  // Detect harsh overhead lamp when forehead is significantly brighter than mid-cheek
+  const overheadGradient = forehead.valid
+    ? clamp((forehead.lumaMean - cheekBaseLuma) / Math.max(30, forehead.lumaMean), 0, 0.45)
+    : 0;
+  const overheadBiasPct = overheadGradient > 0.1 ? (overheadGradient - 0.1) * 32 : 0;
+  const adjustedDropPct = Math.max(0, rawDropPct - overheadBiasPct);
+
+  const shadowReliability = cheekBaseLuma < 60 || wb.meanLuma < 75
+    ? clamp((Math.min(cheekBaseLuma, wb.meanLuma) - 24) / 51, 0.3, 0.92)
     : 1.0;
-  const underEyeDropPct = round(rawDropPct * shadowReliability, 1);
+  const overheadRel = overheadGradient > 0.2 ? clamp(1 - (overheadGradient - 0.2) * 1.8, 0.45, 0.9) : 1.0;
+  const orbitalReliability = round(clamp(shadowReliability * overheadRel, 0.25, 1.0), 2);
+  const underEyeDropPct = round(adjustedDropPct, 1);
 
   // Scleral show / eye openness proxy in isotropic coordinates
   const iExL = isoPt(LM.EX_L);
@@ -830,22 +863,25 @@ export function analyzeSkinAndOrbitalBuffer(
   const eyeHIsoL = Math.hypot(iTopL.x - iBotL.x, iTopL.y - iBotL.y);
   const eyeHIsoR = Math.hypot(iTopR.x - iBotR.x, iTopR.y - iBotR.y);
   const openRatio = ((eyeHIsoL / eyeSpanIsoL) + (eyeHIsoR / eyeSpanIsoR)) * 0.5;
-  const scleralShowPct = round(clamp(((openRatio - 0.31) / 0.18) * 100, 0, 100), 1);
+  const scleralShowPct = round(clamp(((openRatio - 0.32) / 0.19) * 100, 0, 100), 1);
 
-  const orbitalDropPenalty = clamp((underEyeDropPct - 4) / 26, 0, 1.5) * 4.2;
-  const scleralPenalty = clamp((scleralShowPct - 14) / 76, 0, 1.2) * 2.4;
-  const orbitalPixelScore = round(clamp(7.4 - orbitalDropPenalty - scleralPenalty, 1.0, 8.8), 1);
+  // Calibrated ORBITAL pixel score: neutral slight shadow (~8-12%) lands around ~5.2–5.8
+  const orbitalDropPenalty = clamp((underEyeDropPct - 6) / 28, 0, 1.5) * 3.8;
+  const scleralPenalty = clamp((scleralShowPct - 18) / 76, 0, 1.2) * 2.2;
+  const orbitalPixelScore = round(clamp(7.6 - orbitalDropPenalty - scleralPenalty, 1.0, 8.8), 1);
 
   const orbitalIssues: string[] = [];
-  if (underEyeDropPct >= 22) orbitalIssues.push(`тёмные круги/провалы (-${underEyeDropPct}%)`);
-  else if (underEyeDropPct >= 12) orbitalIssues.push(`умеренная тень под глазами (-${underEyeDropPct}%)`);
-  if (shadowReliability < 0.9) orbitalIssues.push('слабый свет (тени от экспозиции)');
-  if (scleralShowPct >= 45) orbitalIssues.push('открытая склера');
+  if (orbitalReliability < 0.55) orbitalIssues.push('тень от света (точность снижена)');
+  if (underEyeDropPct >= 24) orbitalIssues.push(`тёмные круги/провалы (-${underEyeDropPct}%)`);
+  else if (underEyeDropPct >= 14 && orbitalReliability >= 0.5) orbitalIssues.push(`умеренная тень под глазами (-${underEyeDropPct}%)`);
+  if (scleralShowPct >= 48) orbitalIssues.push('открытая склера');
   const orbitalIssuesRu = orbitalIssues.length > 0 ? orbitalIssues.join(', ') : 'плотный контур век';
 
   return {
     dermalPixelScore,
     orbitalPixelScore,
+    dermalReliability,
+    orbitalReliability,
     skinRednessIndex,
     skinTextureNoise,
     underEyeDropPct,
@@ -1027,6 +1063,7 @@ export function computeBiometrics3D(
   const upperPct = Math.round((upper / totalH) * 100);
   const middlePct = Math.round((middle / totalH) * 100);
   const lowerPct = Math.max(0, 100 - upperPct - middlePct);
+  const lowerToMiddleRatio = round(clamp(lower / middle, 0.5, 1.8), 2);
 
   // Trig pose-corrected fWHR in roll-leveled isotropic space:
   // bizygomatic horizontal span / cos(yaw) divided by brow-ridge->upper-lip vertical span / cos(pitch)
@@ -1060,9 +1097,13 @@ export function computeBiometrics3D(
       : `Кантус недействителен: наклон/поворот (pitch ${pose.pitchDeg}°, yaw ${pose.yawDeg}°)`;
 
   // Jaw to zygoma ratio (Go-Go / Zy-Zy) & cheek width ratio (de-bloat tracker) in isotropic 3D
+  // Bounded wide-angle selfie perspective compensation: close lenses foreshorten the lower jaw slightly more
   const zyWidth3D = Math.max(1e-4, dist3(zyL, zyR));
   const goWidth = dist3(goL, goR);
-  const jawToZygomaRatio = round(clamp(goWidth / zyWidth3D, 0.55, 1.15), 3);
+  const ipdExcess = Math.max(0, ipdToZyRatio - 0.46);
+  const scaleExcess = Math.max(0, faceScale - 0.46);
+  const jawPerspectiveGain = clamp(1 + Math.max(ipdExcess * 0.22, scaleExcess * 0.16), 1.0, 1.06);
+  const jawToZygomaRatio = round(clamp((goWidth / zyWidth3D) * jawPerspectiveGain, 0.55, 1.15), 3);
   const cheekWidth = dist3(bucL, bucR);
   const cheekWidthRatio = round(clamp(cheekWidth / zyWidth3D, 0.45, 0.98), 3);
 
@@ -1147,6 +1188,7 @@ export function computeBiometrics3D(
       upperPct,
       middlePct,
       lowerPct,
+      lowerToMiddleRatio,
       label: `${upperPct}% : ${middlePct}% : ${lowerPct}%`,
     },
     trichionEstimated: true,

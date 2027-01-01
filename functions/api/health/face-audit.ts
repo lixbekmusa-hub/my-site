@@ -73,6 +73,9 @@ interface AuditBody {
   saltyNight?: unknown;
   preflight?: unknown;
   biometrics3D?: unknown;
+  calibrated3D?: unknown;
+  beforeCalibrated3D?: unknown;
+  afterCalibrated3D?: unknown;
   phase1Context?: unknown;
 }
 
@@ -173,11 +176,15 @@ function buildPhasePrompt(
   }
   const hasPerAngleBio = Object.keys(bioByAngle).length > 0;
   const fallbackBio = sanitizeBioForAi(body.biometrics3D);
+  const calText = body.calibrated3D && typeof body.calibrated3D === 'object'
+    ? `ОТКАЛИБРОВАННЫЕ 3D-МЕТРИКИ (единая шкала с Hyprgromia; на осях с confidence ≥70% держись в пределах ±0.4–0.6, оси unreliable/низкий confidence перепроверяй глазами по фото): ${JSON.stringify(body.calibrated3D)}`
+    : '';
   const bio3dText = hasPerAngleBio
-    ? `СЫРЫЕ НЕКАЛИБРОВАННЫЕ ДАННЫЕ ДАТЧИКА (только справочно! ИГНОРИРОВАТЬ при визуальной оценке кожи/глаз/типажа — доверять ТОЛЬКО пикселям фотографий): ${JSON.stringify(bioByAngle)}`
+    ? `Сырые геометрические углы/отношения по ракурсам (только справочно): ${JSON.stringify(bioByAngle)}`
     : fallbackBio
-      ? `СЫРЫЕ НЕКАЛИБРОВАННЫЕ ДАННЫЕ ДАТЧИКА (только справочно! ИГНОРИРОВАТЬ при визуальной оценке кожи/глаз/типажа — доверять ТОЛЬКО пикселям фотографий): ${JSON.stringify(fallbackBio)}`
+      ? `Сырые геометрические углы/отношения (только справочно): ${JSON.stringify(fallbackBio)}`
       : '';
+  const combined3dText = [calText, bio3dText].filter(Boolean).join('\n');
 
   const coverageText = missingAngles.length > 0
     ? `Внимание: отсутствуют ракурсы: ${missingAngles.map((a) => ANGLE_RU[a]).join(', ')} — учти это в confidence и focalLengthWarning.`
@@ -192,7 +199,7 @@ function buildPhasePrompt(
       coverageText,
       modeText,
       saltContext,
-      bio3dText,
+      combined3dText,
       preflightText,
       'Выполни Фазу 1: строгую биометрическую оценку по 6 шкалам, антропометрическим маркерам и deficiencyZones с опорой на все переданные ракурсы.',
     ].filter(Boolean).join('\n');
@@ -206,7 +213,7 @@ function buildPhasePrompt(
     coverageText,
     modeText,
     saltContext,
-    bio3dText,
+    combined3dText,
     p1Text,
     'Выполни Фазу 2: глубокий физиологический разбор по 4 системам, 4 протокола коррекции со сроками и groomingAdvice с учётом всех 3 ракурсов.',
   ].filter(Boolean).join('\n');
@@ -234,16 +241,28 @@ function buildComparePrompt(
 
   const fallbackBeforeBio = sanitizeBioForAi(body.beforeBiometrics3D);
   const fallbackAfterBio = sanitizeBioForAi(body.afterBiometrics3D);
-  const beforeBio = Object.keys(beforeBioByAngle).length > 0
-    ? `СЫРЫЕ НЕКАЛИБРОВАННЫЕ ДАННЫЕ ДАТЧИКА ДЕНЬ ДО (только справочно! Доверять ТОЛЬКО пикселям фото): ${JSON.stringify(beforeBioByAngle)}`
-    : fallbackBeforeBio
-      ? `СЫРЫЕ НЕКАЛИБРОВАННЫЕ ДАННЫЕ ДАТЧИКА ДЕНЬ ДО (только справочно! Доверять ТОЛЬКО пикселям фото): ${JSON.stringify(fallbackBeforeBio)}`
-      : 'Данные датчика ДЕНЬ ДО: отсутствуют.';
-  const afterBio = Object.keys(afterBioByAngle).length > 0
-    ? `СЫРЫЕ НЕКАЛИБРОВАННЫЕ ДАННЫЕ ДАТЧИКА ДЕНЬ ПОСЛЕ (только справочно! Доверять ТОЛЬКО пикселям фото): ${JSON.stringify(afterBioByAngle)}`
-    : fallbackAfterBio
-      ? `СЫРЫЕ НЕКАЛИБРОВАННЫЕ ДАННЫЕ ДАТЧИКА ДЕНЬ ПОСЛЕ (только справочно! Доверять ТОЛЬКО пикселям фото): ${JSON.stringify(fallbackAfterBio)}`
-      : 'Данные датчика ДЕНЬ ПОСЛЕ: отсутствуют.';
+  const beforeCal = body.beforeCalibrated3D && typeof body.beforeCalibrated3D === 'object'
+    ? `ОТКАЛИБРОВАННЫЕ 3D-МЕТРИКИ ДО: ${JSON.stringify(body.beforeCalibrated3D)}`
+    : '';
+  const afterCal = body.afterCalibrated3D && typeof body.afterCalibrated3D === 'object'
+    ? `ОТКАЛИБРОВАННЫЕ 3D-МЕТРИКИ ПОСЛЕ: ${JSON.stringify(body.afterCalibrated3D)}`
+    : '';
+  const beforeBio = [
+    beforeCal,
+    Object.keys(beforeBioByAngle).length > 0
+      ? `Сырые углы/отношения ДО (справочно): ${JSON.stringify(beforeBioByAngle)}`
+      : fallbackBeforeBio
+        ? `Сырые углы/отношения ДО (справочно): ${JSON.stringify(fallbackBeforeBio)}`
+        : 'Данные датчика ДЕНЬ ДО: отсутствуют.',
+  ].filter(Boolean).join('\n');
+  const afterBio = [
+    afterCal,
+    Object.keys(afterBioByAngle).length > 0
+      ? `Сырые углы/отношения ПОСЛЕ (справочно): ${JSON.stringify(afterBioByAngle)}`
+      : fallbackAfterBio
+        ? `Сырые углы/отношения ПОСЛЕ (справочно): ${JSON.stringify(fallbackAfterBio)}`
+        : 'Данные датчика ДЕНЬ ПОСЛЕ: отсутствуют.',
+  ].filter(Boolean).join('\n');
 
   const beforeSet = new Set(beforeItems.map((i) => i.angle));
   const afterSet = new Set(afterItems.map((i) => i.angle));

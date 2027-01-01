@@ -8,7 +8,8 @@
 import type { CSSProperties } from 'react';
 import { LM, type Biometrics3D, type Point3D } from './faceBiometrics3D';
 import {
-  computeStrictCompositeScore,
+  BOTTLENECK_THRESHOLD,
+  computeCalibratedAxes,
   deriveStrictTierId,
   type StrictTierId,
 } from './strictCalibration';
@@ -149,14 +150,15 @@ export interface HyprgromiaRawMetrics {
   gonialAngleDeg: number | null;
   chinProjectionRatio: number;
   chinBalancePct: number;
-  jawlineScore: number; // 1..10 (no artificial floor)
-  orbitalScore: number; // 1..10 (includes pixel under-eye drop + scleral show when available)
+  jawlineScore: number; // 1..10
+  orbitalScore: number | null; // 1..10 (null when canthus is locked and pixels are unreliable)
   dermalScore: number | null; // 1..10 (null when no pixel sampling available — never fakes 4.8!)
   dermalIssuesRu: string;
   orbitalIssuesRu: string;
   thirdsUpperPct: number;
   thirdsMiddlePct: number;
   thirdsLowerPct: number;
+  lowerToMiddleRatio: number; // anatomical lower/middle ratio (immune to MediaPipe point 10 error)
   thirdsBalancePct: number; // 0..100
   freshnessScore: number; // 0..100 visual/de-bloat proxy
   lightingScore: number;
@@ -388,16 +390,16 @@ export function computeHyprgromiaMetrics(
     poseHintRu = 'Подойдите ближе к камере для точного замера по 478 точкам';
   } else if (squintDetected) {
     poseOk = false;
-    poseHintRu = `Прищур обнаружен (${Math.round(eyeSquint * 100)}%) — расслабьте глаза, кантус заблокирован`;
+    poseHintRu = 'Не щурьтесь для точного замера глаз — наклон век временно заморожен';
   } else if (Math.abs(bio.pose.yawDeg) > 8 || Math.abs(bio.pose.pitchDeg) > 6 || Math.abs(bio.pose.rollDeg) > 6) {
     poseOk = false;
-    poseHintRu = `Выровняйте голову (yaw ${bio.pose.yawDeg}°, pitch ${bio.pose.pitchDeg}°, roll ${bio.pose.rollDeg}°)`;
+    poseHintRu = `Выпрямите голову (yaw ${bio.pose.yawDeg}°, pitch ${bio.pose.pitchDeg}°, roll ${bio.pose.rollDeg}°) — замер глаз временно заморожен`;
   } else if (bio.lightingScore < 48) {
     poseOk = false;
-    poseHintRu = `Слабый свет (${bio.lightingScore}%) — повернитесь к источнику света`;
+    poseHintRu = `Слабый свет (${bio.lightingScore}%) — точность пиксель-датчика снижена`;
   }
 
-  // Canthal tilt average (locked to neutral/invalid when squinting or tilted)
+  // Canthal tilt average (frozen/unscored when squinting or tilted — NO punitive score drop!)
   const canthalTiltDeg = round((bio.canthalTiltLeftDeg + bio.canthalTiltRightDeg) / 2, 1);
   const canthalLabelRu: 'Позитивный' | 'Нейтральный' | 'Негативный' | 'Недействителен' = !canthalValid
     ? 'Недействителен'
@@ -416,15 +418,9 @@ export function computeHyprgromiaMetrics(
   const eyeSpacingLabelRu =
     eyeSpacingRatio < 0.9 ? 'Близкая посадка' : eyeSpacingRatio > 1.15 ? 'Широкая посадка' : 'Норма';
 
-  // Facial thirds balance (ideal 33 / 33 / 33) — elongated midface >38% penalized steeply
   const { upperPct, middlePct, lowerPct } = bio.facialThirds;
-  const thirdsDev =
-    Math.abs(upperPct - 33.3) + Math.abs(middlePct - 33.3) + Math.abs(lowerPct - 33.3);
-  const thirdsBalancePct = Math.round(clamp(100 - thirdsDev * 3.8, 5, 99));
-  const thirdsScore = round(clamp(1.0 + (thirdsBalancePct / 100) * 6.2, 1.0, 7.2), 1);
-  const midfacePenalty = middlePct > 38 ? clamp((middlePct - 38) * 0.07, 0, 0.4) : 0;
 
-  // Chin midline balance in isotropic roll-leveled space (no artificial 40% floor)
+  // Chin midline balance in isotropic roll-leveled space
   const goLLev = levelPt(goL);
   const goRLev = levelPt(goR);
   const noseLev = levelPt(nose);
@@ -437,82 +433,23 @@ export function computeHyprgromiaMetrics(
   const mouthTilt = Math.abs(mouthLLev.y - mouthRLev.y) / jawSpan;
   const chinBalancePct = Math.round(clamp(100 - (chinOffset * 230 + mouthTilt * 115), 10, 99));
 
-  // Jawline & gonial angle score (no free 132°/0.45 placeholder when profile is missing!)
-  // Piecewise bell-curve mapping: average ratios (~0.80, 124°, 0.55) => ~5.2 MTN, ideal => ~7.4–7.8
-  const hasGonial = bio.gonialAngleProfileDeg !== null && Number.isFinite(bio.gonialAngleProfileDeg);
-  const gonialAngleDeg: number | null = hasGonial ? round(bio.gonialAngleProfileDeg as number, 1) : null;
-  const jawRatioNorm = clamp(1 - Math.abs(bio.jawToZygomaRatio - 0.85) / 0.26, 0, 1);
-  const chinProjNorm = clamp(1 - Math.abs(bio.chinProjectionRatio - 0.64) / 0.50, 0, 1);
-  const jawGeoRaw = hasGonial
-    ? jawRatioNorm * 0.44 + clamp(1 - Math.abs((gonialAngleDeg as number) - 119) / 30, 0, 1) * 0.30 + chinProjNorm * 0.26
-    : jawRatioNorm * 0.62 + chinProjNorm * 0.38;
-  const jawlineCurve = jawGeoRaw <= 0.82
-    ? 1.0 + (jawGeoRaw / 0.82) * 4.2
-    : 5.2 + ((jawGeoRaw - 0.82) / 0.18) * 2.5;
-  const jawlineScore = round(clamp(jawlineCurve, 1.0, 8.6), 1);
+  const gonialAngleDeg: number | null =
+    bio.gonialAngleProfileDeg !== null && Number.isFinite(bio.gonialAngleProfileDeg)
+      ? round(bio.gonialAngleProfileDeg, 1)
+      : null;
 
-  // Symmetry score (typical ~90% aligns to ~5.2 MTN, severe asymmetry drops sharply into 1.x–3.x)
-  const symNorm = clamp((bio.symmetryPct - 66) / 33.2, 0, 1);
-  const symmetryScore = round(clamp(1.0 + Math.pow(symNorm, 1.45) * 6.8, 1.0, 7.8), 1);
-  const asymmetryPenalty = bio.symmetryPct < 78 ? clamp((78 - bio.symmetryPct) * 0.02, 0, 0.35) : 0;
-
-  // fWHR score (ideal ~1.95..2.05; average 1.90 => ~5.4; narrow faces <1.70 drop under 4.0)
-  const fwhrNorm = clamp(1 - Math.abs(bio.fwhr - 1.98) / 0.48, 0, 1);
-  const fwhrCurve = fwhrNorm <= 0.84
-    ? 1.0 + (fwhrNorm / 0.84) * 4.2
-    : 5.2 + ((fwhrNorm - 0.84) / 0.16) * 2.2;
-  const fwhrScore = round(clamp(fwhrCurve, 1.0, 7.8), 1);
-
-  // Orbital score: neutral 0° canthus + normal spacing sits ~5.1 (MTN), negative/squint drops sharply
-  const canthalGeoNorm = canthalValid
-    ? clamp((canthalTiltDeg + 4.5) / 9.0, 0, 1)
-    : clamp(0.18 - (squintDetected ? 0.12 : 0.05), 0.02, 0.25);
-  const spacingNorm = clamp(1 - Math.abs(eyeSpacingRatio - 1.02) / 0.34, 0, 1);
-  const orbitalGeoScore = 1.0 + (canthalGeoNorm * 0.72 + spacingNorm * 0.28) * 6.6;
-  const orbitalScore = round(
-    bio.orbitalPixelScore !== undefined
-      ? clamp(orbitalGeoScore * 0.45 + bio.orbitalPixelScore * 0.55, 1.0, 8.8)
-      : clamp(orbitalGeoScore, 1.0, 8.5),
-    1,
-  );
-  const orbitalIssuesRu = bio.orbitalIssuesRu || (canthalValid ? '' : canthalInvalidReason);
-
-  // Freshness / de-bloat proxy: absence of bloat is neutral baseline (~5.2–6.2), NEVER inflates total to 7+
-  const bloatNorm = clamp(1 - Math.max(0, bio.cheekWidthRatio - 0.69) / 0.24, 0, 1);
-  const tensionSum =
-    bio.blendshapesTension.browFurrow
-    + eyeSquint * 1.4
-    + bio.blendshapesTension.jawClench * 0.8;
-  const calmNorm = clamp(1 - tensionSum / 1.8, 0, 1);
-  const freshnessScore = Math.round(clamp((bloatNorm * 0.7 + calmNorm * 0.3) * 100, 5, 96));
-  const debloatScore = round(clamp(1.0 + (freshnessScore / 100) * 5.2, 1.0, 6.2), 1);
-
-  // Dermal score: null when pixel sampling is unavailable (never gifts a free 4.8!)
-  const dermalScore: number | null = bio.dermalPixelScore !== undefined
-    ? round(clamp(bio.dermalPixelScore, 1.0, 8.8), 1)
-    : null;
-  const dermalIssuesRu = bio.dermalIssuesRu || (dermalScore === null ? 'нет пиксель-оценки' : '');
-
-  // Squint fraud penalty directly cuts total score if user tries to game canthal tilt
-  const squintPenalty = squintDetected ? round(clamp((eyeSquint - 0.22) * 2.4 + 0.6, 0.6, 1.6), 2) : 0;
-
-  // Strict Harmonic + Hard Bottleneck Cap directly on unified 1.0..10.0 scale
-  const rawIndex = computeStrictCompositeScore(
-    [
-      { id: 'jawline', score: jawlineScore, weight: 0.22, core: true },
-      { id: 'orbital', score: orbitalScore, weight: 0.20, core: true },
-      { id: 'dermal', score: dermalScore, weight: 0.16, core: true },
-      { id: 'symmetry', score: symmetryScore, weight: 0.14, core: true },
-      { id: 'fwhr', score: fwhrScore, weight: 0.10, core: true },
-      { id: 'thirds', score: thirdsScore, weight: 0.10, core: true },
-      { id: 'debloat', score: debloatScore, weight: 0.08, core: false },
-    ],
+  // Single unified calibration engine (shared with Cyber-Oracle!)
+  const calibrated = computeCalibratedAxes(
     {
-      squintPenalty,
-      asymmetryPenalty,
-      midfacePenalty,
+      ...bio,
+      canthalValid,
+      squintDetected,
     },
+    eyeSpacingRatio,
   );
+
+  const dermalIssuesRu = bio.dermalIssuesRu || (calibrated.dermalScore === null ? 'нет пиксель-оценки' : '');
+  const orbitalIssuesRu = bio.orbitalIssuesRu || (canthalValid ? '' : canthalInvalidReason);
 
   return {
     symmetryPct: round(bio.symmetryPct, 1),
@@ -527,16 +464,17 @@ export function computeHyprgromiaMetrics(
     gonialAngleDeg,
     chinProjectionRatio: round(bio.chinProjectionRatio, 2),
     chinBalancePct,
-    jawlineScore,
-    orbitalScore,
-    dermalScore,
+    jawlineScore: calibrated.jawlineScore,
+    orbitalScore: calibrated.orbitalScore,
+    dermalScore: calibrated.dermalScore,
     dermalIssuesRu,
     orbitalIssuesRu,
     thirdsUpperPct: upperPct,
     thirdsMiddlePct: middlePct,
     thirdsLowerPct: lowerPct,
-    thirdsBalancePct,
-    freshnessScore,
+    lowerToMiddleRatio: calibrated.lowerToMiddleRatio,
+    thirdsBalancePct: calibrated.thirdsBalancePct,
+    freshnessScore: calibrated.freshnessScore,
     lightingScore: bio.lightingScore,
     eyeSquint,
     faceScale: bio.faceScale,
@@ -545,7 +483,7 @@ export function computeHyprgromiaMetrics(
     rollDeg: bio.pose.rollDeg,
     poseOk,
     poseHintRu,
-    rawIndex,
+    rawIndex: calibrated.overallScore,
   };
 }
 
@@ -585,40 +523,39 @@ function buildCommentsRu(m: HyprgromiaRawMetrics): string[] {
   const defects: string[] = [];
   const strengths: string[] = [];
 
-  if (!m.canthalValid) {
-    defects.push(m.canthalInvalidReason || 'кантус недействителен (прищур/наклон)');
-  } else if (m.canthalTiltDeg <= -0.8) {
+  if (m.canthalValid && m.canthalTiltDeg <= -0.8) {
     defects.push(`негативный кантус (${m.canthalTiltDeg.toFixed(1)}°)`);
-  } else if (m.canthalTiltDeg >= 2.5) {
+  } else if (m.canthalValid && m.canthalTiltDeg >= 2.5) {
     strengths.push('позитивный кантус');
   }
 
-  if (m.dermalScore !== null && m.dermalScore < 3.5) {
+  if (m.dermalScore !== null && m.dermalScore < BOTTLENECK_THRESHOLD) {
     defects.push(`слабая кожа ${m.dermalScore.toFixed(1)}/10${m.dermalIssuesRu ? ` (${m.dermalIssuesRu})` : ''}`);
-  } else if (m.dermalScore !== null && m.dermalScore >= 6.8) {
+  } else if (m.dermalScore !== null && m.dermalScore >= 6.5) {
     strengths.push(`чистый тон кожи (${m.dermalScore.toFixed(1)})`);
   }
 
-  if (m.orbitalScore < 3.5) {
+  if (m.orbitalScore !== null && m.orbitalScore < BOTTLENECK_THRESHOLD) {
     defects.push(`провал по орбитам ${m.orbitalScore.toFixed(1)}/10${m.orbitalIssuesRu ? ` (${m.orbitalIssuesRu})` : ''}`);
-  } else if (m.orbitalScore >= 6.5) {
+  } else if (m.orbitalScore !== null && m.orbitalScore >= 6.5) {
     strengths.push('сильная орбитальная зона');
   }
 
   if (m.jawlineScore < 4.0) {
     defects.push(`слабый контур челюсти (${m.jawlineScore.toFixed(1)}/10)`);
-  } else if (m.jawlineScore >= 6.8) {
+  } else if (m.jawlineScore >= 6.5) {
     strengths.push(`чёткая челюсть (${m.jawlineScore.toFixed(1)}/10)`);
   }
 
-  if (m.symmetryPct < 78) defects.push(`выраженная асимметрия (${m.symmetryPct.toFixed(1)}%)`);
+  if (m.symmetryPct < 80) defects.push(`выраженная асимметрия (${m.symmetryPct.toFixed(1)}%)`);
   else if (m.symmetryPct >= 91) strengths.push('высокая симметрия осей');
 
-  if (m.thirdsMiddlePct > 39) defects.push(`удлинённая средняя треть (${m.thirdsMiddlePct}%)`);
-  else if (m.thirdsBalancePct >= 86) strengths.push('сбалансированные трети');
+  if (m.lowerToMiddleRatio < 0.82) defects.push(`удлинённая средняя треть (нижн./ср. ${m.lowerToMiddleRatio.toFixed(2)})`);
+  else if (m.lowerToMiddleRatio > 1.24) defects.push(`вытянутая нижняя треть (нижн./ср. ${m.lowerToMiddleRatio.toFixed(2)})`);
+  else if (m.thirdsBalancePct >= 86) strengths.push('сбалансированные нижняя/средняя трети');
 
-  if (m.fwhr < 1.72) defects.push(`низкий fWHR (${m.fwhr.toFixed(2)})`);
-  else if (m.fwhr >= 1.88 && m.fwhr <= 2.08) strengths.push(`сильный fWHR (${m.fwhr.toFixed(2)})`);
+  if (m.fwhr < 1.70) defects.push(`низкий fWHR (${m.fwhr.toFixed(2)})`);
+  else if (m.fwhr >= 1.90 && m.fwhr <= 2.12) strengths.push(`сильный fWHR (${m.fwhr.toFixed(2)})`);
 
   const lines: string[] = [];
   if (defects.length > 0) {
@@ -689,7 +626,12 @@ export class HyprgromiaSmoother {
         chinProjectionRatio: round(lerp(s.chinProjectionRatio, raw.chinProjectionRatio, alphaMetrics), 2),
         chinBalancePct: Math.round(lerp(s.chinBalancePct, raw.chinBalancePct, alphaMetrics)),
         jawlineScore: round(lerp(s.jawlineScore, raw.jawlineScore, alphaMetrics), 1),
-        orbitalScore: round(lerp(s.orbitalScore, raw.orbitalScore, alphaMetrics), 1),
+        orbitalScore:
+          raw.orbitalScore === null
+            ? null
+            : s.orbitalScore === null
+              ? raw.orbitalScore
+              : round(lerp(s.orbitalScore, raw.orbitalScore, alphaMetrics), 1),
         dermalScore:
           raw.dermalScore === null
             ? null
@@ -699,6 +641,7 @@ export class HyprgromiaSmoother {
         thirdsUpperPct: Math.round(lerp(s.thirdsUpperPct, raw.thirdsUpperPct, alphaMetrics)),
         thirdsMiddlePct: Math.round(lerp(s.thirdsMiddlePct, raw.thirdsMiddlePct, alphaMetrics)),
         thirdsLowerPct: Math.round(lerp(s.thirdsLowerPct, raw.thirdsLowerPct, alphaMetrics)),
+        lowerToMiddleRatio: round(lerp(s.lowerToMiddleRatio, raw.lowerToMiddleRatio, alphaMetrics), 2),
         thirdsBalancePct: Math.round(lerp(s.thirdsBalancePct, raw.thirdsBalancePct, alphaMetrics)),
         freshnessScore: Math.round(lerp(s.freshnessScore, raw.freshnessScore, alphaMetrics)),
       };
