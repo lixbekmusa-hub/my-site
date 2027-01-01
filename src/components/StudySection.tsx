@@ -226,6 +226,8 @@ export function StudySection({
   const [cheatSheetSource, setCheatSheetSource] = useState<StudySourceRecord | null>(null);
   const [resumingSourceId, setResumingSourceId] = useState<string | null>(null);
   const [resumeMessage, setResumeMessage] = useState('');
+  const [resumeError, setResumeError] = useState('');
+  const resumeAbortRef = useRef<AbortController | null>(null);
   const [confirmDeleteCatId, setConfirmDeleteCatId] = useState<string | null>(null);
   const [undoToast, setUndoToast] = useState<StudyUndoSnapshot | null>(null);
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -312,7 +314,10 @@ export function StudySection({
 
   const handleResumeSource = async (src: StudySourceRecord) => {
     if (resumingSourceId) return;
+    const ctrl = new AbortController();
+    resumeAbortRef.current = ctrl;
     setResumingSourceId(src.id);
+    setResumeError('');
     setResumeMessage('Догенерация оставшихся уроков…');
     const catName =
       STUDY_CATEGORIES.find((c) => c.id === src.categoryId)?.shortTitle
@@ -321,7 +326,13 @@ export function StudySection({
     try {
       await generateRemainingLessons(src, {
         categoryName: catName,
-        onProgress: (upd) => setResumeMessage(`${upd.message} (${upd.percent}%)`),
+        signal: ctrl.signal,
+        onProgress: (upd) => {
+          setResumeMessage(`${upd.message} (${upd.percent}%)`);
+          if (upd.phase === 'error') {
+            setResumeError(upd.message);
+          }
+        },
         onLessonSaved: (lesson, updatedSource) => {
           setGeneratedLessons((prev) => {
             const exists = prev.some((l) => l.id === lesson.id);
@@ -331,9 +342,14 @@ export function StudySection({
         },
       });
       await refreshStudyDb();
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        setResumeError(err instanceof Error ? err.message : 'Ошибка догенерации уроков.');
+      }
     } finally {
+      resumeAbortRef.current = null;
       setResumingSourceId(null);
-      setTimeout(() => setResumeMessage(''), 4000);
+      setTimeout(() => setResumeMessage(''), 5000);
     }
   };
 
@@ -947,11 +963,15 @@ export function StudySection({
                 <h3 className="font-display text-sm font-bold text-warm-900 dark:text-warm-100 uppercase tracking-wide">
                   Загруженные AI-материалы и шпаргалки
                 </h3>
-                {resumeMessage && (
+                {resumeError ? (
+                  <span className="text-xs font-mono text-rose-600 dark:text-rose-400 font-semibold">
+                    {resumeError}
+                  </span>
+                ) : resumeMessage ? (
                   <span className="text-xs font-mono text-flame-600 dark:text-flame-300">
                     {resumeMessage}
                   </span>
-                )}
+                ) : null}
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {sectionAiSources.map((src) => {
@@ -995,16 +1015,27 @@ export function StudySection({
                           <span>Общая шпаргалка</span>
                         </button>
                         {incomplete && (
-                          <button
-                            type="button"
-                            disabled={Boolean(resumingSourceId)}
-                            onClick={() => void handleResumeSource(src)}
-                            style={activeAccentHex ? { backgroundColor: activeAccentHex } : undefined}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-flame-600 text-white hover:opacity-90 disabled:opacity-60 cursor-pointer"
-                          >
-                            {isResuming ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-                            <span>{isResuming ? 'Генерация…' : 'Догенерировать оставшиеся уроки'}</span>
-                          </button>
+                          isResuming ? (
+                            <button
+                              type="button"
+                              onClick={() => resumeAbortRef.current?.abort()}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                            >
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>Пауза / Стоп</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={Boolean(resumingSourceId)}
+                              onClick={() => void handleResumeSource(src)}
+                              style={activeAccentHex ? { backgroundColor: activeAccentHex } : undefined}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-flame-600 text-white hover:opacity-90 disabled:opacity-60 cursor-pointer"
+                            >
+                              <Play className="w-3.5 h-3.5" />
+                              <span>Догенерировать оставшиеся уроки</span>
+                            </button>
+                          )
                         )}
                       </div>
                     </ObsidianPanel>

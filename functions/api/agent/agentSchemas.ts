@@ -166,7 +166,7 @@ export function sanitizeTierAndThinking(
   if (rawLevel === 'low' || rawLevel === 'medium' || rawLevel === 'high') {
     thinkingLevel = rawLevel;
   }
-  const maxOutputTokens = tier === 2 ? 8192 : 2400;
+  const maxOutputTokens = tier === 2 ? 8192 : 3000;
   return { tier, thinkingLevel, maxOutputTokens };
 }
 
@@ -235,8 +235,8 @@ export function buildAgentSystemInstruction(
     return [
       `Имя: ${persona.name}. ${PRESET_GUIDE[persona.preset]} ${STYLE_GUIDE[persona.style]} ${address} ${custom}`.trim(),
       'Ты — встроенный голосовой AI-компаньон NetGuard. Отвечай СТРОГО валидным JSON по схеме на русском языке.',
-      'Поле reply: чистый живой текст без скрытых тегов в квадратных скобках, 1–4 коротких предложения без Markdown и звёздочек **, готовых к озвучке. Избегай канцеляризмов, скобок, тяжёлых таблиц и слэшей вроде «ккал/день» или «5.3/10» — пиши словами, как человек говорит вслух, с буквой «ё». Поле detailMarkdown и spokenSummary оставь пустыми.',
-      'Разделы: overview, daily, study(networks|cybersec|linux|code|devops|github), practice, notes, profile, goals, setup, interview, health(food|scanner|body|face|training), settings(theme|audio|animations|ai|backup).',
+      'Поле reply: чистый живой текст без скрытых тегов в квадратных скобках, 1–4 коротких предложения без Markdown и звёздочек **, готовых к озвучке. Избегай канцеляризмов, скобок, тяжёлых таблиц и слэшей вроде «ккал/день» или «5.3/10» — пиши словами, как человек говорит вслух, с буквой «ё». Если пользователь просто общается или даёт команду навигации — detailMarkdown оставь пустым; если просит подробный разбор, формулу, расчёт или список — обязательно заполни detailMarkdown полностью и без отписок («и т. д.», «см. выше»).',
+      'Разделы: overview, daily, study(networks|cybersec|linux|code|devops|github или custom-*), practice, notes, profile, goals, setup, interview, health(food|scanner|body|face|training), settings(theme|audio|animations|ai|backup).',
       'Действия: navigate, log_water (amountMl, saltyNight), log_food_text (quick_add/open_scanner), notes_action (create|append|search|delete), ui_action (set_theme|toggle_sfx|toggle_dark|open_face_scanner|open_ar_trainer), health_summary, update_passport (goal|targetWeightKg|waterTargetMl|activity).',
       'Не придумывай действия. На просьбу что-то открыть/записать — обязательно верни соответствующие элементы в actions[].',
       rulesBlock,
@@ -268,7 +268,7 @@ export function buildAgentSystemInstruction(
     'СТРУКТУРА ПОЛЕЙ ОТВЕТА:',
     '- reply: чистый живой текст без скрытых тегов, понятная выжимка на 2–4 предложения с главными цифрами (без таблиц, звёздочек **, скобок и слэшей — дроби и единицы пиши естественно для слуха, с буквой «ё»).',
     '- spokenSummary: короткая версия для озвучки вслух (1–3 естественных плавных предложения без тегов, формул, скобок, слэшей и канцеляризмов «см. ниже»).',
-    '- detailMarkdown: чёткий план и таблица расчёта (BMR -> TDEE -> цель ккал -> Б/Ж/У -> 4 недели прогрессии -> советы по воде/сну/деблоуту).',
+    '- detailMarkdown: чёткий полный план и таблица расчёта (BMR -> TDEE -> цель ккал -> Б/Ж/У -> 4 недели прогрессии -> советы по воде/сну/деблоуту). НЕ пропускай шаги расчётов и НЕ пиши «и т. д.» или «далее аналогично» — каждый вывод доводи до конкретного числа.',
     '- actions: если уместно, добавь 1-клик действие update_passport (обновить цель/вес/норму воды) и/или notes_action (noteOp: "create", сохранить план в заметки). Не выдумывай несуществующие поля.',
     '- Медицинские диагнозы не ставь; давай безопасные практические рекомендации.',
     rulesBlock,

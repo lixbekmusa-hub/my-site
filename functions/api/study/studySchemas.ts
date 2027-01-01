@@ -32,14 +32,22 @@ export function resolveLessonThinkingLevel(
   sourceKind: StudySourceKind,
 ): StudyThinkingLevel {
   if (depth === 'express') return 'low';
-  if (depth === 'deep' || sourceKind === 'video') return 'medium';
+  if (depth === 'deep' || sourceKind === 'video' || sourceKind === 'audio') return 'high';
   return 'medium';
 }
+
+export const ANTI_SLOP_CONTRACT = `
+ЖЕЛЕЗНЫЙ СТАНДАРТ КАЧЕСТВА (АНТИ-ЛЕНЬ, БЕЗ ИСКЛЮЧЕНИЙ):
+- СТРОГО ЗАПРЕЩЕНЫ любые отписки и заглушки: «и так далее», «и т. д.», «и т.д.», «см. в источнике», «смотрите в источнике», «изучите самостоятельно», «подробнее в лекции», «как было сказано выше», «разберите сами», «аналогично предыдущему», «etc.».
+- Не пропускай детали из середины и конца материала! Каждая формула, коэффициент, число, исключение, команда, дата и причинно-следственная связь из фрагмента обязаны быть разобраны по сути.
+- Если в тексте есть пример или расчёт — распиши его до конечного числа/вывода, а не ограничивайся фразой «примените формулу».
+`.trim();
 
 export const RUSSIAN_ADAPTATION_RULE = `
 ОБЯЗАТЕЛЬНОЕ ПРАВИЛО ЯЗЫКА (БЕЗ ИСКЛЮЧЕНИЙ):
 - Весь учебный материал, объяснения, заголовки, метафоры, ловушки, карточки зубрёжки, вопросы и пояснения квиза ОБЯЗАТЕЛЬНО пиши на чистом, понятном русском языке (даже если исходник на английском, немецком, французском или смешанном языке).
-- Ключевые экзаменационные термины, аббревиатуры, CLI-команды, формулы и названия протоколов сохраняй в скобках на языке оригинала для точности на экзамене. Пример: «Контроль перегрузок (Congestion Control)», «Дерево поиска (Binary Search Tree)», «Команда ip route show».
+- Если переводишь термин впервые, пиши строго в формате: «Русский перевод (Original Term)». Например: «Контроль перегрузок (Congestion Control)», «Дерево поиска (Binary Search Tree)», «Быстрое восстановление (Fast Recovery)».
+- ЗАПРЕЩЕНО оставлять целые английские абзацы, определения, варианты ответов или вопросы без перевода на русский. На латинице вне скобок оставляй только код, CLI-команды и математические формулы.
 - Не выдумывай факты, которых нет в переданном источнике: опирайся строго на приложенный текст, слайды и транскрипт. Если формула или команда неясна, честно пометь это.
 `.trim();
 
@@ -103,8 +111,10 @@ export const TRANSCRIBE_SCHEMA = {
 
 export const MAP_CHUNK_SYSTEM_INSTRUCTION = `
 Ты — главный методист по подготовке к экзаменам (фаза Map при разборе большого документа).
-Извлеки из фрагмента все ключевые факты, не теряя ни одной формулы, определения, числа, исключения, команды или экзаменационной ловушки.
+Твоя задача — выжать из фрагмента 100% фактуры, не потеряв НИ ОДНОЙ формулы, определения, числа, даты, команды, исключения, причинно-следственной связи, примера или экзаменационной ловушки.
 ${RUSSIAN_ADAPTATION_RULE}
+${ANTI_SLOP_CONTRACT}
+- Пиши плотными, конкретными тезисами. Если в фрагменте 15 фактов — перечисли все 15, не сжимай до 3 общих фраз.
 `.trim();
 
 export const MAP_CHUNK_SCHEMA = {
@@ -115,24 +125,29 @@ export const MAP_CHUNK_SCHEMA = {
     keyConcepts: { type: 'array', items: { type: 'string' } },
     definitions: { type: 'array', items: { type: 'string' } },
     formulasAndCommands: { type: 'array', items: { type: 'string' } },
+    factsAndExamples: { type: 'array', items: { type: 'string' } },
     examTraps: { type: 'array', items: { type: 'string' } },
   },
-  required: ['markerRange', 'summary', 'keyConcepts', 'definitions', 'formulasAndCommands', 'examTraps'],
+  required: ['markerRange', 'summary', 'keyConcepts', 'definitions', 'formulasAndCommands', 'factsAndExamples', 'examTraps'],
 };
 
 export const BLUEPRINT_SYSTEM_INSTRUCTION = `
 Ты — старший архитектор учебных курсов и экзаменационной подготовки NetGuard Academy.
-Твоя задача — построить чёткий, логичный план курса (Curriculum Blueprint) и **общую шпаргалку к экзамену (examCheatSheet)** строго на основе переданного материала.
+Твоя задача — построить полный, логичный план курса (Curriculum Blueprint) и **подробную шпаргалку к экзамену (examCheatSheet)** строго на основе переданного материала, охватив НАЧАЛО, СЕРЕДИНУ И КОНЕЦ источника без пропусков.
 ${RUSSIAN_ADAPTATION_RULE}
+${ANTI_SLOP_CONTRACT}
 
 ПРАВИЛА РАЗБИЕНИЯ НА УРОКИ (lessonOutlines):
 - Короткая заметка / шпаргалка (до 3 500 символов) → 2–3 сфокусированных урока.
 - Средний текст / глава (3 500 – 15 000 символов) → 3–6 уроков.
-- Длинный PDF / конспект (15 000 – 80 000+ символов) → 6–14 уроков (логично по главам и темам, без воды).
-- Видеолекция / аудиокурс → 4–12 уроков по смысловым блокам с таймкодами в sourceRef (например "00:00–08:40").
-- Если выбран режим depth='express' («Экспресс-шпаргалка»), делай компактнее (2–4 плотных урока).
+- Длинный PDF / конспект (15 000 – 80 000+ символов) → 6–14 уроков (логично по главам и темам, без воды и без пропусков).
+- Видеолекция / аудиокурс → 4–12 уроков по смысловым блокам с таймкодами в sourceRef (например "[00:00–08:40]").
+- Если выбран режим depth='express' («Экспресс-шпаргалка»), делай компактнее (2–4 плотных урока), но не выбрасывай ключевые формулы и исключения.
 - Если выбран режим depth='deep' («Полная зубрёжка к экзамену»), разбивай подробнее, чтобы каждая сложная тема и формула получили отдельный урок.
-- У каждого урока ОБЯЗАТЕЛЬНО заполни sourceRef (конкретные страницы "[Стр. 1–3]" или таймкоды "[02:10–07:45]") и keyTopics (3–6 конкретных понятий/формул/команд из источника).
+- У каждого урока ОБЯЗАТЕЛЬНО заполни:
+  - sourceRef — точные страницы "[Стр. 1–3]" или таймкоды "[02:10–07:45]".
+  - keyTopics — 3–6 конкретных понятий/формул/команд из источника.
+  - requiredFacts — 4–8 конкретных обязательных фактов, чисел, формул, исключений и примеров, которые следующий генератор ОБЯЗАН полностью раскрыть в этом уроке.
 - examCheatSheet оформи в чистом Markdown:
   - # Шпаргалка: <название>
   - ## Главные определения
@@ -164,8 +179,9 @@ export const BLUEPRINT_SCHEMA = {
           sourceRef: { type: 'string' },
           estimatedMinutes: { type: 'number' },
           keyTopics: { type: 'array', items: { type: 'string' } },
+          requiredFacts: { type: 'array', items: { type: 'string' } },
         },
-        required: ['order', 'title', 'summary', 'objective', 'sourceRef', 'estimatedMinutes', 'keyTopics'],
+        required: ['order', 'title', 'summary', 'objective', 'sourceRef', 'estimatedMinutes', 'keyTopics', 'requiredFacts'],
       },
     },
   },
@@ -182,21 +198,22 @@ export const BLUEPRINT_SCHEMA = {
 
 export const GENERATE_LESSON_SYSTEM_INSTRUCTION = `
 Ты — лучший преподаватель и тренер по подготовке к сложным экзаменам в NetGuard Academy.
-Создай ОДИН полноценный интерактивный урок строго по заданному плану (lessonOutline) и материалу источника.
+Создай ОДИН максимально глубокий, не халтурный, интерактивный урок строго по заданному плану (lessonOutline, включая ВСЕ requiredFacts!) и материалу источника.
 ${RUSSIAN_ADAPTATION_RULE}
+${ANTI_SLOP_CONTRACT}
 
-ТРЕБОВАНИЯ К ФОРМАТУ ЭКЗАМЕНАЦИОННОГО УРОКА:
-1. plain — кристально понятное объяснение теории (3–5 абзацев, абзацы разделены \\n\\n). Сохраняй формулы, факты, числа и оригинальные термины в скобках.
-2. analogy — яркая жизненная аналогия/метафора, чтобы концепция врезалась в память.
+ЖЁСТКИЕ КВОТЫ И ТРЕБОВАНИЯ К УРОКУ:
+1. plain — развёрнутое, кристально понятное объяснение теории (минимум 3–5 содержательных абзацев, разделённых \\n\\n, суммарно от ~900 символов). Раскрой КАЖДЫЙ пункт из requiredFacts, сохраняя формулы, факты, числа, причинно-следственные связи и оригинальные термины строго в скобках: «Русский термин (Original Term)».
+2. analogy — яркая жизненная аналогия/метафора (2–4 предложения), привязанная к механике темы.
 3. steps — 3–5 пошаговых этапов работы алгоритма, протокола или процесса (для интерактивной схемы).
-4. commands — 1–3 практических блока кода, CLI-команд, формул или шаблонов решения (если тема не про программирование — приведи формулу/шаблон расчёта/пример задачи в code и пошаговый результат в output).
+4. commands — 1–3 практических блока кода, CLI-команд, формул или пошаговых расчётов (если тема теоретическая — приведи конкретную формулу/шаблон/мини-задачу в code, пояснение в desc и численный/логический результат в output).
 5. mistake — главная типичная ошибка (symptom, cause, fix).
-6. examTraps — 2–3 реальные **ловушки и частые ошибки на экзамене** (trap, whyWrong, rightAnswer).
-7. flashcards — 3–5 **карточек зубрёжки (Active Recall)**: короткий точный вопрос/термин на front, ёмкий ответ/формула на back, короткая подсказка-ассоциация на hint.
-8. quizList — 3–5 вопросов мини-квиза с 4 правдоподобными вариантами ответа (options), строгим индексом правильного ответа correctIndex (0..3) и подробным объяснением explanation.
-9. lab — мини-задание для самопроверки (task) и эталонное решение (solution).
-10. tags — 3–5 коротких тегов.
-11. duration — строка вроде "12 мин".
+6. examTraps — МИНИМУМ 2–3 реальные **ловушки и частые ошибки на экзамене** (trap, whyWrong, rightAnswer — конкретные, без общих слов).
+7. flashcards — МИНИМУМ 4–6 плотных **карточек зубрёжки (Active Recall)**: чёткий вопрос/термин на front, точный полный ответ/формула/условие на back, мнемоническая подсказка на hint.
+8. quizList — МИНИМУМ 4–6 вопросов мини-квиза с 4 правдоподобными вариантами ответа (options), строгим индексом правильного ответа correctIndex (0..3) и подробным explanation, в котором ОБЯЗАТЕЛЬНО объясняется не только почему верен правильный ответ, но и **почему неверны остальные варианты**.
+9. lab — практическое мини-задание для самопроверки (task) и полное эталонное решение (solution).
+10. tags — 3–6 коротких тегов на русском (плюс ключевые аббревиатуры при необходимости).
+11. duration — строка вроде "14 мин".
 12. level — строго одно из: "С нуля", "Средний", "Продвинутый".
 `.trim();
 
@@ -316,4 +333,207 @@ export function formatMmSs(totalSeconds: number): string {
   const mm = Math.floor(sec / 60);
   const ss = sec % 60;
   return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+}
+
+export const SLOP_PHRASE_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
+  { label: '«и так далее»', re: /(?:^|[^а-яёa-z0-9])и\s+так\s+далее(?=$|[^а-яёa-z0-9])/i },
+  { label: '«и т. д.»', re: /(?:^|[^а-яёa-z0-9])и\s+т\.\s*д\.(?=$|\s|[.,;:!?)])/i },
+  { label: '«см. в источнике»', re: /(?:^|[^а-яёa-z0-9])(?:см\.|смотрите)\s+в\s+(?:источнике|лекции|учебнике|конспекте|файле)(?=$|[^а-яёa-z0-9])/i },
+  { label: '«изучите самостоятельно»', re: /(?:^|[^а-яёa-z0-9])изуч(?:ите|ить)\s+самостоятельно(?=$|[^а-яёa-z0-9])/i },
+  { label: '«подробнее в лекции»', re: /(?:^|[^а-яёa-z0-9])подробнее\s+в\s+(?:лекции|источнике|книге|видео)(?=$|[^а-яёa-z0-9])/i },
+  { label: '«разберите сами»', re: /(?:^|[^а-яёa-z0-9])разбер(?:ите|итесь)\s+сами(?=$|[^а-яёa-z0-9])/i },
+  { label: '«etc.»', re: /(?:^|[^а-яёa-z0-9])etc\.(?=$|\s|[.,;:!?)])/i },
+];
+
+export function detectSlopPhrases(text: string): string[] {
+  if (!text) return [];
+  const hits: string[] = [];
+  for (const p of SLOP_PHRASE_PATTERNS) {
+    if (p.re.test(text)) hits.push(p.label);
+  }
+  return hits;
+}
+
+/**
+ * Computes share of Latin letters vs all letters (Cyrillic + Latin) AFTER stripping:
+ * - parentheticals `(...)` (original terms like `(Congestion Control)` are expected!),
+ * - inline code `` `...` `` and fenced blocks,
+ * - URLs and CLI-looking flags.
+ */
+export function computeLatinRatioOutsideCodeAndParens(text: string): number {
+  if (!text) return 0;
+  let cleaned = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\([^()]*\)/g, ' ');
+  // Remove one more pass for simple nested parens
+  cleaned = cleaned.replace(/\([^()]*\)/g, ' ');
+
+  const latinMatches = cleaned.match(/[a-zA-Z]/g);
+  const cyrMatches = cleaned.match(/[а-яА-ЯёЁ]/g);
+  const latin = latinMatches ? latinMatches.length : 0;
+  const cyr = cyrMatches ? cyrMatches.length : 0;
+  const total = latin + cyr;
+  if (total < 20) return 0;
+  return latin / total;
+}
+
+export type LessonQualityIssueCode =
+  | 'thin_theory'
+  | 'missing_analogy'
+  | 'missing_traps'
+  | 'missing_flashcards'
+  | 'missing_quiz'
+  | 'incomplete_quiz_options'
+  | 'slop_detected'
+  | 'english_ratio';
+
+export interface LessonQualityIssue {
+  code: LessonQualityIssueCode;
+  message: string;
+}
+
+export interface LessonQualityReport {
+  ok: boolean;
+  latinRatio: number;
+  paragraphCount: number;
+  plainChars: number;
+  trapCount: number;
+  flashcardCount: number;
+  quizCount: number;
+  slopHits: string[];
+  issues: LessonQualityIssue[];
+}
+
+export function validateLessonQuality(
+  raw: unknown,
+  depth: StudyDepthMode = 'auto',
+): LessonQualityReport {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const plain = typeof obj.plain === 'string' ? obj.plain.trim() : '';
+  const analogy = typeof obj.analogy === 'string' ? obj.analogy.trim() : '';
+  const paragraphs = plain.split(/\n{2,}/).map((p) => p.trim()).filter((p) => p.length >= 40);
+
+  const trapsRaw = Array.isArray(obj.examTraps) ? obj.examTraps : [];
+  const trapCount = trapsRaw.filter((t) => t && typeof t === 'object' && String((t as Record<string, unknown>).trap ?? '').trim().length >= 8).length;
+
+  const fcRaw = Array.isArray(obj.flashcards) ? obj.flashcards : [];
+  const flashcardCount = fcRaw.filter((c) => {
+    if (!c || typeof c !== 'object') return false;
+    const rec = c as Record<string, unknown>;
+    return String(rec.front ?? '').trim().length >= 4 && String(rec.back ?? '').trim().length >= 4;
+  }).length;
+
+  const quizRaw = Array.isArray(obj.quizList) ? obj.quizList : [];
+  const validQuizzes = quizRaw.filter((q) => {
+    if (!q || typeof q !== 'object') return false;
+    const rec = q as Record<string, unknown>;
+    const opts = Array.isArray(rec.options) ? rec.options.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+    const exp = String(rec.explanation ?? '').trim();
+    return String(rec.question ?? '').trim().length >= 8 && opts.length >= 4 && exp.length >= 15;
+  });
+  const quizCount = validQuizzes.length;
+
+  const minParagraphs = depth === 'express' ? 2 : 3;
+  const minPlainChars = depth === 'express' ? 420 : 650;
+  const minTraps = 2;
+  const minFlashcards = 4;
+  const minQuiz = 4;
+
+  const prosePieces: string[] = [
+    typeof obj.title === 'string' ? obj.title : '',
+    typeof obj.summary === 'string' ? obj.summary : '',
+    plain,
+    analogy,
+  ];
+  for (const t of trapsRaw) {
+    if (t && typeof t === 'object') {
+      const rec = t as Record<string, unknown>;
+      prosePieces.push(String(rec.trap ?? ''), String(rec.whyWrong ?? ''), String(rec.rightAnswer ?? ''));
+    }
+  }
+  for (const q of quizRaw) {
+    if (q && typeof q === 'object') {
+      const rec = q as Record<string, unknown>;
+      prosePieces.push(String(rec.question ?? ''), String(rec.explanation ?? ''));
+    }
+  }
+  const combinedProse = prosePieces.join('\n');
+  const slopHits = detectSlopPhrases(combinedProse);
+  const latinRatio = computeLatinRatioOutsideCodeAndParens(
+    [plain, analogy, typeof obj.summary === 'string' ? obj.summary : ''].join('\n'),
+  );
+
+  const issues: LessonQualityIssue[] = [];
+  if (paragraphs.length < minParagraphs || plain.length < minPlainChars) {
+    issues.push({
+      code: 'thin_theory',
+      message: `Теория (plain) слишком короткая: ${paragraphs.length} абз., ${plain.length} симв. (нужно минимум ${minParagraphs} абз. и от ${minPlainChars} симв.).`,
+    });
+  }
+  if (analogy.length < 40) {
+    issues.push({
+      code: 'missing_analogy',
+      message: 'Аналогия (analogy) пустая или слишком поверхностная (нужно 2–4 предложения).',
+    });
+  }
+  if (trapCount < minTraps) {
+    issues.push({
+      code: 'missing_traps',
+      message: `Недостаточно экзаменационных ловушек (examTraps): ${trapCount} (нужно минимум ${minTraps}).`,
+    });
+  }
+  if (flashcardCount < minFlashcards) {
+    issues.push({
+      code: 'missing_flashcards',
+      message: `Недостаточно карточек зубрёжки (flashcards): ${flashcardCount} (нужно минимум ${minFlashcards} плотных Q→A карточек).`,
+    });
+  }
+  if (quizCount < minQuiz) {
+    issues.push({
+      code: 'missing_quiz',
+      message: `Недостаточно полноценных вопросов квиза (quizList): ${quizCount} (нужно минимум ${minQuiz} вопросов по 4 варианта и подробное explanation, почему неверны остальные варианты).`,
+    });
+  }
+  if (quizRaw.length > 0 && quizCount < quizRaw.length) {
+    issues.push({
+      code: 'incomplete_quiz_options',
+      message: 'Некоторые вопросы квиза имеют меньше 4 вариантов или слишком короткое объяснение.',
+    });
+  }
+  if (slopHits.length > 0) {
+    issues.push({
+      code: 'slop_detected',
+      message: `Обнаружены запрещённые фразы-отписки: ${slopHits.join(', ')}. Раскрой все детали полностью!`,
+    });
+  }
+  if (latinRatio > 0.4) {
+    const pct = Math.round(latinRatio * 100);
+    issues.push({
+      code: 'english_ratio',
+      message: `Слишком много непереведённого английского текста вне скобок и кода (${pct}%, лимит 40%). Переведи все объяснения на русский в формате «Русский перевод (Original Term)»!`,
+    });
+  }
+
+  return {
+    ok: issues.length === 0,
+    latinRatio,
+    paragraphCount: paragraphs.length,
+    plainChars: plain.length,
+    trapCount,
+    flashcardCount,
+    quizCount,
+    slopHits,
+    issues,
+  };
+}
+
+export function formatQualityRetryFeedback(issues: LessonQualityIssue[]): string {
+  if (issues.length === 0) return '';
+  return [
+    '⚠️ ПРЕДЫДУЩАЯ ПОПЫТКА НЕ ПРОШЛА ПРОВЕРКУ КАЧЕСТВА. ИСПРАВЬ КАЖДЫЙ ПУНКТ:',
+    ...issues.map((it, idx) => `${idx + 1}. ${it.message}`),
+    'Выдай полностью переработанный, глубокий русский урок строго со всеми квотами и без отписок!',
+  ].join('\n');
 }

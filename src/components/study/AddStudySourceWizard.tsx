@@ -221,11 +221,18 @@ export function AddStudySourceWizard({
       });
       onIngestFinished(finalCategoryId, source);
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        setError('Операция отменена пользователем.');
-      } else {
-        setError(err instanceof Error ? err.message : 'Не удалось обработать источник.');
-      }
+      const msg = err instanceof DOMException && err.name === 'AbortError'
+        ? 'Операция остановлена пользователем. Все уже созданные уроки сохранены.'
+        : err instanceof Error
+          ? err.message
+          : 'Не удалось обработать источник.';
+      setError(msg);
+      setProgress((prev) => ({
+        phase: 'error',
+        message: msg,
+        percent: prev?.percent ?? 0,
+        logs: [...(prev?.logs ?? []), `[ERROR] ${msg}`],
+      }));
     } finally {
       setBusy(false);
       abortRef.current = null;
@@ -602,17 +609,35 @@ export function AddStudySourceWizard({
                 />
               </div>
               {progress.logs && progress.logs.length > 0 && (
-                <div className="max-h-28 overflow-y-auto space-y-1 pt-1 font-mono text-[11px] text-warm-600 dark:text-warm-400">
-                  {progress.logs.slice(-6).map((line, i) => (
-                    <div key={`${i}-${line}`}>› {line}</div>
-                  ))}
+                <div className="max-h-36 overflow-y-auto space-y-1 pt-1 font-mono text-[11px]">
+                  {progress.logs.slice(-10).map((line, i) => {
+                    const isErr = /\[ERROR\]|HTTP\s+\d{3}|ошибка|сбой|не прошёл/i.test(line);
+                    const isWarn = !isErr && /⚠|↻|пропущ|остановлен|пауза/i.test(line);
+                    const isOk = !isErr && !isWarn && /^✓/.test(line);
+                    return (
+                      <div
+                        key={`${i}-${line}`}
+                        className={
+                          isErr
+                            ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                            : isWarn
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : isOk
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-warm-600 dark:text-warm-400'
+                        }
+                      >
+                        › {line}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
           )}
 
           {error && (
-            <p className="text-xs text-rose-600 dark:text-rose-400 font-medium">{error}</p>
+            <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold">{error}</p>
           )}
 
           <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
@@ -622,7 +647,7 @@ export function AddStudySourceWizard({
                 onClick={() => abortRef.current?.abort()}
                 className="px-4 py-2.5 text-xs font-semibold rounded-xl border border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
               >
-                Остановить
+                {progress?.phase === 'lessons' ? 'Пауза / Стоп' : 'Остановить'}
               </button>
             )}
             <button

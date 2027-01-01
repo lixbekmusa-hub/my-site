@@ -63,6 +63,7 @@ export interface LessonOutlineItem {
   sourceRef: string;
   estimatedMinutes: number;
   keyTopics: string[];
+  requiredFacts?: string[];
 }
 
 export interface StudyBlueprint {
@@ -122,6 +123,7 @@ export interface StudySourceRecord {
   blueprint: StudyBlueprint;
   cheatSheet: string;
   extractedText: string;
+  mapSummary?: string;
   status: 'ready' | 'partial' | 'generating';
   completedOutlineOrders: number[];
   failedOutlineOrders: number[];

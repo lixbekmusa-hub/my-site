@@ -3,13 +3,19 @@
  * Implements 45s idle timeout, 300s max total timeout, live HUD telemetry,
  * Map-Reduce chunking, and checkpointed lesson generation (resume anytime).
  */
-import type { StudyDepthMode, StudySourceKind } from '../../functions/api/study/studySchemas';
+import {
+  formatQualityRetryFeedback,
+  validateLessonQuality,
+  type StudyDepthMode,
+  type StudySourceKind,
+} from '../../functions/api/study/studySchemas';
 import {
   extractAudioChunksClient,
   extractPdfClient,
   extractTextFile,
   extractVideoClient,
   mergeTimestampedNotes,
+  selectRelevantContextForOutline,
   splitIntoOverlappingChunks,
   type ExtractedImageFrame,
 } from './studySourceExtractor';
@@ -39,7 +45,7 @@ const MAX_TOTAL_TIMEOUT_MS = 300_000;
 async function postSseJson<T>(
   url: string,
   payload: Record<string, unknown>,
-  onTick?: (info: { stage?: string; approxTokens?: number; elapsedMs?: number }) => void,
+  onTick?: (info: { stage?: string; approxTokens?: number; elapsedMs?: number; message?: string }) => void,
   signal?: AbortSignal,
 ): Promise<T> {
   const controller = new AbortController();
@@ -72,10 +78,12 @@ async function postSseJson<T>(
     });
 
     if (!res.ok) {
-      let errMsg = `Ошибка сервера (${res.status})`;
+      let errMsg = `HTTP ${res.status}: ошибка сервера`;
       try {
-        const errBody = (await res.json()) as { error?: string };
-        if (errBody?.error) errMsg = errBody.error;
+        const errBody = (await res.json()) as { error?: string; code?: string };
+        if (errBody?.error) {
+          errMsg = `HTTP ${res.status}${errBody.code ? ` (${errBody.code})` : ''}: ${errBody.error}`;
+        }
       } catch {
         // Ignore parse error
       }
@@ -83,7 +91,7 @@ async function postSseJson<T>(
     }
 
     if (!res.body) {
-      throw new Error('Сервер вернул пустой поток ответа.');
+      throw new Error('HTTP 502: сервер вернул пустой поток ответа.');
     }
 
     const reader = res.body.getReader();
@@ -122,20 +130,24 @@ async function postSseJson<T>(
             stage: typeof parsed.stage === 'string' ? parsed.stage : undefined,
             approxTokens: typeof parsed.approxTokens === 'number' ? parsed.approxTokens : undefined,
             elapsedMs: typeof parsed.elapsedMs === 'number' ? parsed.elapsedMs : Date.now() - startedAt,
-          });
+            message: typeof parsed.message === 'string' ? parsed.message : undefined,
+          } as { stage?: string; approxTokens?: number; elapsedMs?: number; message?: string });
         } else if (eventName === 'complete') {
           finalData = parsed.data as T;
         } else if (eventName === 'error') {
-          streamError = typeof parsed.message === 'string' ? parsed.message : 'Ошибка потоковой генерации.';
+          const status = typeof parsed.status === 'number' ? parsed.status : undefined;
+          const code = typeof parsed.code === 'string' ? parsed.code : undefined;
+          const rawMessage = typeof parsed.message === 'string' ? parsed.message : 'Ошибка потоковой генерации.';
+          streamError = `${status ? `HTTP ${status}` : 'STREAM'}${code ? ` (${code})` : ''}: ${rawMessage}`;
         }
       }
     }
 
     if (streamError) throw new Error(streamError);
-    if (finalData === undefined) throw new Error('Поток завершился без итоговых данных.');
+    if (finalData === undefined) throw new Error('JSON_ERROR: поток завершился без итоговых данных.');
     return finalData;
   } catch (err) {
-    if (timedOutReason) throw new Error(timedOutReason);
+    if (timedOutReason) throw new Error(`HTTP 504 (TIMEOUT): ${timedOutReason}`);
     throw err;
   } finally {
     if (idleTimer) clearTimeout(idleTimer);
@@ -187,6 +199,7 @@ function normalizeBlueprint(raw: Partial<StudyBlueprint>, fallbackTitle: string)
     sourceRef: typeof o?.sourceRef === 'string' ? o.sourceRef.trim() : `Часть ${idx + 1}`,
     estimatedMinutes: typeof o?.estimatedMinutes === 'number' ? Math.max(5, Math.round(o.estimatedMinutes)) : 12,
     keyTopics: Array.isArray(o?.keyTopics) ? o.keyTopics.filter((t): t is string => typeof t === 'string' && t.trim().length > 0) : [],
+    requiredFacts: Array.isArray(o?.requiredFacts) ? o.requiredFacts.filter((f): f is string => typeof f === 'string' && f.trim().length > 0) : [],
   }));
   return {
     courseTitle: typeof raw.courseTitle === 'string' && raw.courseTitle.trim() ? raw.courseTitle.trim() : fallbackTitle,
@@ -205,6 +218,7 @@ function normalizeBlueprint(raw: Partial<StudyBlueprint>, fallbackTitle: string)
       sourceRef: 'Весь материал',
       estimatedMinutes: 12,
       keyTopics: [fallbackTitle],
+      requiredFacts: [],
     }],
   };
 }
@@ -321,14 +335,22 @@ function normalizeLesson(
   };
 }
 
-function selectRelevantContext(fullText: string, outline: LessonOutlineItem, totalOutlines: number): string {
-  const maxCtx = 22_000;
-  if (fullText.length <= maxCtx) return fullText;
-  const approxIdx = Math.max(0, outline.order - 1);
-  const segLen = Math.ceil(fullText.length / Math.max(1, totalOutlines));
-  const start = Math.max(0, approxIdx * segLen - 2_000);
-  const end = Math.min(fullText.length, start + maxCtx);
-  return fullText.slice(start, end);
+function waitMs(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Cancelled', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Cancelled', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export interface RunIngestOptions {
@@ -377,7 +399,11 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
       );
       totalPages = pdfRes.totalPages;
       extractedText = pdfRes.text;
-      pushLog(`PDF прочитан: ${pdfRes.totalPages} стр.${pdfRes.isScannedLikely ? ' (обнаружен скан)' : ''}`, 'extract', 26);
+      pushLog(
+        `Извлечено ${pdfRes.totalPages} стр., ${pdfRes.extractedChars.toLocaleString('ru-RU')} символов${pdfRes.isScannedLikely ? ' (обнаружен скан)' : ''}${pdfRes.workerMode === 'fallback' ? ' [без worker]' : ''}`,
+        'extract',
+        26,
+      );
 
       if (pdfRes.ocrPages.length > 0) {
         const ocrItems = await runOcrBatches(
@@ -396,7 +422,7 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
           }
         }
         extractedText = extractedText.replace(/\{\{OCR_PENDING_\d+\}\}/g, '[Пустая страница / изображение не распознано]');
-        pushLog(`Vision OCR завершён: ${ocrItems.length} стр. распознано`, 'ocr', 44);
+        pushLog(`Vision OCR завершён: ${ocrItems.length} стр. распознано (${extractedText.length.toLocaleString('ru-RU')} симв.)`, 'ocr', 44);
       }
     } else if (opts.sourceKind === 'video') {
       const vidRes = await extractVideoClient(
@@ -405,7 +431,7 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
         opts.signal,
       );
       durationSeconds = vidRes.durationSeconds;
-      if (vidRes.audioFallbackNote) pushLog(vidRes.audioFallbackNote, 'extract', 28);
+      if (vidRes.audioFallbackNote) pushLog(`⚠ ${vidRes.audioFallbackNote}`, 'extract', 28);
 
       const slideItems = vidRes.keyframes.length > 0
         ? await runOcrBatches(
@@ -424,27 +450,33 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
         if (opts.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
         const chunk = vidRes.audioChunks[i];
         pushLog(`Транскрибация и перевод аудио: чанк ${i + 1}/${vidRes.audioChunks.length}`, 'transcribe', 45 + ((i + 1) / vidRes.audioChunks.length) * 18);
-        const tr = await postSseJson<{ segments?: Array<{ timestamp: string; text: string }> }>(
-          '/api/study/analyze',
-          {
-            action: 'transcribe_chunk',
-            title: rawTitle,
-            audioBase64: chunk.base64,
-            audioMimeType: chunk.mimeType,
-            startSeconds: chunk.startSeconds,
-            chunkIndex: chunk.index,
-            totalChunks: chunk.total,
-          },
-          (tick) => opts.onProgress({
-            phase: 'transcribe',
-            message: `Транскрибация чанка ${i + 1}/${vidRes.audioChunks.length}…`,
-            detail: tick.approxTokens ? `~${tick.approxTokens} ток.` : undefined,
-            percent: Math.round(45 + ((i + 0.5) / vidRes.audioChunks.length) * 18),
-            logs: [...logs],
-          }),
-          opts.signal,
-        );
-        if (Array.isArray(tr.segments)) transcriptSegments.push(...tr.segments);
+        try {
+          const tr = await postSseJson<{ segments?: Array<{ timestamp: string; text: string }> }>(
+            '/api/study/analyze',
+            {
+              action: 'transcribe_chunk',
+              title: rawTitle,
+              audioBase64: chunk.base64,
+              audioMimeType: chunk.mimeType,
+              startSeconds: chunk.startSeconds,
+              chunkIndex: chunk.index,
+              totalChunks: chunk.total,
+            },
+            (tick) => opts.onProgress({
+              phase: 'transcribe',
+              message: `Транскрибация чанка ${i + 1}/${vidRes.audioChunks.length}…`,
+              detail: tick.approxTokens ? `~${tick.approxTokens} ток.` : undefined,
+              percent: Math.round(45 + ((i + 0.5) / vidRes.audioChunks.length) * 18),
+              logs: [...logs],
+            }),
+            opts.signal,
+          );
+          if (Array.isArray(tr.segments)) transcriptSegments.push(...tr.segments);
+        } catch (chunkErr) {
+          if (chunkErr instanceof DOMException && chunkErr.name === 'AbortError') throw chunkErr;
+          const msg = chunkErr instanceof Error ? chunkErr.message : 'сбой аудиочанка';
+          pushLog(`[ERROR] Аудиочанк ${i + 1}/${vidRes.audioChunks.length} пропущен: ${msg}`, 'transcribe', 45 + ((i + 1) / vidRes.audioChunks.length) * 18);
+        }
       }
 
       extractedText = mergeTimestampedNotes(slideItems, transcriptSegments);
@@ -456,6 +488,7 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
         opts.signal,
       );
       durationSeconds = audRes.durationSeconds;
+      if (audRes.fallbackNote) pushLog(`⚠ ${audRes.fallbackNote}`, 'extract', 26);
       const transcriptSegments: Array<{ timestamp: string; text: string }> = [];
       for (let i = 0; i < audRes.chunks.length; i += 1) {
         if (opts.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
@@ -488,18 +521,26 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
     throw new Error('Не удалось извлечь учебный текст из файла. Попробуйте другой файл или вставьте текст вручную.');
   }
 
-  // Map-Reduce for very large docs (>18k chars)
+  // Full Map-Reduce for large docs (> 12 000 chars) without silently dropping middle/end!
   let blueprintInputText = extractedText;
-  if (extractedText.length > 18_000) {
-    const chunks = splitIntoOverlappingChunks(extractedText, 13_000, 1_200).slice(0, 10);
-    pushLog(`Большой материал: Map-Reduce разбор (${chunks.length} фрагментов)…`, 'map', 64);
+  let mapSummary: string | undefined;
+  const MAP_REDUCE_THRESHOLD = 12_000;
+  const MAX_MAP_CHUNKS = 30;
+
+  if (extractedText.length > MAP_REDUCE_THRESHOLD) {
+    const allChunks = splitIntoOverlappingChunks(extractedText, 10_000, 1_000);
+    const chunks = allChunks.slice(0, MAX_MAP_CHUNKS);
+    if (allChunks.length > MAX_MAP_CHUNKS) {
+      pushLog(`⚠ Документ очень большой (${allChunks.length} фрагментов): разобраны первые ${MAX_MAP_CHUNKS}.`, 'map', 64);
+    }
+    pushLog(`Полный Map-Reduce разбор (${chunks.length} перекрывающихся фрагментов, без потерь)…`, 'map', 64);
     const mapSummaries: string[] = [];
     for (let i = 0; i < chunks.length; i += 1) {
       if (opts.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
       const chunk = chunks[i];
       opts.onProgress({
         phase: 'map',
-        message: `Анализ главы ${i + 1}/${chunks.length} (${chunk.markerRange})…`,
+        message: `Извлечение фактов: глава ${i + 1}/${chunks.length} (${chunk.markerRange})…`,
         percent: Math.round(64 + ((i + 1) / chunks.length) * 14),
         logs: [...logs],
       });
@@ -509,6 +550,7 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
         keyConcepts?: string[];
         definitions?: string[];
         formulasAndCommands?: string[];
+        factsAndExamples?: string[];
         examTraps?: string[];
       }>(
         '/api/study/analyze',
@@ -528,11 +570,13 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
         mapped.keyConcepts?.length ? `Понятия: ${mapped.keyConcepts.join(', ')}` : '',
         mapped.definitions?.length ? `Определения:\n- ${mapped.definitions.join('\n- ')}` : '',
         mapped.formulasAndCommands?.length ? `Формулы/команды:\n- ${mapped.formulasAndCommands.join('\n- ')}` : '',
+        mapped.factsAndExamples?.length ? `Факты и примеры:\n- ${mapped.factsAndExamples.join('\n- ')}` : '',
         mapped.examTraps?.length ? `Ловушки:\n- ${mapped.examTraps.join('\n- ')}` : '',
       ].filter(Boolean).join('\n'));
     }
-    blueprintInputText = mapSummaries.join('\n\n');
-    pushLog('Сводка всех глав готова, строим план курса…', 'blueprint', 78);
+    mapSummary = mapSummaries.join('\n\n');
+    blueprintInputText = mapSummary;
+    pushLog(`Сводка всех ${chunks.length} глав готова (${mapSummary.length.toLocaleString('ru-RU')} симв.), строим план курса…`, 'blueprint', 78);
   } else {
     pushLog('Перевод на русский, построение плана курса и шпаргалки…', 'blueprint', 68);
   }
@@ -551,13 +595,18 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
     },
     (tick) => opts.onProgress({
       phase: 'blueprint',
-      message: 'AI строит структуру уроков и шпаргалку…',
+      message: tick.message || 'AI строит структуру уроков, requiredFacts и шпаргалку…',
       detail: tick.approxTokens ? `~${tick.approxTokens} ток.` : undefined,
       percent: 78,
       logs: [...logs],
     }),
     opts.signal,
   );
+
+  const MAX_STORED_TEXT = 300_000;
+  if (extractedText.length > MAX_STORED_TEXT) {
+    pushLog(`⚠ Исходник длиннее ${MAX_STORED_TEXT.toLocaleString('ru-RU')} симв. — в базе сохранены первые ${MAX_STORED_TEXT.toLocaleString('ru-RU')} симв.`, 'blueprint', 80);
+  }
 
   const blueprint = normalizeBlueprint(rawBlueprint, rawTitle);
   const source: StudySourceRecord = {
@@ -574,7 +623,8 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
     durationSeconds,
     blueprint,
     cheatSheet: blueprint.examCheatSheet,
-    extractedText: extractedText.slice(0, 180_000),
+    extractedText: extractedText.slice(0, MAX_STORED_TEXT),
+    mapSummary: mapSummary?.slice(0, 60_000),
     status: 'generating',
     completedOutlineOrders: [],
     failedOutlineOrders: [],
@@ -596,6 +646,8 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
   return { source, lessons };
 }
 
+const MAX_CLIENT_LESSON_RETRIES = 2;
+
 export async function generateRemainingLessons(
   source: StudySourceRecord,
   opts: {
@@ -614,7 +666,10 @@ export async function generateRemainingLessons(
   for (let i = 0; i < outlines.length; i += 1) {
     const outline = outlines[i];
     if (doneSet.has(outline.order)) continue;
-    if (opts.signal?.aborted) break;
+    if (opts.signal?.aborted) {
+      stepLogs.push(`⚠ Остановлено пользователем на уроке ${i + 1} из ${outlines.length}. Прогресс сохранён.`);
+      break;
+    }
 
     const basePct = 82 + (i / Math.max(1, outlines.length)) * 17;
     opts.onProgress({
@@ -624,31 +679,96 @@ export async function generateRemainingLessons(
       logs: [...stepLogs],
     });
 
-    try {
-      const context = selectRelevantContext(source.extractedText, outline, outlines.length);
-      const rawLesson = await postSseJson<Record<string, unknown>>(
-        '/api/study/generate-lesson',
-        {
-          courseTitle: source.title,
-          categoryName: opts.categoryName,
-          sourceKind: source.sourceKind,
-          depth: source.depthMode,
-          outline,
-          sourceContext: context,
-          lessonIndex: i + 1,
-          totalLessons: outlines.length,
-        },
-        (tick) => opts.onProgress({
-          phase: 'lessons',
-          message: `Генерация урока ${i + 1} из ${outlines.length}: «${outline.title}»`,
-          detail: tick.approxTokens ? `~${tick.approxTokens} ток.` : undefined,
-          percent: Math.round(basePct + 2),
-          logs: [...stepLogs],
-        }),
-        opts.signal,
-      );
+    const context = selectRelevantContextForOutline(
+      source.extractedText,
+      outline,
+      outlines.length,
+      source.mapSummary,
+      24_000,
+    );
 
-      const lesson = normalizeLesson(rawLesson, source, outline);
+    let bestRaw: Record<string, unknown> | null = null;
+    let bestIssueCount = Number.POSITIVE_INFINITY;
+    let retryFeedback = '';
+    let lastError = '';
+    let aborted = false;
+
+    for (let attempt = 0; attempt <= MAX_CLIENT_LESSON_RETRIES; attempt += 1) {
+      if (opts.signal?.aborted) {
+        aborted = true;
+        break;
+      }
+
+      if (attempt > 0) {
+        stepLogs.push(`↻ Повтор ${attempt}/${MAX_CLIENT_LESSON_RETRIES} для урока ${i + 1}…`);
+        opts.onProgress({
+          phase: 'lessons',
+          message: `Повторная попытка ${attempt}/${MAX_CLIENT_LESSON_RETRIES} урока ${i + 1}: «${outline.title}»`,
+          percent: Math.round(basePct + 1),
+          logs: [...stepLogs],
+        });
+        await waitMs(800 * attempt, opts.signal).catch(() => { aborted = true; });
+        if (aborted) break;
+      }
+
+      try {
+        const rawLesson = await postSseJson<Record<string, unknown>>(
+          '/api/study/generate-lesson',
+          {
+            courseTitle: source.title,
+            categoryName: opts.categoryName,
+            sourceKind: source.sourceKind,
+            depth: source.depthMode,
+            outline,
+            sourceContext: context,
+            lessonIndex: i + 1,
+            totalLessons: outlines.length,
+            retryFeedback: retryFeedback || undefined,
+          },
+          (tick) => opts.onProgress({
+            phase: 'lessons',
+            message: tick.message || `Генерация урока ${i + 1} из ${outlines.length}: «${outline.title}»`,
+            detail: tick.approxTokens ? `~${tick.approxTokens} ток.` : undefined,
+            percent: Math.round(basePct + 2),
+            logs: [...stepLogs],
+          }),
+          opts.signal,
+        );
+
+        const quality = validateLessonQuality(rawLesson, source.depthMode);
+        if (quality.issues.length < bestIssueCount) {
+          bestRaw = rawLesson;
+          bestIssueCount = quality.issues.length;
+        }
+
+        if (quality.ok) {
+          break;
+        }
+
+        retryFeedback = formatQualityRetryFeedback(quality.issues);
+        const summary = quality.issues.map((q) => q.code).join(', ');
+        if (attempt < MAX_CLIENT_LESSON_RETRIES) {
+          stepLogs.push(`[ERROR] Урок ${i + 1} не прошёл анти-лень контроль (${summary}) — перегенерируем…`);
+        } else {
+          stepLogs.push(`⚠ Урок ${i + 1} сохранён с замечаниями (${summary}).`);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          aborted = true;
+          break;
+        }
+        lastError = err instanceof Error ? err.message : 'неизвестный сбой генерации';
+        stepLogs.push(`[ERROR] Урок ${i + 1}, попытка ${attempt + 1}: ${lastError}`);
+      }
+    }
+
+    if (aborted) {
+      stepLogs.push(`⚠ Пауза на уроке ${i + 1}. Все готовые уроки сохранены в базе.`);
+      break;
+    }
+
+    if (bestRaw) {
+      const lesson = normalizeLesson(bestRaw, source, outline);
       await saveGeneratedLesson(lesson);
       doneSet.add(outline.order);
       source = {
@@ -660,12 +780,11 @@ export async function generateRemainingLessons(
       };
       await saveStudySource(source);
       savedLessons.push(lesson);
-      stepLogs.push(`Урок ${i + 1} из ${outlines.length} сгенерирован и сохранён`);
+      stepLogs.push(`✓ Урок ${i + 1} из ${outlines.length} сохранён (карточек: ${lesson.flashcards.length}, квиз: ${lesson.quizList.length})`);
       opts.onLessonSaved?.(lesson, source);
-    } catch (err) {
+    } else {
       failedSet.add(outline.order);
-      const msg = err instanceof Error ? err.message : 'сбой генерации';
-      stepLogs.push(`⚠ Урок ${i + 1} отложен: ${msg}`);
+      stepLogs.push(`[ERROR] Урок ${i + 1} отложен после ${MAX_CLIENT_LESSON_RETRIES + 1} попыток: ${lastError || 'пустой ответ'}`);
       source = {
         ...source,
         completedOutlineOrders: Array.from(doneSet).sort((a, b) => a - b),

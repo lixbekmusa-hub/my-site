@@ -9,8 +9,10 @@ import {
   GENERATE_LESSON_SYSTEM_INSTRUCTION,
   STUDY_AI_MODEL,
   extractGeminiError,
+  formatQualityRetryFeedback,
   repairAndParseJson,
   resolveLessonThinkingLevel,
+  validateLessonQuality,
   type StudyDepthMode,
   type StudySourceKind,
 } from './studySchemas.ts';
@@ -36,6 +38,7 @@ interface GenerateLessonBody {
   sourceContext?: unknown;
   totalLessons?: unknown;
   lessonIndex?: unknown;
+  retryFeedback?: unknown;
 }
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -88,25 +91,31 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const totalLessons = typeof body.totalLessons === 'number' ? Math.max(1, Math.round(body.totalLessons)) : 1;
   const lessonIndex = typeof body.lessonIndex === 'number' ? Math.max(1, Math.round(body.lessonIndex)) : 1;
   const thinkingLevel = resolveLessonThinkingLevel(depth, sourceKind);
-  const maxOutputTokens = depth === 'express' ? 3500 : 5200;
+  const maxOutputTokens = depth === 'express' ? 4096 : 8192;
+  const externalRetryFeedback = Array.isArray(body.retryFeedback)
+    ? body.retryFeedback.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).join('\n')
+    : typeof body.retryFeedback === 'string'
+      ? body.retryFeedback.trim()
+      : '';
 
   const depthGuidance =
     depth === 'express'
-      ? 'Режим Экспресс-шпаргалка: кратко, плотно, без воды; 3 карточки зубрёжки, 3 вопроса квиза, 2 ловушки.'
+      ? 'Режим Экспресс-шпаргалка: плотно и БЕЗ ВОДЫ, но строго сохрани все квоты: 4 карточки зубрёжки, 4 вопроса квиза (с разбором неверных вариантов), 2 ловушки, 2–3 абзаца теории.'
       : depth === 'deep'
-        ? 'Режим Полная зубрёжка к экзамену: максимум важных деталей, формул, исключений и примеров; 4–5 карточек зубрёжки, 4–5 вопросов квиза, 3 ловушки.'
-        : 'Режим Авто: оптимальный баланс глубины и ясности; 3–4 карточки зубрёжки, 3–4 вопроса квиза, 2–3 ловушки.';
+        ? 'Режим Полная зубрёжка к экзамену: МАКСИМУМ глубины, формул, исключений, числовых примеров и разбора подвохов; 5–6 карточек зубрёжки, 5–6 вопросов квиза, 3 ловушки, 4–5 подробных абзацев теории.'
+        : 'Режим Авто: глубокий, понятный и не халтурный разбор; минимум 4 карточки зубрёжки, 4 вопроса квиза, 2–3 ловушки, 3–5 подробных абзацев теории.';
 
-  const prompt = [
+  const basePrompt = [
     `Курс: ${courseTitle}${categoryName ? ` (Раздел: ${categoryName})` : ''}.`,
     `Урок ${lessonIndex} из ${totalLessons}. Тип источника: ${sourceKind}.`,
     depthGuidance,
-    `План этого урока (lessonOutline): ${JSON.stringify(body.outline)}`,
-    'Опирайся строго на релевантный материал источника ниже (если он на иностранном языке — переведи и адаптируй на русский, сохраняя термины в скобках):',
+    `План этого урока (lessonOutline, обязательно раскрой ВСЕ пункты keyTopics и requiredFacts): ${JSON.stringify(body.outline)}`,
+    externalRetryFeedback ? `\n${externalRetryFeedback}\n` : '',
+    'Опирайся строго на релевантный материал источника ниже. Если он на иностранном языке — переведи и адаптируй ВСЕ объяснения на русский в формате «Русский перевод (Original Term)»:',
     '--- КОНТЕКСТ ИСТОЧНИКА ---',
     sourceContext,
     '--- КОНЕЦ КОНТЕКСТА ---',
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 
   const ai = new GoogleGenAI({
     apiKey,
@@ -173,11 +182,12 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         }));
       }, HEARTBEAT_MS);
 
-      try {
+      const runSingleAttempt = async (promptText: string, attempt: number): Promise<string> => {
+        accumulated = '';
         const aiStream = await ai.interactions.create({
           model: STUDY_AI_MODEL,
           system_instruction: GENERATE_LESSON_SYSTEM_INSTRUCTION,
-          input: [{ type: 'text', text: prompt }],
+          input: [{ type: 'text', text: promptText }],
           generation_config: {
             thinking_level: thinkingLevel,
             max_output_tokens: maxOutputTokens,
@@ -200,7 +210,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               if (now - lastDeltaEmit >= 250) {
                 lastDeltaEmit = now;
                 safeEnqueue(formatSse('delta', {
-                  stage: 'generating',
+                  stage: attempt > 1 ? 'retrying' : 'generating',
+                  attempt,
                   lessonIndex,
                   totalLessons,
                   thinkingLevel,
@@ -214,9 +225,56 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             }
           }
         }
+        return accumulated;
+      };
 
+      try {
+        let rawText = await runSingleAttempt(basePrompt, 1);
         if (cancelled) return;
-        const parsed = repairAndParseJson(accumulated);
+
+        let parsed = repairAndParseJson(rawText);
+        let quality = parsed.ok ? validateLessonQuality(parsed.value, depth) : null;
+
+        // Auto-retry once server-side if JSON failed or severe anti-laziness/Russian defects occurred
+        const severeIssues = quality?.issues.filter((i) =>
+          i.code === 'english_ratio'
+          || i.code === 'slop_detected'
+          || i.code === 'missing_flashcards'
+          || i.code === 'missing_quiz'
+          || i.code === 'thin_theory'
+          || i.code === 'missing_traps',
+        ) ?? [];
+
+        if (!cancelled && (!parsed.ok || severeIssues.length > 0)) {
+          const feedback = !parsed.ok
+            ? `Предыдущий JSON был повреждён (${parsed.error}). Верни строго валидный, полный JSON урока без обрывов!`
+            : formatQualityRetryFeedback(severeIssues);
+          safeEnqueue(formatSse('status', {
+            stage: 'retrying',
+            attempt: 2,
+            lessonIndex,
+            totalLessons,
+            thinkingLevel,
+            elapsedMs: Date.now() - startedAt,
+            reason: !parsed.ok ? 'JSON_REPAIR_RETRY' : severeIssues.map((s) => s.code).join(','),
+            message: !parsed.ok
+              ? `Повтор урока ${lessonIndex}: восстановление JSON…`
+              : `Анти-лень повтор урока ${lessonIndex}: исправляем ${severeIssues.map((s) => s.code).join(', ')}…`,
+            model: STUDY_AI_MODEL,
+          }));
+          rawText = await runSingleAttempt(`${basePrompt}\n\n${feedback}`, 2);
+          if (cancelled) return;
+          const retryParsed = repairAndParseJson(rawText);
+          if (retryParsed.ok) {
+            const retryQuality = validateLessonQuality(retryParsed.value, depth);
+            // Keep retry if first failed OR retry has fewer/equal issues
+            if (!parsed.ok || !quality || retryQuality.issues.length <= quality.issues.length) {
+              parsed = retryParsed;
+              quality = retryQuality;
+            }
+          }
+        }
+
         if (!parsed.ok) {
           safeEnqueue(formatSse('error', {
             status: 502,
@@ -231,11 +289,14 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         safeEnqueue(formatSse('complete', {
           data: parsed.value,
           repaired: parsed.repaired,
+          qualityOk: quality?.ok ?? false,
+          qualityIssues: quality?.issues ?? [],
+          latinRatio: quality?.latinRatio ?? 0,
           thinkingLevel,
           model: STUDY_AI_MODEL,
           durationMs: Date.now() - startedAt,
-          bytes: accumulated.length,
-          approxTokens: Math.ceil(accumulated.length / 4),
+          bytes: rawText.length,
+          approxTokens: Math.ceil(rawText.length / 4),
         }));
       } catch (err: unknown) {
         const info = extractGeminiError(err);

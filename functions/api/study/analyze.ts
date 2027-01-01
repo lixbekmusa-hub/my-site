@@ -221,7 +221,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         type: 'text',
         text: [
           `Источник: ${titleHint || 'Учебный материал'} (${sourceKind}). Диапазон: ${markerRange}.`,
-          'Разбери фрагмент и сохрани все ключевые термины, определения, формулы, команды и экзаменационные ловушки.',
+          'Разбери фрагмент ДОСЛОВНО И БЕЗ ПОТЕРЬ: сохрани все определения, термины, формулы, числа, даты, команды, примеры, причинно-следственные связи и экзаменационные ловушки.',
           '--- НАЧАЛО ФРАГМЕНТА ---',
           chunkText,
           '--- КОНЕЦ ФРАГМЕНТА ---',
@@ -230,8 +230,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     ];
     systemInstruction = MAP_CHUNK_SYSTEM_INSTRUCTION;
     schema = MAP_CHUNK_SCHEMA;
-    thinkingLevel = 'low';
-    maxOutputTokens = 2800;
+    thinkingLevel = chunkText.length > 9_000 ? 'medium' : 'low';
+    maxOutputTokens = 4096;
   } else {
     // blueprint
     const text = typeof body.text === 'string' ? body.text.trim() : '';
@@ -245,7 +245,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     thinkingLevel = resolveBlueprintThinkingLevel(sourceKind, text.length, depth);
     systemInstruction = BLUEPRINT_SYSTEM_INSTRUCTION;
     schema = BLUEPRINT_SCHEMA;
-    maxOutputTokens = depth === 'express' ? 3500 : 6000;
+    maxOutputTokens = depth === 'express' ? 4096 : 8192;
 
     inputBlocks = [
       {

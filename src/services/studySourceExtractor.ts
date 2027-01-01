@@ -37,8 +37,10 @@ export interface TextChunk {
 export interface PdfExtractionResult {
   text: string;
   totalPages: number;
+  extractedChars: number;
   ocrPages: ExtractedImageFrame[];
   isScannedLikely: boolean;
+  workerMode: 'local' | 'fallback';
 }
 
 export interface VideoExtractionResult {
@@ -163,25 +165,67 @@ function canvasToJpegBase64(canvas: HTMLCanvasElement, quality = 0.78): string {
 
 /**
  * Dynamically imports `pdfjs-dist` strictly in the browser (never bundled into Worker!).
+ * Uses a local same-origin Vite `?url` worker asset to avoid CDN 404/CORS failures.
  * Extracts text per page with `[Стр. N]` markers and renders scanned pages (<50 chars)
- * to JPEG <= 1200px for Vision OCR.
+ * to JPEG <= 1000px (quality 0.75) for Vision OCR.
  */
 export async function extractPdfClient(
   file: File,
   onProgress: (message: string, ratio: number) => void,
   signal?: AbortSignal,
 ): Promise<PdfExtractionResult> {
-  onProgress('Загрузка движка PDF…', 0.05);
+  onProgress('Загрузка локального движка PDF…', 0.05);
   const pdfjsLib = await import('pdfjs-dist');
-  pdfjsLib.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
+  let workerMode: 'local' | 'fallback' = 'local';
+  try {
+    const workerMod = await import('pdfjs-dist/build/pdf.worker.min.mjs?url');
+    if (workerMod?.default) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = workerMod.default;
+    } else {
+      throw new Error('Локальный URL PDF-воркера пуст');
+    }
+  } catch {
+    workerMode = 'fallback';
+    // Avoid blocking on broken external CDN; disable worker fallback cleanly when needed
+    pdfjsLib.GlobalWorkerOptions.workerSrc = '';
+  }
 
   const arrayBuffer = await file.arrayBuffer();
-  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) });
-  const pdfDoc = await loadingTask.promise;
-  const totalPages = pdfDoc.numPages;
+  const dataBytes = new Uint8Array(arrayBuffer);
+  let pdfDoc: Awaited<ReturnType<typeof pdfjsLib.getDocument>['promise']>;
+  try {
+    const loadingTask = pdfjsLib.getDocument({
+      data: dataBytes,
+      disableFontFace: true,
+      useSystemFonts: true,
+    });
+    pdfDoc = await loadingTask.promise;
+  } catch (firstErr) {
+    // Retry once without external worker if worker script failed to spawn
+    if (workerMode === 'local') {
+      workerMode = 'fallback';
+      pdfjsLib.GlobalWorkerOptions.workerSrc = '';
+      try {
+        const retryTask = pdfjsLib.getDocument({
+          data: new Uint8Array(arrayBuffer),
+          disableFontFace: true,
+          useSystemFonts: true,
+        });
+        pdfDoc = await retryTask.promise;
+      } catch (retryErr) {
+        const msg = retryErr instanceof Error ? retryErr.message : String(firstErr);
+        throw new Error(`Не удалось прочитать PDF (${msg}). Проверьте, что файл не защищён паролем и не повреждён.`);
+      }
+    } else {
+      const msg = firstErr instanceof Error ? firstErr.message : 'ошибка формата';
+      throw new Error(`Не удалось прочитать PDF (${msg}).`);
+    }
+  }
 
+  const totalPages = pdfDoc.numPages;
   const pageTexts: string[] = [];
   const scannedPageNums: number[] = [];
+  let extractedChars = 0;
 
   for (let p = 1; p <= totalPages; p += 1) {
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
@@ -197,6 +241,7 @@ export async function extractPdfClient(
       }
     }
     const pageText = lines.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    extractedChars += pageText.length;
     if (isPdfPageScanned(pageText)) {
       scannedPageNums.push(p);
       pageTexts.push(`[Стр. ${p}]\n{{OCR_PENDING_${p}}}`);
@@ -205,9 +250,14 @@ export async function extractPdfClient(
     }
   }
 
-  // Cap OCR rendering at first 24 scanned pages to keep UX crisp and fast
+  onProgress(
+    `Извлечено ${totalPages} стр., ${extractedChars.toLocaleString('ru-RU')} символов`,
+    0.6,
+  );
+
+  // Cap OCR rendering at first 30 scanned pages to preserve responsiveness
   const ocrPages: ExtractedImageFrame[] = [];
-  const toRender = scannedPageNums.slice(0, 24);
+  const toRender = scannedPageNums.slice(0, 30);
   if (toRender.length > 0) {
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
@@ -215,10 +265,10 @@ export async function extractPdfClient(
       for (let i = 0; i < toRender.length; i += 1) {
         if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
         const pageNum = toRender[i];
-        onProgress(`Подготовка сканов для OCR: ${i + 1}/${toRender.length}`, 0.6 + ((i + 1) / toRender.length) * 0.35);
+        onProgress(`Подготовка сканов для OCR: ${i + 1}/${toRender.length} (≤1000px JPEG)`, 0.6 + ((i + 1) / toRender.length) * 0.35);
         const page = await pdfDoc.getPage(pageNum);
         const baseViewport = page.getViewport({ scale: 1 });
-        const maxSide = 1200;
+        const maxSide = 1000;
         const scale = Math.min(2.0, maxSide / Math.max(baseViewport.width, baseViewport.height, 1));
         const viewport = page.getViewport({ scale });
         canvas.width = Math.max(1, Math.round(viewport.width));
@@ -230,7 +280,7 @@ export async function extractPdfClient(
           marker: `[Стр. ${pageNum}]`,
           pageNumber: pageNum,
           mimeType: 'image/jpeg',
-          base64: canvasToJpegBase64(canvas, 0.78),
+          base64: canvasToJpegBase64(canvas, 0.75),
         });
       }
     }
@@ -240,8 +290,10 @@ export async function extractPdfClient(
   return {
     text: pageTexts.join('\n\n'),
     totalPages,
+    extractedChars,
     ocrPages,
     isScannedLikely,
+    workerMode,
   };
 }
 
@@ -288,17 +340,21 @@ function encodeWav16kMono(samples: Float32Array, sampleRate: number): ArrayBuffe
 }
 
 /**
- * Decodes audio in browser via AudioContext -> resamples to 16kHz mono WAV chunks (~150s each,
- * ~4.8MB raw / ~6.4MB base64 — safely under Worker's 12MB payload limit).
+ * Decodes audio in browser via AudioContext -> resamples to 16kHz mono WAV chunks (~60s each,
+ * ~1.92MB raw / ~2.56MB base64 — strictly under Cloudflare Worker 128 MB RAM budget).
  */
+export const DEFAULT_AUDIO_CHUNK_SEC = 60;
+export const MAX_DIRECT_AUDIO_BYTES = 2.5 * 1024 * 1024;
+const DECODE_AUDIO_TIMEOUT_MS = 20_000;
+
 export async function extractAudioChunksClient(
   file: File,
   onProgress: (message: string, ratio: number) => void,
   signal?: AbortSignal,
-  chunkDurationSec = 150,
+  chunkDurationSec = DEFAULT_AUDIO_CHUNK_SEC,
 ): Promise<{ chunks: ExtractedAudioChunk[]; durationSeconds: number; fallbackNote?: string }> {
-  // Fast path: small native audio file <= 7MB sends directly
-  if (file.size <= 7 * 1024 * 1024 && /\.(mp3|wav|m4a|ogg|aac)$/i.test(file.name)) {
+  // Fast path: small native audio file <= 2.5MB raw (~3.3MB base64) sends directly
+  if (file.size <= MAX_DIRECT_AUDIO_BYTES && /\.(mp3|wav|m4a|ogg|aac)$/i.test(file.name)) {
     onProgress('Подготовка аудиофайла…', 0.3);
     const buf = await file.arrayBuffer();
     const ext = file.name.toLowerCase().split('.').pop() || 'mp3';
@@ -329,7 +385,7 @@ export async function extractAudioChunksClient(
     };
   }
 
-  onProgress('Декодирование аудиодорожки (16 кГц моно)…', 0.25);
+  onProgress('Декодирование аудиодорожки (16 кГц моно, таймаут 20 сек)…', 0.25);
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   if (!AudioCtx) {
     return {
@@ -340,10 +396,24 @@ export async function extractAudioChunksClient(
   }
 
   const ctx = new AudioCtx();
+  let decodeTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const rawBuf = await file.arrayBuffer();
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
-    const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
+    const decoded = await Promise.race<AudioBuffer>([
+      ctx.decodeAudioData(rawBuf.slice(0)),
+      new Promise<never>((_, reject) => {
+        decodeTimer = setTimeout(
+          () => reject(new Error('Таймаут декодирования аудио (20 сек). Кодек не поддерживается или файл слишком тяжёлый.')),
+          DECODE_AUDIO_TIMEOUT_MS,
+        );
+      }),
+    ]);
+    if (decodeTimer) {
+      clearTimeout(decodeTimer);
+      decodeTimer = undefined;
+    }
+
     const targetRate = 16000;
     const totalDuration = decoded.duration;
     const numChannels = decoded.numberOfChannels;
@@ -358,16 +428,17 @@ export async function extractAudioChunksClient(
       }
     }
 
-    const totalChunks = Math.max(1, Math.ceil(totalDuration / chunkDurationSec));
-    const cappedChunks = Math.min(totalChunks, 16); // Cap ~40 min per pass
+    const safeChunkSec = Math.max(20, Math.min(90, chunkDurationSec));
+    const totalChunks = Math.max(1, Math.ceil(totalDuration / safeChunkSec));
+    const cappedChunks = Math.min(totalChunks, 40); // Up to ~40 min at 60s chunks
     const chunks: ExtractedAudioChunk[] = [];
 
     for (let c = 0; c < cappedChunks; c += 1) {
       if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
-      const startSec = c * chunkDurationSec;
-      const endSec = Math.min(totalDuration, startSec + chunkDurationSec);
+      const startSec = c * safeChunkSec;
+      const endSec = Math.min(totalDuration, startSec + safeChunkSec);
       const dur = Math.max(0.1, endSec - startSec);
-      onProgress(`Нарезка аудио: чанк ${c + 1}/${cappedChunks}`, 0.3 + ((c + 1) / cappedChunks) * 0.65);
+      onProgress(`Нарезка аудио: чанк ${c + 1}/${cappedChunks} (${safeChunkSec} сек)`, 0.3 + ((c + 1) / cappedChunks) * 0.65);
 
       const srcStart = Math.floor(startSec * srcRate);
       const srcEnd = Math.min(monoSrc.length, Math.floor(endSec * srcRate));
@@ -391,17 +462,19 @@ export async function extractAudioChunksClient(
     }
 
     const fallbackNote = totalChunks > cappedChunks
-      ? `Обработаны первые ${cappedChunks} аудиочанков (~${Math.round((cappedChunks * chunkDurationSec) / 60)} мин).`
+      ? `Обработаны первые ${cappedChunks} аудиочанков (~${Math.round((cappedChunks * safeChunkSec) / 60)} мин).`
       : undefined;
     return { chunks, durationSeconds: Math.round(totalDuration), fallbackNote };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    const reason = err instanceof Error ? err.message : 'ошибка кодека/памяти';
     return {
       chunks: [],
       durationSeconds: 0,
-      fallbackNote: 'Не удалось извлечь аудиодорожку в браузере (кодек/память). Используется анализ слайдов.',
+      fallbackNote: `Аудиодорожка пропущена (${reason}). Продолжаем разбор по ключевым слайдам (OCR).`,
     };
   } finally {
+    if (decodeTimer) clearTimeout(decodeTimer);
     void ctx.close().catch(() => {});
   }
 }
@@ -486,12 +559,23 @@ export async function extractVideoClient(
         const ts = timestamps[i];
         onProgress(`Извлечение слайдов: ${i + 1}/${timestamps.length} (${formatMmSs(ts)})`, 0.05 + ((i + 1) / timestamps.length) * 0.45);
         await new Promise<void>((resolve) => {
-          const tmr = setTimeout(resolve, 4000);
-          video.onseeked = () => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
             clearTimeout(tmr);
+            video.onseeked = null;
+            video.onerror = null;
             resolve();
           };
-          video.currentTime = ts;
+          const tmr = setTimeout(finish, 4000);
+          video.onseeked = finish;
+          video.onerror = finish;
+          try {
+            video.currentTime = ts;
+          } catch {
+            finish();
+          }
         });
 
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -510,6 +594,9 @@ export async function extractVideoClient(
       }
     }
   } finally {
+    video.onseeked = null;
+    video.onerror = null;
+    video.onloadedmetadata = null;
     video.src = '';
     video.load();
     URL.revokeObjectURL(url);
@@ -519,7 +606,7 @@ export async function extractVideoClient(
     file,
     (msg, r) => onProgress(msg, 0.52 + r * 0.45),
     signal,
-    150,
+    DEFAULT_AUDIO_CHUNK_SEC,
   );
 
   return {
@@ -553,4 +640,180 @@ export function mergeTimestampedNotes(
 
   entries.sort((a, b) => a.sec - b.sec);
   return entries.map((e) => e.text).join('\n\n');
+}
+
+export interface OutlineMatchInput {
+  order: number;
+  title: string;
+  sourceRef: string;
+  keyTopics: string[];
+  requiredFacts?: string[];
+}
+
+function parseMmSsToSeconds(value: string): number | null {
+  const m = value.match(/(\d{1,3}):(\d{2})/);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+function parsePageRange(sourceRef: string): [number, number] | null {
+  const rangeMatch = sourceRef.match(/(?:стр\.?|page|p\.?)\s*(\d+)\s*[-–—]\s*(\d+)/i);
+  if (rangeMatch) {
+    const a = Number(rangeMatch[1]);
+    const b = Number(rangeMatch[2]);
+    return a <= b ? [a, b] : [b, a];
+  }
+  const singleMatch = sourceRef.match(/(?:стр\.?|page|p\.?)\s*(\d+)/i);
+  if (singleMatch) {
+    const p = Number(singleMatch[1]);
+    return [p, p];
+  }
+  return null;
+}
+
+function parseTimeRange(sourceRef: string): [number, number] | null {
+  const matches = [...sourceRef.matchAll(/\d{1,3}:\d{2}/g)].map((m) => parseMmSsToSeconds(m[0])).filter((v): v is number => v !== null);
+  if (matches.length >= 2) {
+    return matches[0] <= matches[1] ? [matches[0], matches[1]] : [matches[1], matches[0]];
+  }
+  if (matches.length === 1) {
+    return [Math.max(0, matches[0] - 30), matches[0] + 180];
+  }
+  return null;
+}
+
+function extractSearchKeywords(outline: OutlineMatchInput): string[] {
+  const bag = [
+    outline.title,
+    ...outline.keyTopics,
+    ...(outline.requiredFacts ?? []),
+  ]
+    .join(' ')
+    .toLowerCase();
+  const tokens = bag.match(/[a-zа-яё0-9_/-]{3,}/gi) ?? [];
+  const stop = new Set(['для', 'как', 'что', 'это', 'при', 'или', 'без', 'под', 'над', 'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'урок', 'тема', 'часть']);
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const t of tokens) {
+    const norm = t.toLowerCase();
+    if (norm.length < 3 || stop.has(norm) || seen.has(norm)) continue;
+    seen.add(norm);
+    result.push(norm);
+  }
+  return result.slice(0, 28);
+}
+
+/**
+ * Selects the most relevant excerpt for a lesson outline using:
+ * 1) Exact `[Стр. N]` or `[MM:SS]` marker matching parsed from `outline.sourceRef`,
+ * 2) Keyword overlap scoring across overlapping text blocks (`keyTopics` + `requiredFacts` + `title`),
+ * 3) Optional Map-Reduce summary context so middle/end lessons never lose global facts.
+ */
+export function selectRelevantContextForOutline(
+  fullText: string,
+  outline: OutlineMatchInput,
+  totalOutlines: number,
+  mapSummary?: string,
+  maxChars = 24_000,
+): string {
+  const clean = fullText.trim();
+  const summaryBudget = mapSummary ? Math.min(3_500, mapSummary.length) : 0;
+  const bodyBudget = Math.max(8_000, maxChars - (summaryBudget > 0 ? summaryBudget + 120 : 0));
+
+  let selectedBody = '';
+
+  if (clean.length <= bodyBudget) {
+    selectedBody = clean;
+  } else {
+    // 1. Try marker-based block selection (`[Стр. N]` or `[MM:SS]`)
+    const pageRange = parsePageRange(outline.sourceRef);
+    const timeRange = parseTimeRange(outline.sourceRef);
+
+    const blocks = clean.split(/(?=\[(?:Стр\.\s*\d+|\d{1,3}:\d{2})\])/g).map((b) => b.trim()).filter(Boolean);
+
+    if (blocks.length > 1 && (pageRange || timeRange)) {
+      const matched: string[] = [];
+      for (const block of blocks) {
+        if (pageRange) {
+          const pm = block.match(/^\[Стр\.\s*(\d+)\]/i);
+          if (pm) {
+            const p = Number(pm[1]);
+            // Include +/- 1 neighbor page for continuity across breaks
+            if (p >= pageRange[0] - 1 && p <= pageRange[1] + 1) {
+              matched.push(block);
+            }
+          }
+        } else if (timeRange) {
+          const tm = block.match(/^\[(\d{1,3}:\d{2})\]/);
+          if (tm) {
+            const sec = parseMmSsToSeconds(tm[1]);
+            if (sec !== null && sec >= timeRange[0] - 25 && sec <= timeRange[1] + 45) {
+              matched.push(block);
+            }
+          }
+        }
+      }
+      if (matched.length > 0) {
+        selectedBody = matched.join('\n\n').slice(0, bodyBudget);
+      }
+    }
+
+    // 2. Score overlapping chunks by keyword hits (catches topics in middle/end even without exact markers)
+    if (selectedBody.length < 600) {
+      const keywords = extractSearchKeywords(outline);
+      const segments = splitIntoOverlappingChunks(clean, 5_000, 600);
+      if (keywords.length > 0 && segments.length > 0) {
+        const scored = segments.map((seg, idx) => {
+          const lower = seg.text.toLowerCase();
+          let score = 0;
+          for (const kw of keywords) {
+            if (lower.includes(kw)) {
+              score += kw.length >= 6 ? 3 : 2;
+            }
+          }
+          // Gentle tie-breaker towards proportional position
+          const expectedIdx = (Math.max(0, outline.order - 1) / Math.max(1, totalOutlines - 1)) * Math.max(1, segments.length - 1);
+          const distPenalty = Math.abs(idx - expectedIdx) * 0.15;
+          return { seg, idx, score: score - distPenalty };
+        });
+
+        scored.sort((a, b) => b.score - a.score);
+        const picked: typeof scored = [];
+        let used = 0;
+        const maxChunks = Math.max(1, Math.min(4, Math.floor(bodyBudget / 4_000)));
+        for (const cand of scored) {
+          if (cand.score <= 0) break;
+          if (picked.length >= maxChunks) break;
+          const addLen = cand.seg.text.length + (picked.length > 0 ? 7 : 0);
+          if (picked.length > 0 && used + addLen > bodyBudget) continue;
+          picked.push(cand);
+          used += addLen;
+        }
+        if (picked.length > 0) {
+          picked.sort((a, b) => a.idx - b.idx);
+          selectedBody = picked.map((t) => t.seg.text).join('\n\n---\n\n').slice(0, bodyBudget);
+        }
+      }
+    }
+
+    // 3. Final positional fallback
+    if (!selectedBody) {
+      const approxIdx = Math.max(0, outline.order - 1);
+      const segLen = Math.ceil(clean.length / Math.max(1, totalOutlines));
+      const start = Math.max(0, approxIdx * segLen - 2_000);
+      selectedBody = clean.slice(start, start + bodyBudget);
+    }
+  }
+
+  if (summaryBudget > 0 && mapSummary) {
+    return [
+      '[ОБЩАЯ КАРТА ВСЕГО ДОКУМЕНТА — ДЛЯ СВЯЗНОСТИ И СОХРАНЕНИЯ ВСЕХ ФАКТОВ]',
+      mapSummary.slice(0, summaryBudget),
+      '',
+      '[ЦЕЛЕВОЙ ИСХОДНЫЙ ФРАГМЕНТ ДЛЯ ЭТОГО УРОКА]',
+      selectedBody,
+    ].join('\n');
+  }
+
+  return selectedBody;
 }
