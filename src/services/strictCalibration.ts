@@ -217,13 +217,15 @@ export function enforceStrictPotential(
 }
 
 /**
- * Caps CONF % strictly based on how many angles are actually uploaded.
+ * Caps CONF % strictly based on how many angles are actually uploaded
+ * and penalizes wide-angle lens distortion (-15%).
  * Single front angle (1/3) is capped at 48% (never 68%+).
  */
 export function capStrictConfidence(
   rawConfidence: number | undefined,
   anglesCount: number,
   isCompare = false,
+  lensDistortion = false,
 ): number {
   const base =
     typeof rawConfidence === 'number' && Number.isFinite(rawConfidence)
@@ -238,13 +240,16 @@ export function capStrictConfidence(
             ? 68
             : 88;
 
+  const penalty = lensDistortion ? 15 : 0;
+  const adjusted = base - penalty;
+
   if (isCompare) {
-    if (anglesCount <= 2) return clamp(base, 15, 48);
-    if (anglesCount <= 4) return clamp(base, 20, 72);
-    return clamp(base, 25, 95);
+    if (anglesCount <= 2) return clamp(adjusted, 15, Math.max(15, 48 - penalty));
+    if (anglesCount <= 4) return clamp(adjusted, 15, Math.max(15, 72 - penalty));
+    return clamp(adjusted, 15, Math.max(15, 95 - penalty));
   }
 
-  if (anglesCount <= 1) return clamp(base, 15, 48);
-  if (anglesCount === 2) return clamp(base, 20, 72);
-  return clamp(base, 25, 95);
+  if (anglesCount <= 1) return clamp(adjusted, 15, Math.max(15, 48 - penalty));
+  if (anglesCount === 2) return clamp(adjusted, 15, Math.max(15, 72 - penalty));
+  return clamp(adjusted, 15, Math.max(15, 95 - penalty));
 }

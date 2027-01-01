@@ -25,6 +25,7 @@ import {
   computePixelSkinAndOrbitalMetrics,
   computeProjectionTransform,
   createVideoFaceLandmarker,
+  fitSampleDimensions,
   projectLandmarkToCanvas,
   type Biometrics3D,
   type FaceConnection,
@@ -68,8 +69,12 @@ const ANGLE_TITLE: Record<ScanAngleMode, string> = {
 const HOLD_TO_CAPTURE_MS = 800;
 
 function checkTargetPose(angle: ScanAngleMode, b: Biometrics3D): { ok: boolean; hint: string; severe?: boolean } {
-  if (b.faceScale > 0.62) {
-    return { ok: false, severe: true, hint: `Отодвиньтесь (масштаб ${b.faceScale.toFixed(2)} > 0.62 — искажение линзы)` };
+  if (b.lensDistortionFlag || b.faceScale > 0.62) {
+    return {
+      ok: false,
+      severe: true,
+      hint: b.distanceWarning || `Отодвиньтесь (масштаб ${b.faceScale.toFixed(2)} > 0.62 — искажение линзы)`,
+    };
   }
   if (b.faceScale < 0.28) {
     return { ok: false, hint: `Подойдите ближе (масштаб ${b.faceScale.toFixed(2)} < 0.28)` };
@@ -605,12 +610,17 @@ export function LiveFaceScanner3D({
             const detectTs = Math.max(lastDetectTsRef.current + 0.1, nowMs || performance.now());
             lastDetectTsRef.current = detectTs;
 
-            // Update lighting & pixel skin/orbital stats every ~600ms
+            // Update lighting & pixel skin/orbital stats every ~600ms (aspect-preserving canvas)
+            const sampleSize = fitSampleDimensions(vid.videoWidth, vid.videoHeight, 256);
+            if (sampleCanvas.width !== sampleSize.width || sampleCanvas.height !== sampleSize.height) {
+              sampleCanvas.width = sampleSize.width;
+              sampleCanvas.height = sampleSize.height;
+            }
             const needSample = detectTs - lightingCacheRef.current.ts > 600;
             const sctx = needSample ? sampleCanvas.getContext('2d', { willReadFrequently: true }) : null;
             if (sctx) {
-              sctx.drawImage(vid, 0, 0, 256, 256);
-              const light = computeFrameLighting(sctx, 256, 256);
+              sctx.drawImage(vid, 0, 0, sampleSize.width, sampleSize.height);
+              const light = computeFrameLighting(sctx, sampleSize.width, sampleSize.height);
               lightingCacheRef.current = { ...light, ts: detectTs };
             }
 
@@ -622,7 +632,14 @@ export function LiveFaceScanner3D({
               const smoothed = filterRef.current.filter(rawFace, detectTs);
               if (sctx) {
                 pixelCacheRef.current = {
-                  metrics: computePixelSkinAndOrbitalMetrics(sctx, 256, 256, smoothed),
+                  metrics: computePixelSkinAndOrbitalMetrics(
+                    sctx,
+                    sampleSize.width,
+                    sampleSize.height,
+                    smoothed,
+                    vid.videoWidth,
+                    vid.videoHeight,
+                  ),
                   ts: detectTs,
                 };
               }
@@ -651,6 +668,8 @@ export function LiveFaceScanner3D({
                 angleRef.current,
                 lightingCacheRef.current.brightnessRaw,
                 pixelCacheRef.current.metrics,
+                vid.videoWidth,
+                vid.videoHeight,
               );
               if (isMirrored) {
                 bio.pose.yawDeg = -bio.pose.yawDeg;

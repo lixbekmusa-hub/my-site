@@ -22,6 +22,7 @@ import {
   createVideoFaceLandmarker,
   detectStaticFace3D,
   expandLandmarks,
+  fitSampleDimensions,
   projectLandmarkToCanvas,
   type Biometrics3D,
   type FaceConnection,
@@ -281,9 +282,12 @@ function drawHyprgromiaOverlay(params: {
   const enL = screenPts[LM.EN_L];
   const enR = screenPts[LM.EN_R];
   const exR = screenPts[LM.EX_R];
+  const browInnerL = screenPts[LM.BROW_INNER_L] ?? screenPts[LM.BROW_L];
+  const browInnerR = screenPts[LM.BROW_INNER_R] ?? screenPts[LM.BROW_R];
+  const gCenter = screenPts[LM.G];
   const browMid = {
-    x: (screenPts[LM.BROW_L].x + screenPts[LM.BROW_R].x) / 2,
-    y: (screenPts[LM.BROW_L].y + screenPts[LM.BROW_R].y) / 2,
+    x: (browInnerL.x + browInnerR.x + gCenter.x) / 3,
+    y: (browInnerL.y + browInnerR.y + gCenter.y) / 3,
   };
   const upperLip = screenPts[LM.UPPER_LIP_TOP];
 
@@ -720,11 +724,16 @@ export function HyprgromiaModal({
             const detectTs = Math.max(lastDetectTsRef.current + 0.1, nowMs || performance.now());
             lastDetectTsRef.current = detectTs;
 
+            const sampleSize = fitSampleDimensions(vid.videoWidth, vid.videoHeight, 256);
+            if (sampleCanvas.width !== sampleSize.width || sampleCanvas.height !== sampleSize.height) {
+              sampleCanvas.width = sampleSize.width;
+              sampleCanvas.height = sampleSize.height;
+            }
             const needSample = detectTs - lightingCacheRef.current.ts > 600;
             const sctx = needSample ? sampleCanvas.getContext('2d', { willReadFrequently: true }) : null;
             if (sctx) {
-              sctx.drawImage(vid, 0, 0, 256, 256);
-              lightingCacheRef.current = { ...computeFrameLighting(sctx, 256, 256), ts: detectTs };
+              sctx.drawImage(vid, 0, 0, sampleSize.width, sampleSize.height);
+              lightingCacheRef.current = { ...computeFrameLighting(sctx, sampleSize.width, sampleSize.height), ts: detectTs };
             }
 
             const result = lm.detectForVideo(vid, detectTs);
@@ -734,7 +743,14 @@ export function HyprgromiaModal({
               const smoothed = landmarkFilterRef.current.filter(rawFace, detectTs);
               if (sctx) {
                 pixelCacheRef.current = {
-                  metrics: computePixelSkinAndOrbitalMetrics(sctx, 256, 256, smoothed),
+                  metrics: computePixelSkinAndOrbitalMetrics(
+                    sctx,
+                    sampleSize.width,
+                    sampleSize.height,
+                    smoothed,
+                    vid.videoWidth,
+                    vid.videoHeight,
+                  ),
                   ts: detectTs,
                 };
               }
@@ -760,13 +776,15 @@ export function HyprgromiaModal({
                 'front',
                 lightingCacheRef.current.brightnessRaw,
                 pixelCacheRef.current.metrics,
+                vid.videoWidth,
+                vid.videoHeight,
               );
               if (isMirrored) {
                 bio.pose.yawDeg = -bio.pose.yawDeg;
                 bio.pose.rollDeg = -bio.pose.rollDeg;
               }
 
-              const rawMetrics = computeHyprgromiaMetrics(smoothed, bio);
+              const rawMetrics = computeHyprgromiaMetrics(smoothed, bio, vid.videoWidth, vid.videoHeight);
               const match = smootherRef.current.update(rawMetrics, detectTs);
               latestMatchRef.current = match;
 
@@ -897,7 +915,7 @@ export function HyprgromiaModal({
         }
 
         if (cancelled) return;
-        const raw = computeHyprgromiaMetrics(pts, bio);
+        const raw = computeHyprgromiaMetrics(pts, bio, bio.frameWidth, bio.frameHeight);
         const match = smootherRef.current.evaluateStatic(raw);
         staticDataRef.current = { pts, match };
         latestMatchRef.current = match;

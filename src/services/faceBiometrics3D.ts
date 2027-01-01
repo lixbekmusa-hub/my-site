@@ -220,6 +220,8 @@ export interface PixelSkinAndOrbitalMetrics {
 export interface Biometrics3D {
   pose: FacePose3D;
   facialThirds: FacialThirdsRatio;
+  /** True when upper third uses hairline offset estimate for MediaPipe point 10 */
+  trichionEstimated?: boolean;
   fwhr: number;
   canthalTiltLeftDeg: number;
   canthalTiltRightDeg: number;
@@ -229,11 +231,19 @@ export interface Biometrics3D {
   canthalInvalidReason?: string;
   squintDetected?: boolean;
   lensDistortionFlag?: boolean;
+  /** Real source frame dimensions used for isotropic pixel conversion */
+  frameWidth?: number;
+  frameHeight?: number;
+  aspectRatio?: number;
+  /** Interpupillary distance / frameWidth */
+  ipdRatio?: number;
+  /** Interpupillary distance / bizygomatic width (flags close wide-angle selfie distortion > 0.56) */
+  ipdToZyRatio?: number;
   jawToZygomaRatio: number; // Go-Go / Zy-Zy
   gonialAngleProfileDeg: number | null;
-  chinProjectionRatio: number; // Sn->Pog relative to face height
-  symmetryPct: number; // 0..100 (after compensating roll/yaw)
-  zDepthMidface: number; // relative Z relief
+  chinProjectionRatio: number; // signed forward Sn->Pog relative to face height
+  symmetryPct: number; // 0..100 (isotropic + roll/yaw-compensated)
+  zDepthMidface: number; // distance-invariant relative Z relief (% of face height)
   cheekWidthRatio: number; // buccal width / Zy-Zy (tracks de-bloat deltas)
   blendshapesTension: BlendshapesTension;
   lightingScore: number; // 0..100
@@ -371,33 +381,88 @@ const round = (val: number, digits = 2): number => {
 const clamp = (val: number, min: number, max: number): number =>
   Math.max(min, Math.min(max, val));
 
-const dist2 = (a: Point3D, b: Point3D): number => Math.hypot(a.x - b.x, a.y - b.y);
-const dist3 = (a: Point3D, b: Point3D): number => Math.hypot(a.x - b.x, a.y - b.y, (a.z - b.z) * 0.65);
+/**
+ * Convert normalized MediaPipe landmark [0..1] into isotropic pixel space.
+ * MediaPipe scales x and z roughly by frameWidth and y by frameHeight.
+ */
+export function toIsotropicPt(p: Point3D, frameWidth: number, frameHeight: number): Point3D {
+  const safeW = Number.isFinite(frameWidth) && frameWidth > 0 ? frameWidth : 1;
+  const safeH = Number.isFinite(frameHeight) && frameHeight > 0 ? frameHeight : 1;
+  return {
+    x: p.x * safeW,
+    y: p.y * safeH,
+    z: p.z * safeW,
+  };
+}
 
-function angleDegAtVertex(a: Point3D, b: Point3D, c: Point3D): number {
+/**
+ * Compute aspect-preserving sample canvas size fitting within maxDim (no square squash).
+ */
+export function fitSampleDimensions(
+  srcW: number,
+  srcH: number,
+  maxDim = 256,
+): { width: number; height: number } {
+  const w = Math.max(1, srcW);
+  const h = Math.max(1, srcH);
+  const scale = maxDim / Math.max(w, h);
+  return {
+    width: Math.max(32, Math.round(w * scale)),
+    height: Math.max(32, Math.round(h * scale)),
+  };
+}
+
+const dist2 = (a: Point3D, b: Point3D): number => Math.hypot(a.x - b.x, a.y - b.y);
+const dist3 = (a: Point3D, b: Point3D): number => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+
+/**
+ * Angle at vertex b formed by isotropic 3D vectors (a - b) and (c - b).
+ * Returns null if either vector is degenerate (never fabricates a fake 120° angle).
+ */
+function angleDegAtVertex(a: Point3D, b: Point3D, c: Point3D): number | null {
   const ux = a.x - b.x;
   const uy = a.y - b.y;
-  const uz = (a.z - b.z) * 0.4;
+  const uz = a.z - b.z;
   const vx = c.x - b.x;
   const vy = c.y - b.y;
-  const vz = (c.z - b.z) * 0.4;
+  const vz = c.z - b.z;
   const magU = Math.hypot(ux, uy, uz);
   const magV = Math.hypot(vx, vy, vz);
-  if (magU < 1e-6 || magV < 1e-6) return 120;
+  if (!Number.isFinite(magU) || !Number.isFinite(magV) || magU < 1e-6 || magV < 1e-6) return null;
   const cos = clamp((ux * vx + uy * vy + uz * vz) / (magU * magV), -1, 1);
   return (Math.acos(cos) * 180) / Math.PI;
 }
 
 /**
+ * Compute eye-horizontal roll angle in screen Y-down space (clockwise = +deg)
+ * directly from isotropic iris centers (468, 473) with inner-canthus (133, 362) fallback.
+ */
+function computeScreenRollRad(isoLandmarks: readonly Point3D[]): number {
+  const hasIris =
+    isoLandmarks.length > LM.IRIS_R
+    && isoLandmarks[LM.IRIS_L] !== undefined
+    && isoLandmarks[LM.IRIS_R] !== undefined;
+  const leftAnchor = hasIris ? isoLandmarks[LM.IRIS_L] : isoLandmarks[LM.EN_L];
+  const rightAnchor = hasIris ? isoLandmarks[LM.IRIS_R] : isoLandmarks[LM.EN_R];
+  const dx = rightAnchor.x - leftAnchor.x;
+  const dy = rightAnchor.y - leftAnchor.y;
+  if (Math.hypot(dx, dy) < 1e-5) return 0;
+  return Math.atan2(dy, dx);
+}
+
+/**
  * Extract yaw, pitch, roll in degrees from MediaPipe 4x4 column-major transform matrix.
- * Falls back to landmark vector estimation when matrix is absent.
+ * MediaPipe's matrix is right-handed Y-up; rollDeg is converted to match Y-down screen
+ * clockwise-positive convention (consistent with the landmark fallback).
  */
 export function computePoseFromMatrix(
   matrixData: ArrayLike<number> | undefined,
   landmarks: readonly Point3D[],
+  frameWidth = 1,
+  frameHeight = 1,
 ): FacePose3D {
   if (matrixData && matrixData.length >= 16) {
-    // MediaPipe outputs column-major 4x4 matrix
+    // MediaPipe outputs column-major 4x4 matrix in right-handed Y-up coordinates
     const r00 = matrixData[0];
     const r10 = matrixData[1];
     const r20 = matrixData[2];
@@ -412,7 +477,8 @@ export function computePoseFromMatrix(
     if (sy > 1e-6) {
       pitchRad = Math.atan2(r21, r22);
       yawRad = Math.atan2(-r20, sy);
-      rollRad = Math.atan2(r10, r00);
+      // Negate Y-up Z-rotation so clockwise tilt on screen (Y-down) is positive (+deg)
+      rollRad = Math.atan2(-r10, r00);
     } else {
       pitchRad = Math.atan2(-matrixData[9], matrixData[5]);
       yawRad = Math.atan2(-r20, sy);
@@ -426,14 +492,23 @@ export function computePoseFromMatrix(
     };
   }
 
-  // Fallback estimate from landmarks
-  const left = landmarks[LM.ZY_L];
-  const right = landmarks[LM.ZY_R];
-  const nose = landmarks[LM.NOSE_TIP];
-  const top = landmarks[LM.TR];
-  const chin = landmarks[LM.ME];
-  const enL = landmarks[LM.EN_L];
-  const enR = landmarks[LM.EN_R];
+  // Isotropic fallback estimate from landmarks
+  const iso = landmarks.map((p) => toIsotropicPt(p, frameWidth, frameHeight));
+  const rollRad = computeScreenRollRad(iso);
+  const cosR = Math.cos(-rollRad);
+  const sinR = Math.sin(-rollRad);
+  const origin = iso[LM.NASION];
+  const rot = (p: Point3D) => {
+    const dx = p.x - origin.x;
+    const dy = p.y - origin.y;
+    return { x: dx * cosR - dy * sinR, y: dx * sinR + dy * cosR };
+  };
+
+  const left = rot(iso[LM.ZY_L]);
+  const right = rot(iso[LM.ZY_R]);
+  const nose = rot(iso[LM.NOSE_TIP]);
+  const top = rot(iso[LM.TR]);
+  const chin = rot(iso[LM.ME]);
 
   const faceW = Math.max(1e-4, Math.abs(right.x - left.x));
   const midX = (left.x + right.x) / 2;
@@ -441,7 +516,7 @@ export function computePoseFromMatrix(
   const faceH = Math.max(1e-4, Math.abs(chin.y - top.y));
   const midY = (top.y + chin.y) / 2;
   const pitchDeg = clamp(((midY - nose.y) / faceH) * 90, -60, 60);
-  const rollDeg = (Math.atan2(enR.y - enL.y, enR.x - enL.x) * 180) / Math.PI;
+  const rollDeg = (rollRad * 180) / Math.PI;
 
   return {
     yawDeg: round(yawDeg, 1),
@@ -484,10 +559,57 @@ export function computeFrameLighting(
   }
 }
 
+interface WhiteBalanceGains {
+  kR: number;
+  kG: number;
+  kB: number;
+  meanLuma: number;
+}
+
+/**
+ * Damped Gray-World white-balance estimator over non-clipped midtones (25..235 luma).
+ * Neutralizes warm tungsten/yellow lamps & cool LED casts without erasing localized redness.
+ */
+export function computeWhiteBalanceGains(
+  data: Uint8ClampedArray,
+  strength = 0.8,
+): WhiteBalanceGains {
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let lSum = 0;
+  let count = 0;
+  // Stride by 4 pixels for speed on 256px frames
+  for (let i = 0; i < data.length; i += 16) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (luma >= 25 && luma <= 235) {
+      rSum += r;
+      gSum += g;
+      bSum += b;
+      lSum += luma;
+      count += 1;
+    }
+  }
+  if (count < 24) {
+    return { kR: 1, kG: 1, kB: 1, meanLuma: 128 };
+  }
+  const rMean = Math.max(8, rSum / count);
+  const gMean = Math.max(8, gSum / count);
+  const bMean = Math.max(8, bSum / count);
+  const gray = (rMean + gMean + bMean) / 3;
+  const kR = clamp(1 + (gray / rMean - 1) * strength, 0.65, 1.55);
+  const kG = clamp(1 + (gray / gMean - 1) * strength, 0.65, 1.55);
+  const kB = clamp(1 + (gray / bMean - 1) * strength, 0.65, 1.55);
+  return { kR, kG, kB, meanLuma: lSum / count };
+}
+
 interface PatchStats {
   lumaMean: number;
-  lumaStd: number;
-  highFreqNoise: number;
+  lumaStdNorm: number;
+  highFreqNoiseNorm: number;
   redExcess: number;
   spotPct: number;
   valid: boolean;
@@ -501,13 +623,14 @@ function samplePatchStats(
   cy: number,
   rx: number,
   ry: number,
+  wb: WhiteBalanceGains,
 ): PatchStats {
   const x0 = Math.max(1, Math.floor(cx - rx));
   const x1 = Math.min(imgW - 2, Math.ceil(cx + rx));
   const y0 = Math.max(1, Math.floor(cy - ry));
   const y1 = Math.min(imgH - 2, Math.ceil(cy + ry));
   if (x1 <= x0 + 2 || y1 <= y0 + 2) {
-    return { lumaMean: 128, lumaStd: 0, highFreqNoise: 0, redExcess: 0, spotPct: 0, valid: false };
+    return { lumaMean: 128, lumaStdNorm: 0, highFreqNoiseNorm: 0, redExcess: 0, spotPct: 0, valid: false };
   }
 
   let count = 0;
@@ -530,8 +653,13 @@ function samplePatchStats(
       const luma = 0.299 * r + 0.587 * g + 0.114 * b;
       lumaSum += luma;
       lumaSqSum += luma * luma;
-      // Redness excess relative to G/B channels catches acne, irritation, flushing
-      redExcessSum += Math.max(0, r - (g * 0.58 + b * 0.42));
+
+      // White-balanced RGB prevents warm tungsten/yellow lamps from inflating redness
+      const rb = clamp(r * wb.kR, 0, 255);
+      const gb = clamp(g * wb.kG, 0, 255);
+      const bb = clamp(b * wb.kB, 0, 255);
+      redExcessSum += Math.max(0, rb - (gb * 0.58 + bb * 0.42));
+
       // 4-neighbor local Laplacian proxy catches pores, texture grain, acne spots
       const lap = Math.abs(
         luma * 4 - lumaAt(x - 1, y) - lumaAt(x + 1, y) - lumaAt(x, y - 1) - lumaAt(x, y + 1),
@@ -544,19 +672,23 @@ function samplePatchStats(
   const lumaMean = lumaSum / Math.max(1, count);
   const variance = Math.max(0, lumaSqSum / Math.max(1, count) - lumaMean * lumaMean);
   const lumaStd = Math.sqrt(variance);
+  // Normalize texture & contrast to reference midtone luminance (128) so dim/bright rooms stay comparable
+  const lumaScale = clamp(128 / Math.max(40, lumaMean), 0.55, 2.2);
+  const lumaStdNorm = lumaStd * lumaScale;
+  const highFreqNoiseNorm = (hfSum / Math.max(1, count)) * lumaScale;
   const redExcess = redExcessSum / Math.max(1, count);
-  const highFreqNoise = hfSum / Math.max(1, count);
 
   let spotCount = 0;
-  const spotThreshold = Math.max(16, lumaStd * 1.45);
+  const spotThreshold = Math.max(16 / lumaScale, lumaStd * 1.45);
   for (let y = y0; y <= y1; y += 1) {
     for (let x = x0; x <= x1; x += 1) {
       const idx = (y * imgW + x) * 4;
       const r = data[idx];
       const g = data[idx + 1];
-      const b = data[idx + 2];
-      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-      if (Math.abs(luma - lumaMean) > spotThreshold || r - g > Math.max(26, redExcess * 1.65 + 8)) {
+      const luma = 0.299 * r + 0.587 * g + 0.114 * data[idx + 2];
+      const rb = clamp(r * wb.kR, 0, 255);
+      const gb = clamp(g * wb.kG, 0, 255);
+      if (Math.abs(luma - lumaMean) > spotThreshold || rb - gb > Math.max(24, redExcess * 1.65 + 8)) {
         spotCount += 1;
       }
     }
@@ -564,8 +696,8 @@ function samplePatchStats(
 
   return {
     lumaMean,
-    lumaStd,
-    highFreqNoise,
+    lumaStdNorm,
+    highFreqNoiseNorm,
     redExcess,
     spotPct: (spotCount / Math.max(1, count)) * 100,
     valid: count >= 12,
@@ -573,128 +705,172 @@ function samplePatchStats(
 }
 
 /**
+ * Pure RGBA buffer analyzer (usable in browser canvas AND Node unit tests).
+ * Applies damped gray-world white balance, luminance-normalized texture noise,
+ * and low-exposure shadow gating for under-eye circles.
+ */
+export function analyzeSkinAndOrbitalBuffer(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  landmarks: readonly Point3D[],
+  frameWidth = width,
+  frameHeight = height,
+): PixelSkinAndOrbitalMetrics | null {
+  if (width < 32 || height < 32 || landmarks.length < 468) return null;
+  const wb = computeWhiteBalanceGains(data, 0.8);
+
+  const pt = (idx: number) => ({
+    x: clamp(landmarks[idx].x, 0.01, 0.99) * width,
+    y: clamp(landmarks[idx].y, 0.01, 0.99) * height,
+  });
+  // Isotropic points for aspect-invariant eye aspect ratios
+  const isoPt = (idx: number) => ({
+    x: clamp(landmarks[idx].x, 0.01, 0.99) * Math.max(1, frameWidth),
+    y: clamp(landmarks[idx].y, 0.01, 0.99) * Math.max(1, frameHeight),
+  });
+
+  const tr = pt(LM.TR);
+  const g = pt(LM.G);
+  const zyL = pt(LM.ZY_L);
+  const zyR = pt(LM.ZY_R);
+  const cheekL = pt(LM.CHEEK_HIGH_L);
+  const cheekR = pt(LM.CHEEK_HIGH_R);
+  const bucL = pt(LM.BUCCAL_L);
+  const bucR = pt(LM.BUCCAL_R);
+  const eyeBotL = pt(LM.EYE_BOT_L);
+  const eyeBotR = pt(LM.EYE_BOT_R);
+  const exL = pt(LM.EX_L);
+  const enL = pt(LM.EN_L);
+  const enR = pt(LM.EN_R);
+  const exR = pt(LM.EX_R);
+
+  const faceW = Math.max(12, Math.abs(zyR.x - zyL.x));
+  const rx = clamp(faceW * 0.07, 2.5, 16);
+  const ry = clamp(faceW * 0.055 * (height / Math.max(1, width)) * (Math.max(1, frameWidth) / Math.max(1, frameHeight)), 2.5, 14);
+
+  // 1. Forehead & left/right cheek skin patches
+  const forehead = samplePatchStats(data, width, height, (tr.x + g.x) * 0.5, tr.y * 0.48 + g.y * 0.52, rx * 1.15, ry * 0.9, wb);
+  const midCheekL = samplePatchStats(data, width, height, (cheekL.x + bucL.x) * 0.5, (cheekL.y + bucL.y) * 0.5, rx, ry, wb);
+  const midCheekR = samplePatchStats(data, width, height, (cheekR.x + bucR.x) * 0.5, (cheekR.y + bucR.y) * 0.5, rx, ry, wb);
+
+  const skinPatches = [forehead, midCheekL, midCheekR].filter((p) => p.valid);
+  if (skinPatches.length === 0) return null;
+
+  const avgRed = skinPatches.reduce((a, p) => a + p.redExcess, 0) / skinPatches.length;
+  const avgNoise = skinPatches.reduce((a, p) => a + p.highFreqNoiseNorm, 0) / skinPatches.length;
+  const avgSpotPct = skinPatches.reduce((a, p) => a + p.spotPct, 0) / skinPatches.length;
+  const avgLumaStd = skinPatches.reduce((a, p) => a + p.lumaStdNorm, 0) / skinPatches.length;
+
+  // Cross-patch tone unevenness normalized by mean luma
+  const meanLumaAll = Math.max(20, skinPatches.reduce((a, p) => a + p.lumaMean, 0) / skinPatches.length);
+  const toneSpreadNorm =
+    (skinPatches.reduce((a, p) => a + Math.abs(p.lumaMean - meanLumaAll), 0) / skinPatches.length)
+    * clamp(128 / meanLumaAll, 0.55, 2.2);
+
+  // Normalize harshness indices (0..100, higher = worse skin quality)
+  const skinRednessIndex = round(clamp(((avgRed - 9) / 38) * 100, 0, 100), 1);
+  const skinTextureNoise = round(clamp(((avgNoise - 4.5) / 28) * 55 + (avgSpotPct / 24) * 30 + (avgLumaStd / 32) * 15, 0, 100), 1);
+  const unevennessPenalty = clamp((toneSpreadNorm - 4) / 20, 0, 1) * 1.4;
+
+  // Strict DERMAL score (1.0..9.2)
+  const rawDermal =
+    8.2
+    - (skinTextureNoise / 100) * 4.4
+    - (skinRednessIndex / 100) * 2.4
+    - unevennessPenalty;
+  const dermalPixelScore = round(clamp(rawDermal, 1.0, 9.2), 1);
+
+  const dermalIssues: string[] = [];
+  if (skinTextureNoise >= 52) dermalIssues.push('неровная текстура/высыпания');
+  else if (skinTextureNoise >= 32) dermalIssues.push('умеренный шум/поры');
+  if (skinRednessIndex >= 50) dermalIssues.push('выраженная краснота');
+  else if (skinRednessIndex >= 30) dermalIssues.push('пятна/покраснение');
+  if (unevennessPenalty >= 0.6) dermalIssues.push('неоднородный тон');
+  if (wb.meanLuma < 65) dermalIssues.push('тёмный кадр (снижена точность)');
+  const dermalIssuesRu = dermalIssues.length > 0 ? dermalIssues.join(', ') : 'ровный тон';
+
+  // 2. Under-eye vs mid-cheek luminance drop (guarded against dark rooms)
+  const eyeSpanPxL = Math.max(4, Math.hypot(enL.x - exL.x, enL.y - exL.y));
+  const eyeSpanPxR = Math.max(4, Math.hypot(exR.x - enR.x, exR.y - enR.y));
+  const underL = samplePatchStats(data, width, height, eyeBotL.x, eyeBotL.y + eyeSpanPxL * 0.28, eyeSpanPxL * 0.34, eyeSpanPxL * 0.16, wb);
+  const underR = samplePatchStats(data, width, height, eyeBotR.x, eyeBotR.y + eyeSpanPxR * 0.28, eyeSpanPxR * 0.34, eyeSpanPxR * 0.16, wb);
+
+  const validCheeks = [midCheekL, midCheekR].filter((p) => p.valid);
+  const cheekBaseLuma = Math.max(
+    18,
+    validCheeks.length > 0
+      ? validCheeks.reduce((a, p) => a + p.lumaMean, 0) / validCheeks.length
+      : wb.meanLuma,
+  );
+  const validUnder = [underL, underR].filter((p) => p.valid);
+  const underLuma = validUnder.length > 0
+    ? validUnder.reduce((a, p) => a + p.lumaMean, 0) / validUnder.length
+    : cheekBaseLuma;
+
+  const rawDropPct = clamp(((cheekBaseLuma - underLuma) / cheekBaseLuma) * 100, 0, 65);
+  // Attenuate false dark-circle spikes when the room/frame is heavily underexposed
+  const shadowReliability = cheekBaseLuma < 50 || wb.meanLuma < 65
+    ? clamp((Math.min(cheekBaseLuma, wb.meanLuma) - 20) / 45, 0.35, 0.9)
+    : 1.0;
+  const underEyeDropPct = round(rawDropPct * shadowReliability, 1);
+
+  // Scleral show / eye openness proxy in isotropic coordinates
+  const iExL = isoPt(LM.EX_L);
+  const iEnL = isoPt(LM.EN_L);
+  const iEnR = isoPt(LM.EN_R);
+  const iExR = isoPt(LM.EX_R);
+  const iTopL = isoPt(LM.EYE_TOP_L);
+  const iBotL = isoPt(LM.EYE_BOT_L);
+  const iTopR = isoPt(LM.EYE_TOP_R);
+  const iBotR = isoPt(LM.EYE_BOT_R);
+
+  const eyeSpanIsoL = Math.max(1e-3, Math.hypot(iEnL.x - iExL.x, iEnL.y - iExL.y));
+  const eyeSpanIsoR = Math.max(1e-3, Math.hypot(iExR.x - iEnR.x, iExR.y - iEnR.y));
+  const eyeHIsoL = Math.hypot(iTopL.x - iBotL.x, iTopL.y - iBotL.y);
+  const eyeHIsoR = Math.hypot(iTopR.x - iBotR.x, iTopR.y - iBotR.y);
+  const openRatio = ((eyeHIsoL / eyeSpanIsoL) + (eyeHIsoR / eyeSpanIsoR)) * 0.5;
+  const scleralShowPct = round(clamp(((openRatio - 0.31) / 0.18) * 100, 0, 100), 1);
+
+  const orbitalDropPenalty = clamp((underEyeDropPct - 4) / 28, 0, 1.35) * 3.8;
+  const scleralPenalty = clamp((scleralShowPct - 18) / 82, 0, 1) * 1.9;
+  const orbitalPixelScore = round(clamp(8.0 - orbitalDropPenalty - scleralPenalty, 1.0, 9.2), 1);
+
+  const orbitalIssues: string[] = [];
+  if (underEyeDropPct >= 22) orbitalIssues.push(`тёмные круги/провалы (-${underEyeDropPct}%)`);
+  else if (underEyeDropPct >= 12) orbitalIssues.push(`умеренная тень под глазами (-${underEyeDropPct}%)`);
+  if (shadowReliability < 0.9) orbitalIssues.push('слабый свет (тени от экспозиции)');
+  if (scleralShowPct >= 45) orbitalIssues.push('открытая склера');
+  const orbitalIssuesRu = orbitalIssues.length > 0 ? orbitalIssues.join(', ') : 'плотный контур век';
+
+  return {
+    dermalPixelScore,
+    orbitalPixelScore,
+    skinRednessIndex,
+    skinTextureNoise,
+    underEyeDropPct,
+    scleralShowPct,
+    dermalIssuesRu,
+    orbitalIssuesRu,
+  };
+}
+
+/**
  * Real canvas pixel sampling for DERMAL (forehead/cheeks redness, tone unevenness, texture/spots)
  * and ORBITAL (under-eye tear-trough luminance drop vs mid-cheek + scleral show proxy).
- * Works directly on a small RGBA frame canvas drawn from <video> or static <img>.
  */
 export function computePixelSkinAndOrbitalMetrics(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
   landmarks: readonly Point3D[],
+  frameWidth = width,
+  frameHeight = height,
 ): PixelSkinAndOrbitalMetrics | null {
   try {
     if (width < 32 || height < 32 || landmarks.length < 468) return null;
     const img = ctx.getImageData(0, 0, width, height);
-    const data = img.data;
-
-    const pt = (idx: number) => ({
-      x: clamp(landmarks[idx].x, 0.01, 0.99) * width,
-      y: clamp(landmarks[idx].y, 0.01, 0.99) * height,
-    });
-
-    const tr = pt(LM.TR);
-    const g = pt(LM.G);
-    const zyL = pt(LM.ZY_L);
-    const zyR = pt(LM.ZY_R);
-    const cheekL = pt(LM.CHEEK_HIGH_L);
-    const cheekR = pt(LM.CHEEK_HIGH_R);
-    const bucL = pt(LM.BUCCAL_L);
-    const bucR = pt(LM.BUCCAL_R);
-    const eyeBotL = pt(LM.EYE_BOT_L);
-    const eyeTopL = pt(LM.EYE_TOP_L);
-    const eyeBotR = pt(LM.EYE_BOT_R);
-    const eyeTopR = pt(LM.EYE_TOP_R);
-    const exL = pt(LM.EX_L);
-    const enL = pt(LM.EN_L);
-    const enR = pt(LM.EN_R);
-    const exR = pt(LM.EX_R);
-
-    const faceW = Math.max(12, Math.abs(zyR.x - zyL.x));
-    const rx = clamp(faceW * 0.07, 2.5, 16);
-    const ry = clamp(faceW * 0.055, 2.5, 14);
-
-    // 1. Forehead & left/right cheek skin patches
-    const forehead = samplePatchStats(data, width, height, (tr.x + g.x) * 0.5, tr.y * 0.48 + g.y * 0.52, rx * 1.15, ry * 0.9);
-    const midCheekL = samplePatchStats(data, width, height, (cheekL.x + bucL.x) * 0.5, (cheekL.y + bucL.y) * 0.5, rx, ry);
-    const midCheekR = samplePatchStats(data, width, height, (cheekR.x + bucR.x) * 0.5, (cheekR.y + bucR.y) * 0.5, rx, ry);
-
-    const skinPatches = [forehead, midCheekL, midCheekR].filter((p) => p.valid);
-    if (skinPatches.length === 0) return null;
-
-    const avgRed = skinPatches.reduce((a, p) => a + p.redExcess, 0) / skinPatches.length;
-    const avgNoise = skinPatches.reduce((a, p) => a + p.highFreqNoise, 0) / skinPatches.length;
-    const avgSpotPct = skinPatches.reduce((a, p) => a + p.spotPct, 0) / skinPatches.length;
-    const avgLumaStd = skinPatches.reduce((a, p) => a + p.lumaStd, 0) / skinPatches.length;
-
-    // Cross-patch tone unevenness (blotchiness / patchy redness)
-    const meanLumaAll = skinPatches.reduce((a, p) => a + p.lumaMean, 0) / skinPatches.length;
-    const toneSpread = skinPatches.reduce((a, p) => a + Math.abs(p.lumaMean - meanLumaAll), 0) / skinPatches.length;
-
-    // Normalize harshness indices (0..100, higher = worse skin quality)
-    const skinRednessIndex = round(clamp(((avgRed - 10) / 38) * 100, 0, 100), 1);
-    const skinTextureNoise = round(clamp(((avgNoise - 4.5) / 28) * 55 + (avgSpotPct / 24) * 30 + (avgLumaStd / 32) * 15, 0, 100), 1);
-    const unevennessPenalty = clamp((toneSpread - 4) / 20, 0, 1) * 1.4;
-
-    // Strict DERMAL score (1.0..10.0) — no "good lighting" forgiveness
-    const rawDermal =
-      8.2
-      - (skinTextureNoise / 100) * 4.4
-      - (skinRednessIndex / 100) * 2.4
-      - unevennessPenalty;
-    const dermalPixelScore = round(clamp(rawDermal, 1.0, 9.2), 1);
-
-    const dermalIssues: string[] = [];
-    if (skinTextureNoise >= 52) dermalIssues.push('неровная текстура/высыпания');
-    else if (skinTextureNoise >= 32) dermalIssues.push('умеренный шум/поры');
-    if (skinRednessIndex >= 50) dermalIssues.push('выраженная краснота');
-    else if (skinRednessIndex >= 30) dermalIssues.push('пятна/покраснение');
-    if (unevennessPenalty >= 0.6) dermalIssues.push('неоднородный тон');
-    const dermalIssuesRu = dermalIssues.length > 0 ? dermalIssues.join(', ') : 'ровный тон';
-
-    // 2. Under-eye vs mid-cheek luminance drop (dark circles / tear troughs / bags)
-    const eyeSpanL = Math.max(4, Math.hypot(enL.x - exL.x, enL.y - exL.y));
-    const eyeSpanR = Math.max(4, Math.hypot(exR.x - enR.x, exR.y - enR.y));
-    const underL = samplePatchStats(data, width, height, eyeBotL.x, eyeBotL.y + eyeSpanL * 0.28, eyeSpanL * 0.34, eyeSpanL * 0.16);
-    const underR = samplePatchStats(data, width, height, eyeBotR.x, eyeBotR.y + eyeSpanR * 0.28, eyeSpanR * 0.34, eyeSpanR * 0.16);
-
-    const cheekBaseLuma = Math.max(
-      20,
-      [midCheekL, midCheekR].filter((p) => p.valid).reduce((a, p) => a + p.lumaMean, 0)
-        / Math.max(1, [midCheekL, midCheekR].filter((p) => p.valid).length),
-    );
-    const validUnder = [underL, underR].filter((p) => p.valid);
-    const underLuma = validUnder.length > 0
-      ? validUnder.reduce((a, p) => a + p.lumaMean, 0) / validUnder.length
-      : cheekBaseLuma;
-    const underEyeDropPct = round(clamp(((cheekBaseLuma - underLuma) / cheekBaseLuma) * 100, 0, 65), 1);
-
-    // Scleral show / eye openness proxy (vertical palpebral aperture / eye width)
-    const eyeHL = Math.hypot(eyeTopL.x - eyeBotL.x, eyeTopL.y - eyeBotL.y);
-    const eyeHR = Math.hypot(eyeTopR.x - eyeBotR.x, eyeTopR.y - eyeBotR.y);
-    const openRatio = ((eyeHL / eyeSpanL) + (eyeHR / eyeSpanR)) * 0.5; // typical ~0.27..0.34; >0.38 indicates exposed sclera / bulging eyes
-    const scleralShowPct = round(clamp(((openRatio - 0.31) / 0.18) * 100, 0, 100), 1);
-
-    const orbitalDropPenalty = clamp((underEyeDropPct - 4) / 28, 0, 1.35) * 3.8;
-    const scleralPenalty = clamp((scleralShowPct - 18) / 82, 0, 1) * 1.9;
-    const orbitalPixelScore = round(clamp(8.0 - orbitalDropPenalty - scleralPenalty, 1.0, 9.2), 1);
-
-    const orbitalIssues: string[] = [];
-    if (underEyeDropPct >= 22) orbitalIssues.push(`тёмные круги/провалы (-${underEyeDropPct}%)`);
-    else if (underEyeDropPct >= 12) orbitalIssues.push(`умеренная тень под глазами (-${underEyeDropPct}%)`);
-    if (scleralShowPct >= 45) orbitalIssues.push('открытая склера');
-    const orbitalIssuesRu = orbitalIssues.length > 0 ? orbitalIssues.join(', ') : 'плотный контур век';
-
-    return {
-      dermalPixelScore,
-      orbitalPixelScore,
-      skinRednessIndex,
-      skinTextureNoise,
-      underEyeDropPct,
-      scleralShowPct,
-      dermalIssuesRu,
-      orbitalIssuesRu,
-    };
+    return analyzeSkinAndOrbitalBuffer(img.data, width, height, landmarks, frameWidth, frameHeight);
   } catch {
     return null;
   }
@@ -721,6 +897,8 @@ function extractBlendshapesTension(
 
 /**
  * Pure craniofacial geometry calculation (<1ms per frame).
+ * Converts normalized MediaPipe coordinates [0..1] to isotropic pixel space
+ * (x * frameWidth, y * frameHeight, z * frameWidth) BEFORE every distance & angle.
  */
 export function computeBiometrics3D(
   landmarks: readonly Point3D[],
@@ -731,36 +909,64 @@ export function computeBiometrics3D(
   angle: ScanAngleMode,
   brightnessRaw = 128,
   pixelMetrics?: PixelSkinAndOrbitalMetrics | null,
+  frameWidth = 1,
+  frameHeight = 1,
 ): Biometrics3D {
-  const tr = landmarks[LM.TR];
-  const g = landmarks[LM.G];
-  const sn = landmarks[LM.SN];
-  const me = landmarks[LM.ME];
-  const pog = landmarks[LM.POG];
-  const zyL = landmarks[LM.ZY_L];
-  const zyR = landmarks[LM.ZY_R];
-  const goL = landmarks[LM.GO_L];
-  const goR = landmarks[LM.GO_R];
-  const bucL = landmarks[LM.BUCCAL_L];
-  const bucR = landmarks[LM.BUCCAL_R];
-  const exL = landmarks[LM.EX_L];
-  const enL = landmarks[LM.EN_L];
-  const enR = landmarks[LM.EN_R];
-  const exR = landmarks[LM.EX_R];
+  const safeW = Number.isFinite(frameWidth) && frameWidth > 0 ? frameWidth : 1;
+  const safeH = Number.isFinite(frameHeight) && frameHeight > 0 ? frameHeight : 1;
+  const aspectRatio = round(safeW / safeH, 3);
+
+  // Convert all landmarks into isotropic pixel coordinates FIRST (fixes 16:9 / 4:3 / 3:4 distortion!)
+  const iso = landmarks.map((p) => toIsotropicPt(p, safeW, safeH));
+
+  const tr = iso[LM.TR];
+  const g = iso[LM.G];
+  const sn = iso[LM.SN];
+  const me = iso[LM.ME];
+  const pog = iso[LM.POG];
+  const zyL = iso[LM.ZY_L];
+  const zyR = iso[LM.ZY_R];
+  const goL = iso[LM.GO_L];
+  const goR = iso[LM.GO_R];
+  const bucL = iso[LM.BUCCAL_L];
+  const bucR = iso[LM.BUCCAL_R];
+  const exL = iso[LM.EX_L];
+  const enL = iso[LM.EN_L];
+  const enR = iso[LM.EN_R];
+  const exR = iso[LM.EX_R];
+
   // Lower brow / glabella ridge anchor (55, 285, 9) for standard anthropometric fWHR
-  const browInnerL = landmarks[LM.BROW_INNER_L] ?? landmarks[LM.BROW_L];
-  const browInnerR = landmarks[LM.BROW_INNER_R] ?? landmarks[LM.BROW_R];
-  const browRidgeMid = {
+  const browInnerL = iso[LM.BROW_INNER_L] ?? iso[LM.BROW_L];
+  const browInnerR = iso[LM.BROW_INNER_R] ?? iso[LM.BROW_R];
+  const browRidgeMid: Point3D = {
     x: (browInnerL.x + browInnerR.x + g.x) / 3,
     y: (browInnerL.y + browInnerR.y + g.y) / 3,
     z: (browInnerL.z + browInnerR.z + g.z) / 3,
   };
-  const upperLip = landmarks[LM.UPPER_LIP_TOP];
+  const upperLip = iso[LM.UPPER_LIP_TOP];
 
-  const pose = computePoseFromMatrix(matrixData, landmarks);
+  const pose = computePoseFromMatrix(matrixData, landmarks, safeW, safeH);
   const tension = extractBlendshapesTension(blendshapeCategories);
 
-  // Face bounding box height for distance / lens distortion check
+  // True isotropic roll axis directly from iris centers (468/473) with inner-canthi fallback.
+  // Immune to Y-up vs Y-down matrix sign ambiguity!
+  const rollScreenRad = computeScreenRollRad(iso);
+  const cosR = Math.cos(-rollScreenRad);
+  const sinR = Math.sin(-rollScreenRad);
+  const origin = iso[LM.NASION];
+
+  // Rotate any isotropic point into head-leveled 2D frame (+Y down, eyes strictly horizontal)
+  const levelPt = (p: Point3D) => {
+    const dx = p.x - origin.x;
+    const dy = p.y - origin.y;
+    return {
+      x: dx * cosR - dy * sinR,
+      y: dx * sinR + dy * cosR,
+      z: p.z - origin.z,
+    };
+  };
+
+  // Face bounding box height ratio (still normalized [0..1] along Y)
   let minY = 1;
   let maxY = 0;
   for (let i = 0; i < Math.min(landmarks.length, 468); i += 1) {
@@ -769,40 +975,78 @@ export function computeBiometrics3D(
     if (y > maxY) maxY = y;
   }
   const faceScale = round(Math.max(0.05, maxY - minY), 3);
-  const lensDistortionFlag = faceScale > 0.62;
+
+  // Interpupillary distance optical checks (catches wide-angle close-ups even on cropped frames)
+  const hasIris = iso.length > LM.IRIS_R && iso[LM.IRIS_L] !== undefined && iso[LM.IRIS_R] !== undefined;
+  const irisL = hasIris
+    ? iso[LM.IRIS_L]
+    : { x: (exL.x + enL.x) * 0.5, y: (exL.y + enL.y) * 0.5, z: (exL.z + enL.z) * 0.5 };
+  const irisR = hasIris
+    ? iso[LM.IRIS_R]
+    : { x: (exR.x + enR.x) * 0.5, y: (exR.y + enR.y) * 0.5, z: (exR.z + enR.z) * 0.5 };
+  const ipdPx = dist2(irisL, irisR);
+  const ipdRatio = round(clamp(ipdPx / safeW, 0, 1), 3);
+
+  const zyLLev = levelPt(zyL);
+  const zyRLev = levelPt(zyR);
+  const zyWidthLev = Math.max(1e-4, Math.abs(zyRLev.x - zyLLev.x));
+  const ipdToZyRatio = round(clamp(ipdPx / zyWidthLev, 0, 1.5), 3);
+
+  const lensDistortionFlag =
+    faceScale > 0.62
+    || ipdRatio > 0.28
+    || (Math.abs(pose.yawDeg) <= 15 && ipdToZyRatio > 0.56);
 
   let distanceWarning = '';
   if (lensDistortionFlag) {
-    distanceWarning = 'Вы слишком близко (широкоугольное искажение линзы >0.62). Отодвиньтесь на 60–90 см — fWHR и нос искажены.';
+    const reason = faceScale > 0.62
+      ? `масштаб ${faceScale.toFixed(2)} > 0.62`
+      : ipdRatio > 0.28
+        ? `IPD/ширина кадра ${ipdRatio.toFixed(2)} > 0.28`
+        : `перспектива IPD/Zy ${ipdToZyRatio.toFixed(2)} > 0.56`;
+    distanceWarning = `Вы слишком близко (широкоугольное искажение линзы: ${reason}). Отодвиньтесь на 60–90 см — fWHR и нос искажены.`;
   } else if (faceScale < 0.28) {
     distanceWarning = 'Лицо далеко от камеры — подойдите ближе для точного захвата 3D-точек.';
   } else if (lightingScore < 48) {
     distanceWarning = 'Слабое освещение (<48%): повернитесь к источнику света для честной оценки кожи и глаз.';
   }
 
-  // Facial Thirds (Tr-G : G-Sn : Sn-Me)
-  const upper = dist2(tr, g);
-  const middle = dist2(g, sn);
-  const lower = dist2(sn, me);
+  // Facial Thirds along roll-leveled isotropic head axis
+  // MediaPipe LM.TR (10) sits ~12–15% below true anatomical trichion (hairline),
+  // so we apply a documented 1.15x upper-third estimate and flag trichionEstimated: true.
+  const trLev = levelPt(tr);
+  const gLev = levelPt(g);
+  const snLev = levelPt(sn);
+  const meLev = levelPt(me);
+  const upperRaw = Math.max(1e-4, Math.abs(gLev.y - trLev.y));
+  const TRICHION_CORRECTION = 1.15;
+  const upper = upperRaw * TRICHION_CORRECTION;
+  const middle = Math.max(1e-4, Math.abs(snLev.y - gLev.y));
+  const lower = Math.max(1e-4, Math.abs(meLev.y - snLev.y));
   const totalH = Math.max(1e-4, upper + middle + lower);
   const upperPct = Math.round((upper / totalH) * 100);
   const middlePct = Math.round((middle / totalH) * 100);
   const lowerPct = Math.max(0, 100 - upperPct - middlePct);
 
-  // Trig pose-corrected fWHR:
-  // bizygomatic width / cos(yaw) divided by glabella/lower-brow->upper-lip height / cos(pitch)
-  const cosYaw = Math.max(0.72, Math.cos((clamp(pose.yawDeg, -45, 45) * Math.PI) / 180));
-  const cosPitch = Math.max(0.72, Math.cos((clamp(pose.pitchDeg, -45, 45) * Math.PI) / 180));
-  const zyWidthProjected = Math.max(1e-4, dist2(zyL, zyR)) / cosYaw;
-  const upperFaceHProjected = Math.max(1e-4, dist2(browRidgeMid, upperLip)) / cosPitch;
-  const fwhr = round(clamp(zyWidthProjected / upperFaceHProjected, 1.1, 2.7), 2);
+  // Trig pose-corrected fWHR in roll-leveled isotropic space:
+  // bizygomatic horizontal span / cos(yaw) divided by brow-ridge->upper-lip vertical span / cos(pitch)
+  const cosYaw = Math.max(0.85, Math.cos((clamp(pose.yawDeg, -30, 30) * Math.PI) / 180));
+  const cosPitch = Math.max(0.85, Math.cos((clamp(pose.pitchDeg, -30, 30) * Math.PI) / 180));
+  const browLev = levelPt(browRidgeMid);
+  const upperLipLev = levelPt(upperLip);
+  const zyWidthProjected = zyWidthLev / cosYaw;
+  const upperFaceHProjected = Math.max(1e-4, Math.abs(upperLipLev.y - browLev.y)) / cosPitch;
+  const fwhr = round(clamp(zyWidthProjected / upperFaceHProjected, 1.0, 2.7), 2);
 
-  // Canthal tilt (corrected for head Roll) + STRICT squint / pitch / yaw fraud lock
-  const roll = pose.rollDeg;
-  const tiltLRaw = (Math.atan2(enL.y - exL.y, enL.x - exL.x) * 180) / Math.PI;
-  const tiltRRaw = (Math.atan2(enR.y - exR.y, exR.x - enR.x) * 180) / Math.PI;
-  const canthalTiltLeftDeg = round(clamp(tiltLRaw - roll, -25, 25), 1);
-  const canthalTiltRightDeg = round(clamp(tiltRRaw + roll, -25, 25), 1);
+  // Canthal tilt directly in roll-leveled isotropic coordinates (zero matrix roll sign bugs!)
+  const exLLev = levelPt(exL);
+  const enLLev = levelPt(enL);
+  const enRLev = levelPt(enR);
+  const exRLev = levelPt(exR);
+  const tiltLDeg = (Math.atan2(enLLev.y - exLLev.y, enLLev.x - exLLev.x) * 180) / Math.PI;
+  const tiltRDeg = (Math.atan2(enRLev.y - exRLev.y, exRLev.x - enRLev.x) * 180) / Math.PI;
+  const canthalTiltLeftDeg = round(clamp(tiltLDeg, -25, 25), 1);
+  const canthalTiltRightDeg = round(clamp(tiltRDeg, -25, 25), 1);
   const canthalAsymmetryDeg = round(Math.abs(canthalTiltLeftDeg - canthalTiltRightDeg), 1);
 
   const squintDetected = tension.eyeSquint > 0.22;
@@ -815,45 +1059,67 @@ export function computeBiometrics3D(
       ? `Кантус недействителен: прищур (${Math.round(tension.eyeSquint * 100)}%)`
       : `Кантус недействителен: наклон/поворот (pitch ${pose.pitchDeg}°, yaw ${pose.yawDeg}°)`;
 
-  // Jaw to zygoma ratio (Go-Go / Zy-Zy) & cheek width ratio (de-bloat tracker)
+  // Jaw to zygoma ratio (Go-Go / Zy-Zy) & cheek width ratio (de-bloat tracker) in isotropic 3D
   const zyWidth3D = Math.max(1e-4, dist3(zyL, zyR));
   const goWidth = dist3(goL, goR);
   const jawToZygomaRatio = round(clamp(goWidth / zyWidth3D, 0.55, 1.15), 3);
   const cheekWidth = dist3(bucL, bucR);
   const cheekWidthRatio = round(clamp(cheekWidth / zyWidth3D, 0.45, 0.98), 3);
 
-  // Profile / semi-profile Gonial angle estimate
+  // Profile / semi-profile Gonial angle in true isotropic 3D (NO occluded side bug!)
+  // When nose turns left (yaw < 0), viewer's RIGHT side (zyR/goR) faces the camera.
+  // When nose turns right (yaw > 0), viewer's LEFT side (zyL/goL) faces the camera.
   let gonialAngleProfileDeg: number | null = null;
-  if (angle === 'left' || pose.yawDeg <= -20) {
-    gonialAngleProfileDeg = round(clamp(angleDegAtVertex(zyL, goL, me), 95, 155), 1);
-  } else if (angle === 'right' || pose.yawDeg >= 20) {
-    gonialAngleProfileDeg = round(clamp(angleDegAtVertex(zyR, goR, me), 95, 155), 1);
+  if (angle === 'left' || pose.yawDeg <= -18) {
+    const ang = angleDegAtVertex(zyR, goR, me);
+    gonialAngleProfileDeg = ang !== null ? round(clamp(ang, 95, 155), 1) : null;
+  } else if (angle === 'right' || pose.yawDeg >= 18) {
+    const ang = angleDegAtVertex(zyL, goL, me);
+    gonialAngleProfileDeg = ang !== null ? round(clamp(ang, 95, 155), 1) : null;
   } else {
     const leftAng = angleDegAtVertex(zyL, goL, me);
     const rightAng = angleDegAtVertex(zyR, goR, me);
-    gonialAngleProfileDeg = round(clamp((leftAng + rightAng) / 2, 95, 155), 1);
+    if (leftAng !== null && rightAng !== null) {
+      gonialAngleProfileDeg = round(clamp((leftAng + rightAng) / 2, 95, 155), 1);
+    } else if (leftAng !== null) {
+      gonialAngleProfileDeg = round(clamp(leftAng, 95, 155), 1);
+    } else if (rightAng !== null) {
+      gonialAngleProfileDeg = round(clamp(rightAng, 95, 155), 1);
+    }
   }
 
-  // Chin projection ratio (Sn->Pog Z difference relative to face height)
+  // Distance-invariant face height in isotropic space
   const faceHeight = Math.max(1e-4, dist2(tr, me));
-  const chinProjRaw = Math.abs(pog.z - sn.z) / faceHeight;
-  const chinProjectionRatio = round(clamp(chinProjRaw * 4.5, 0.1, 1.5), 2);
 
-  // Midface Z relief (cheekbones forward vs subnasale)
-  const cheekZAvg = (landmarks[LM.CHEEK_HIGH_L].z + landmarks[LM.CHEEK_HIGH_R].z) / 2;
-  const zDepthMidface = round(Math.abs(sn.z - cheekZAvg) * 100, 2);
+  // Signed pitch-compensated Chin projection ratio (MediaPipe negative Z = closer to camera!)
+  // Removing pitch rotation around X stops tilting chin up/down from faking forward projection,
+  // and keeping the sign ensures recessed chins score LOW instead of matching strong chins via Math.abs.
+  const pitchRad = (clamp(pose.pitchDeg, -35, 35) * Math.PI) / 180;
+  const cosP = Math.cos(pitchRad);
+  const sinP = Math.sin(pitchRad);
+  const dyPogSn = pog.y - sn.y;
+  const dzPogSn = pog.z - sn.z;
+  // Un-pitch around X in Y-down/Z-away space: z' = z*cosP + y*sinP (approx small-angle)
+  const unpitchedDzPogSn = dzPogSn * cosP + dyPogSn * sinP;
+  // Forward projection is positive when pog.z is closer to camera (more negative) than sn.z
+  const forwardChinPx = sn.z - (sn.z + unpitchedDzPogSn);
+  const chinProjRaw = Math.max(0, forwardChinPx) / faceHeight;
+  const chinProjectionRatio = round(clamp(chinProjRaw * 4.5, 0.0, 1.5), 2);
 
-  // Symmetry % (strict calibration: floor lowered from 50 to 25 so strong asymmetry is not hidden)
-  const cosR = Math.cos((-roll * Math.PI) / 180);
-  const sinR = Math.sin((-roll * Math.PI) / 180);
-  const origin = landmarks[LM.NASION];
-  const rot = (p: Point3D) => {
-    const dx = p.x - origin.x;
-    const dy = p.y - origin.y;
-    return {
-      x: dx * cosR - dy * sinR,
-      y: dx * sinR + dy * cosR,
-    };
+  // Distance-invariant Midface Z relief (cheekbones relative to subnasale, as % of face height)
+  const cheekZAvg = (iso[LM.CHEEK_HIGH_L].z + iso[LM.CHEEK_HIGH_R].z) * 0.5;
+  const zDepthMidface = round((Math.max(0, cheekZAvg - sn.z) / faceHeight) * 100, 2);
+
+  // Symmetry % in isotropic, roll-leveled, 3D inverse-yaw sagittal plane (floor lowered to 10%)
+  // In Y-down/Z-away coords, turning nose right (+yaw) maps x' = x*cos - z*sin, z' = x*sin + z*cos.
+  // Inverse is x = x'*cos(+yaw) + z'*sin(+yaw).
+  const yawRad = (clamp(pose.yawDeg, -35, 35) * Math.PI) / 180;
+  const cosY = Math.cos(yawRad);
+  const sinY = Math.sin(yawRad);
+  const toSagittal = (p: Point3D) => {
+    const lv = levelPt(p);
+    const xUnyawed = lv.x * cosY + lv.z * sinY;
+    return { x: xUnyawed, y: lv.y };
   };
   const pairs: Array<[number, number]> = [
     [LM.EX_L, LM.EX_R],
@@ -863,16 +1129,17 @@ export function computeBiometrics3D(
     [LM.GO_L, LM.GO_R],
     [LM.MOUTH_L, LM.MOUTH_R],
   ];
+  const xWeight = Math.abs(pose.yawDeg) > 10 ? 0.25 : 0.8;
   let diffSum = 0;
   for (const [li, ri] of pairs) {
-    const pl = rot(landmarks[li]);
-    const pr = rot(landmarks[ri]);
+    const pl = toSagittal(iso[li]);
+    const pr = toSagittal(iso[ri]);
     const yDiff = Math.abs(pl.y - pr.y);
-    const xDiff = Math.abs(Math.abs(pl.x) - Math.abs(pr.x)) * (Math.abs(pose.yawDeg) > 10 ? 0.35 : 0.8);
+    const xDiff = Math.abs(Math.abs(pl.x) - Math.abs(pr.x)) * xWeight;
     diffSum += (yDiff + xDiff) / faceHeight;
   }
   const avgDiff = diffSum / pairs.length;
-  const symmetryPct = round(clamp(100 - avgDiff * 290, 25, 99.2), 1);
+  const symmetryPct = round(clamp(100 - avgDiff * 290, 10, 99.5), 1);
 
   return {
     pose,
@@ -882,6 +1149,7 @@ export function computeBiometrics3D(
       lowerPct,
       label: `${upperPct}% : ${middlePct}% : ${lowerPct}%`,
     },
+    trichionEstimated: true,
     fwhr,
     canthalTiltLeftDeg,
     canthalTiltRightDeg,
@@ -890,6 +1158,11 @@ export function computeBiometrics3D(
     canthalInvalidReason,
     squintDetected,
     lensDistortionFlag,
+    frameWidth: Math.round(safeW),
+    frameHeight: Math.round(safeH),
+    aspectRatio,
+    ipdRatio,
+    ipdToZyRatio,
     jawToZygomaRatio,
     gonialAngleProfileDeg,
     chinProjectionRatio,
@@ -999,16 +1272,20 @@ export async function detectStaticFace3D(
       el.src = objectUrl;
     });
 
+    const srcW = Math.max(1, img.naturalWidth || img.width);
+    const srcH = Math.max(1, img.naturalHeight || img.height);
+    const sampleSize = fitSampleDimensions(srcW, srcH, 256);
+
     const sampleCanvas = document.createElement('canvas');
-    sampleCanvas.width = 256;
-    sampleCanvas.height = 256;
+    sampleCanvas.width = sampleSize.width;
+    sampleCanvas.height = sampleSize.height;
     const sctx = sampleCanvas.getContext('2d');
     let lightingScore = 70;
     let brightnessRaw = 128;
     let contrastScore = 50;
     if (sctx) {
-      sctx.drawImage(img, 0, 0, 256, 256);
-      const light = computeFrameLighting(sctx, 256, 256);
+      sctx.drawImage(img, 0, 0, sampleSize.width, sampleSize.height);
+      const light = computeFrameLighting(sctx, sampleSize.width, sampleSize.height);
       lightingScore = light.lightingScore;
       brightnessRaw = light.brightnessRaw;
       contrastScore = light.contrastScore;
@@ -1021,7 +1298,7 @@ export async function detectStaticFace3D(
     if (!face || face.length < 468) return null;
 
     const pixelMetrics = sctx
-      ? computePixelSkinAndOrbitalMetrics(sctx, 256, 256, face)
+      ? computePixelSkinAndOrbitalMetrics(sctx, sampleSize.width, sampleSize.height, face, srcW, srcH)
       : null;
 
     const matrix = result.facialTransformationMatrixes?.[0]?.data;
@@ -1035,6 +1312,8 @@ export async function detectStaticFace3D(
       angle,
       brightnessRaw,
       pixelMetrics,
+      srcW,
+      srcH,
     );
     return {
       biometrics3D,

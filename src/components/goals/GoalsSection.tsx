@@ -118,15 +118,13 @@ export function GoalsSection({
   };
 
   const toggleGoalDone = (id: string) => {
+    const target = state.goals.find((goal) => goal.id === id);
+    if (!target) return;
+    const nextDone = !target.done;
     setState((prev) => ({
       ...prev,
       goals: prev.goals.map((goal) => {
         if (goal.id !== id) return goal;
-        const nextDone = !goal.done;
-        if (nextDone) {
-          fireSparks(id);
-          onGoalCompleted?.(goal.title);
-        }
         return {
           ...goal,
           done: nextDone,
@@ -135,21 +133,24 @@ export function GoalsSection({
         };
       }),
     }));
+    if (nextDone) {
+      fireSparks(id);
+      onGoalCompleted?.(target.title);
+    }
   };
 
   const updateGoal = (id: string, patch: Partial<GoalItem>) => {
+    const target = state.goals.find((goal) => goal.id === id);
+    const updatedTarget = target ? { ...target, ...patch } : null;
+    const becameDone = Boolean(target && updatedTarget && updatedTarget.done && !target.done);
     setState((prev) => ({
       ...prev,
-      goals: prev.goals.map((goal) => {
-        if (goal.id !== id) return goal;
-        const updated = { ...goal, ...patch };
-        if (updated.done && !goal.done) {
-          fireSparks(id);
-          onGoalCompleted?.(updated.title);
-        }
-        return updated;
-      }),
+      goals: prev.goals.map((goal) => (goal.id === id ? { ...goal, ...patch } : goal)),
     }));
+    if (becameDone && updatedTarget) {
+      fireSparks(id);
+      onGoalCompleted?.(updatedTarget.title);
+    }
   };
 
   const duplicateGoal = (goal: GoalItem) => {

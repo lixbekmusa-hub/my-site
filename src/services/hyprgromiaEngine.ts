@@ -314,17 +314,54 @@ export function sliceHyprgromiaChart(url = HYPRGROMIA_CHART_URL): Promise<Hyprgr
 export function computeHyprgromiaMetrics(
   landmarks: readonly Point3D[],
   bio: Biometrics3D,
+  frameWidth?: number,
+  frameHeight?: number,
 ): HyprgromiaRawMetrics {
-  const exL = landmarks[LM.EX_L];
-  const enL = landmarks[LM.EN_L];
-  const enR = landmarks[LM.EN_R];
-  const exR = landmarks[LM.EX_R];
-  const goL = landmarks[LM.GO_L];
-  const goR = landmarks[LM.GO_R];
-  const nose = landmarks[LM.NOSE_TIP];
-  const pog = landmarks[LM.POG];
-  const mouthL = landmarks[LM.MOUTH_L];
-  const mouthR = landmarks[LM.MOUTH_R];
+  const safeW = Number.isFinite(frameWidth) && (frameWidth ?? 0) > 0
+    ? (frameWidth as number)
+    : Number.isFinite(bio.frameWidth) && (bio.frameWidth ?? 0) > 0
+      ? (bio.frameWidth as number)
+      : 1;
+  const safeH = Number.isFinite(frameHeight) && (frameHeight ?? 0) > 0
+    ? (frameHeight as number)
+    : Number.isFinite(bio.frameHeight) && (bio.frameHeight ?? 0) > 0
+      ? (bio.frameHeight as number)
+      : 1;
+
+  const iso = (idx: number): Point3D => {
+    const p = landmarks[idx];
+    return { x: p.x * safeW, y: p.y * safeH, z: p.z * safeW };
+  };
+
+  const exL = iso(LM.EX_L);
+  const enL = iso(LM.EN_L);
+  const enR = iso(LM.EN_R);
+  const exR = iso(LM.EX_R);
+  const goL = iso(LM.GO_L);
+  const goR = iso(LM.GO_R);
+  const nose = iso(LM.NOSE_TIP);
+  const pog = iso(LM.POG);
+  const mouthL = iso(LM.MOUTH_L);
+  const mouthR = iso(LM.MOUTH_R);
+  const origin = iso(LM.NASION);
+
+  // Level into head-horizontal frame using iris axis (468/473) with inner-canthus fallback
+  const hasIris = landmarks.length > LM.IRIS_R && landmarks[LM.IRIS_L] !== undefined && landmarks[LM.IRIS_R] !== undefined;
+  const irisL = hasIris ? iso(LM.IRIS_L) : enL;
+  const irisR = hasIris ? iso(LM.IRIS_R) : enR;
+  const rollRad = Math.hypot(irisR.x - irisL.x, irisR.y - irisL.y) > 1e-5
+    ? Math.atan2(irisR.y - irisL.y, irisR.x - irisL.x)
+    : 0;
+  const cosR = Math.cos(-rollRad);
+  const sinR = Math.sin(-rollRad);
+  const levelPt = (p: Point3D) => {
+    const dx = p.x - origin.x;
+    const dy = p.y - origin.y;
+    return {
+      x: dx * cosR - dy * sinR,
+      y: dx * sinR + dy * cosR,
+    };
+  };
 
   const eyeSquint = bio.blendshapesTension.eyeSquint;
   const squintDetected = Boolean(bio.squintDetected) || eyeSquint > 0.22;
@@ -343,9 +380,9 @@ export function computeHyprgromiaMetrics(
   // Strict pose readiness check (refuses distorted close-ups, tilts, squint, dim light)
   let poseOk = true;
   let poseHintRu = '';
-  if (bio.faceScale > 0.62) {
+  if (bio.lensDistortionFlag || bio.faceScale > 0.62) {
     poseOk = false;
-    poseHintRu = `Слишком близко (масштаб ${bio.faceScale.toFixed(2)} > 0.62) — отодвиньтесь на 60–90 см`;
+    poseHintRu = bio.distanceWarning || `Слишком близко (масштаб ${bio.faceScale.toFixed(2)} > 0.62) — отодвиньтесь на 60–90 см`;
   } else if (bio.faceScale < 0.28) {
     poseOk = false;
     poseHintRu = 'Подойдите ближе к камере для точного замера по 478 точкам';
@@ -370,7 +407,7 @@ export function computeHyprgromiaMetrics(
         ? 'Негативный'
         : 'Нейтральный';
 
-  // Eye spacing ratio (intercanthal / average eye width, ideal ~1.0)
+  // Eye spacing ratio in isotropic pixel space (intercanthal / average eye width, ideal ~1.0)
   const leftEyeW = Math.max(1e-4, dist2(exL, enL));
   const rightEyeW = Math.max(1e-4, dist2(enR, exR));
   const avgEyeW = (leftEyeW + rightEyeW) / 2;
@@ -387,17 +424,24 @@ export function computeHyprgromiaMetrics(
   const thirdsScore = round(clamp(1.0 + (thirdsBalancePct / 100) * 6.8, 1.0, 7.8), 1);
   const midfacePenalty = middlePct > 39 ? clamp((middlePct - 39) * 0.22, 0, 1.0) : 0;
 
-  // Chin midline balance (no artificial 40% floor)
-  const jawMidX = (goL.x + goR.x) / 2;
-  const jawSpan = Math.max(1e-4, Math.abs(goR.x - goL.x));
-  const chinOffset = Math.abs(pog.x - (jawMidX * 0.6 + nose.x * 0.4)) / jawSpan;
-  const mouthTilt = Math.abs(mouthL.y - mouthR.y) / jawSpan;
+  // Chin midline balance in isotropic roll-leveled space (no artificial 40% floor)
+  const goLLev = levelPt(goL);
+  const goRLev = levelPt(goR);
+  const noseLev = levelPt(nose);
+  const pogLev = levelPt(pog);
+  const mouthLLev = levelPt(mouthL);
+  const mouthRLev = levelPt(mouthR);
+  const jawMidX = (goLLev.x + goRLev.x) / 2;
+  const jawSpan = Math.max(1e-4, Math.abs(goRLev.x - goLLev.x));
+  const chinOffset = Math.abs(pogLev.x - (jawMidX * 0.6 + noseLev.x * 0.4)) / jawSpan;
+  const mouthTilt = Math.abs(mouthLLev.y - mouthRLev.y) / jawSpan;
   const chinBalancePct = Math.round(clamp(100 - (chinOffset * 230 + mouthTilt * 115), 10, 99));
 
   // Jawline & gonial angle score (1.0..10.0 — zero +2.8 baseline gift!)
-  const gonialAngleDeg = round(bio.gonialAngleProfileDeg ?? 132, 1);
+  const hasGonial = bio.gonialAngleProfileDeg !== null && Number.isFinite(bio.gonialAngleProfileDeg);
+  const gonialAngleDeg = round(hasGonial ? (bio.gonialAngleProfileDeg as number) : 132, 1);
   const jawRatioNorm = clamp(1 - Math.abs(bio.jawToZygomaRatio - 0.84) / 0.25, 0, 1);
-  const gonialNorm = clamp(1 - Math.abs(gonialAngleDeg - 121) / 28, 0, 1);
+  const gonialNorm = hasGonial ? clamp(1 - Math.abs(gonialAngleDeg - 121) / 28, 0, 1) : 0.45;
   const chinProjNorm = clamp(1 - Math.abs(bio.chinProjectionRatio - 0.62) / 0.50, 0, 1);
   const jawGeoRaw = jawRatioNorm * 0.44 + gonialNorm * 0.30 + chinProjNorm * 0.26;
   const jawlineScore = round(clamp(1.0 + jawGeoRaw * 7.6, 1.0, 8.6), 1);

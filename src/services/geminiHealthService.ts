@@ -604,7 +604,12 @@ export async function runPhase1Audit(input: {
     symmetryScore,
     overallScore,
     potentialScore,
-    confidence: capStrictConfidence(clampConfidence(raw.confidence), anglesCount, false),
+    confidence: capStrictConfidence(
+      clampConfidence(raw.confidence),
+      anglesCount,
+      false,
+      Boolean(input.biometrics3D?.lensDistortionFlag || input.images?.some((i) => i.biometrics3D?.lensDistortionFlag)),
+    ),
     tier: deriveTier(overallScore),
     potentialTier: deriveTier(potentialScore),
     focalLengthWarning: focalLengthWarning || undefined,
@@ -1045,7 +1050,17 @@ export async function runFaceCompareAudit(input: {
     model: result.model,
     verdict,
     headline: raw.headline?.trim() || 'Сверение ДО/ПОСЛЕ завершено.',
-    confidence: capStrictConfidence(clampConfidence(raw.confidence), anglesCount, true),
+    confidence: capStrictConfidence(
+      clampConfidence(raw.confidence),
+      anglesCount,
+      true,
+      Boolean(
+        input.beforeBiometrics3D?.lensDistortionFlag
+        || input.afterBiometrics3D?.lensDistortionFlag
+        || input.beforeImages?.some((i) => i.biometrics3D?.lensDistortionFlag)
+        || input.afterImages?.some((i) => i.biometrics3D?.lensDistortionFlag),
+      ),
+    ),
     shootingConditions: {
       comparable: raw.shootingConditions?.comparable !== false,
       lightingDeltaNote: raw.shootingConditions?.lightingDeltaNote?.trim() || '—',
