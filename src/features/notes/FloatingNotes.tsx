@@ -54,10 +54,13 @@ function readAnchor(): Anchor {
 }
 
 function measureBounds(): Bounds {
+  const viewportWidth = document.documentElement.clientWidth;
+  const rawHeight = Math.floor(window.visualViewport?.height ?? window.innerHeight);
+  const mobileBottomClearance = viewportWidth < 1024 ? 72 : 0;
   return {
     left: document.querySelector('.ng-portal-content')?.getBoundingClientRect().left ?? 0,
-    width: document.documentElement.clientWidth,
-    height: Math.floor(window.visualViewport?.height ?? window.innerHeight),
+    width: viewportWidth,
+    height: Math.max(240, rawHeight - mobileBottomClearance),
   };
 }
 

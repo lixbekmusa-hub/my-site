@@ -50,7 +50,14 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         store: false,
       });
       const latencyMs = Date.now() - startedAt;
-      return json({ ok: Boolean(interaction.output_text?.trim()), provider, configured: true, latencyMs, model: 'gemini-3.5-flash-lite' });
+      return json({
+        ok: Boolean(interaction.output_text?.trim()),
+        provider,
+        configured: true,
+        latencyMs,
+        model: 'gemini-3.5-flash-lite',
+        primaryModel: 'gemini-helium',
+      });
     }
 
     const map = {

@@ -144,8 +144,11 @@ function saveMetricsLocal(): void {
   }
 }
 
+let dbPromise: Promise<IDBDatabase> | undefined;
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
       reject(new Error('IndexedDB unavailable'));
       return;
@@ -160,9 +163,21 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_SHORTCUTS, { keyPath: 'id' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = undefined;
+      };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error ?? new Error('IDB open error'));
   });
+  dbPromise = opening;
+  void opening.catch(() => {
+    if (dbPromise === opening) dbPromise = undefined;
+  });
+  return opening;
 }
 
 async function idbGetAll<T>(storeName: string): Promise<T[]> {
@@ -170,14 +185,8 @@ async function idbGetAll<T>(storeName: string): Promise<T[]> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readonly');
     const req = tx.objectStore(storeName).getAll();
-    req.onsuccess = () => {
-      db.close();
-      resolve((req.result as T[]) ?? []);
-    };
-    req.onerror = () => {
-      db.close();
-      reject(req.error ?? new Error('IDB read error'));
-    };
+    req.onsuccess = () => resolve((req.result as T[]) ?? []);
+    req.onerror = () => reject(req.error ?? new Error('IDB read error'));
   });
 }
 
@@ -186,14 +195,8 @@ async function idbPut<T>(storeName: string, value: T): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readwrite');
     tx.objectStore(storeName).put(value);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error ?? new Error('IDB write error'));
-    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('IDB write error'));
   });
 }
 
@@ -202,14 +205,8 @@ async function idbDelete(storeName: string, id: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readwrite');
     tx.objectStore(storeName).delete(id);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error ?? new Error('IDB delete error'));
-    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('IDB delete error'));
   });
 }
 
@@ -218,14 +215,8 @@ async function idbClear(storeName: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readwrite');
     tx.objectStore(storeName).clear();
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error ?? new Error('IDB clear error'));
-    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('IDB clear error'));
   });
 }
 
@@ -571,3 +562,45 @@ export function exportLearningMemoryJson(): string {
     2,
   );
 }
+
+export async function importLearningMemorySnapshot(
+  snapshot: { lessons?: LearnedLesson[]; shortcuts?: LearnedShortcut[] },
+  mode: 'merge' | 'replace' = 'merge',
+): Promise<void> {
+  await hydrateLearningMemory();
+  const incomingLessons = Array.isArray(snapshot.lessons)
+    ? snapshot.lessons.filter((l) => l && typeof l.id === 'string' && typeof l.expectedRule === 'string')
+    : [];
+  const incomingShortcuts = Array.isArray(snapshot.shortcuts)
+    ? snapshot.shortcuts.filter((s) => s && typeof s.id === 'string' && typeof s.normalizedPhrase === 'string' && Array.isArray(s.actions))
+    : [];
+
+  if (mode === 'replace') {
+    lessonsCache = incomingLessons.sort((a, b) => b.lastUpdated - a.lastUpdated);
+    shortcutsCache = incomingShortcuts.sort((a, b) => b.updatedAt - a.updatedAt);
+    try {
+      await Promise.all([idbClear(STORE_LESSONS), idbClear(STORE_SHORTCUTS)]);
+    } catch {
+      // Ignore
+    }
+  } else {
+    const lessonMap = new Map(lessonsCache.map((l) => [l.id, l]));
+    for (const l of incomingLessons) lessonMap.set(l.id, l);
+    lessonsCache = Array.from(lessonMap.values()).sort((a, b) => b.lastUpdated - a.lastUpdated);
+
+    const shortcutMap = new Map(shortcutsCache.map((s) => [s.id, s]));
+    for (const s of incomingShortcuts) shortcutMap.set(s.id, s);
+    shortcutsCache = Array.from(shortcutMap.values()).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 120);
+  }
+
+  try {
+    await Promise.all([
+      ...incomingLessons.map((l) => idbPut(STORE_LESSONS, l)),
+      ...incomingShortcuts.map((s) => idbPut(STORE_SHORTCUTS, s)),
+    ]);
+  } catch {
+    // Keep in memory
+  }
+  notify();
+}
+

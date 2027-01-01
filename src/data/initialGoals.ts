@@ -10,6 +10,23 @@ export type GoalPriority = 'S' | 'A' | 'B';
 export type GoalScope = 'month' | 'year' | 'sprint';
 export type MilestoneStatus = 'in_progress' | 'done' | 'paused';
 
+export type GoalAutoMetric =
+  | 'weight'
+  | 'water_streak'
+  | 'clean_days_7'
+  | 'workouts_week'
+  | 'lessons_done'
+  | 'face_score';
+
+export const AUTO_METRIC_LABELS: Record<GoalAutoMetric, string> = {
+  weight: 'Вес (кг)',
+  water_streak: 'Серия воды (дней)',
+  clean_days_7: 'Чистые дни (за 7 дн.)',
+  workouts_week: 'Тренировки (за 7 дн.)',
+  lessons_done: 'Пройденные уроки',
+  face_score: 'Оценка лица (1–10)',
+};
+
 export interface GoalItem {
   id: string;
   title: string;
@@ -22,6 +39,8 @@ export interface GoalItem {
   scope: GoalScope;
   createdAt: number;
   completedAt?: number;
+  autoMetric?: GoalAutoMetric;
+  autoTarget?: number;
 }
 
 export interface GoalMilestone {
@@ -85,6 +104,8 @@ export function createInitialGoals(): GoalItem[] {
       done: false,
       scope: 'year',
       createdAt: now - 86_400_000 * 6,
+      autoMetric: 'lessons_done',
+      autoTarget: 30,
     },
     {
       id: 'goal-cisco-sim',
@@ -164,6 +185,8 @@ export function createSyncedHealthGoals(now = Date.now()): GoalItem[] {
       done: false,
       scope: 'year',
       createdAt: now - 86_400_000 * 2,
+      autoMetric: 'weight',
+      autoTarget: 74,
     },
     {
       id: 'goal-health-no-sugar',
@@ -176,6 +199,8 @@ export function createSyncedHealthGoals(now = Date.now()): GoalItem[] {
       done: false,
       scope: 'month',
       createdAt: now - 86_400_000,
+      autoMetric: 'clean_days_7',
+      autoTarget: 7,
     },
     {
       id: 'goal-health-chin-tucks',
@@ -262,6 +287,62 @@ export function saveGoalsState(payload: GoalsStoragePayload): void {
     window.localStorage.setItem(GOALS_STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // Ignore storage quota errors cleanly.
+  }
+}
+
+export interface SmartGoalContext {
+  currentWeightKg?: number;
+  startWeightKg?: number;
+  waterStreakDays?: number;
+  cleanDays7d?: number;
+  workouts7d?: number;
+  lessonsDoneCount?: number;
+  latestFaceScore?: number | null;
+}
+
+export function computeSmartGoalProgress(
+  goal: GoalItem,
+  ctx: SmartGoalContext,
+): { pct: number; label: string } | null {
+  if (!goal.autoMetric || typeof goal.autoTarget !== 'number' || !Number.isFinite(goal.autoTarget) || goal.autoTarget <= 0) {
+    return null;
+  }
+  const target = goal.autoTarget;
+  switch (goal.autoMetric) {
+    case 'weight': {
+      const cur = ctx.currentWeightKg;
+      if (typeof cur !== 'number' || cur <= 0) return null;
+      const start = typeof ctx.startWeightKg === 'number' && ctx.startWeightKg > 0 ? ctx.startWeightKg : cur;
+      if (Math.abs(start - target) < 0.1) {
+        return { pct: Math.abs(cur - target) <= 0.5 ? 100 : 50, label: `${cur.toFixed(1)} → ${target} кг` };
+      }
+      const raw = start > target ? (start - cur) / (start - target) : (cur - start) / (target - start);
+      const pct = Math.max(0, Math.min(100, Math.round(raw * 100)));
+      return { pct, label: `${cur.toFixed(1)} → ${target} кг` };
+    }
+    case 'water_streak': {
+      const cur = Math.max(0, ctx.waterStreakDays ?? 0);
+      return { pct: Math.min(100, Math.round((cur / target) * 100)), label: `${cur} / ${target} дн.` };
+    }
+    case 'clean_days_7': {
+      const cur = Math.max(0, ctx.cleanDays7d ?? 0);
+      return { pct: Math.min(100, Math.round((cur / target) * 100)), label: `${cur} / ${target} чист. дн.` };
+    }
+    case 'workouts_week': {
+      const cur = Math.max(0, ctx.workouts7d ?? 0);
+      return { pct: Math.min(100, Math.round((cur / target) * 100)), label: `${cur} / ${target} трен.` };
+    }
+    case 'lessons_done': {
+      const cur = Math.max(0, ctx.lessonsDoneCount ?? 0);
+      return { pct: Math.min(100, Math.round((cur / target) * 100)), label: `${cur} / ${target} ур.` };
+    }
+    case 'face_score': {
+      const cur = ctx.latestFaceScore;
+      if (typeof cur !== 'number' || cur <= 0) return null;
+      return { pct: Math.min(100, Math.round((cur / target) * 100)), label: `${cur.toFixed(1)} / ${target.toFixed(1)}` };
+    }
+    default:
+      return null;
   }
 }
 
@@ -419,6 +500,16 @@ export function parseGoalsImport(rawInput: string): ParsedImportResult {
           scope: raw.scope === 'month' || raw.scope === 'year' || raw.scope === 'sprint' ? raw.scope : 'month',
           createdAt: typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : now,
           completedAt: done ? raw.completedAt ?? now : undefined,
+          autoMetric:
+            raw.autoMetric === 'weight' ||
+            raw.autoMetric === 'water_streak' ||
+            raw.autoMetric === 'clean_days_7' ||
+            raw.autoMetric === 'workouts_week' ||
+            raw.autoMetric === 'lessons_done' ||
+            raw.autoMetric === 'face_score'
+              ? raw.autoMetric
+              : undefined,
+          autoTarget: typeof raw.autoTarget === 'number' && Number.isFinite(raw.autoTarget) ? raw.autoTarget : undefined,
         });
       }
       if (!goals.length) return { goals: [], skippedLines, errors: ['В JSON не найдено подходящих целей.'] };

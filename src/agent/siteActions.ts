@@ -51,13 +51,15 @@ export interface AgentAction {
   protein?: number;
   fat?: number;
   carbs?: number;
+  sodiumMg?: number;
+  bloatRisk?: 'low' | 'medium' | 'high';
   grams?: number;
   tier?: FoodTier;
   noteOp?: 'create' | 'append' | 'search' | 'delete';
   noteTitle?: string;
   noteBody?: string;
   searchQuery?: string;
-  uiOp?: 'set_theme' | 'toggle_sfx' | 'toggle_dark' | 'open_face_scanner' | 'open_ar_trainer';
+  uiOp?: 'set_theme' | 'toggle_sfx' | 'toggle_dark' | 'open_face_scanner' | 'open_ar_trainer' | 'open_hyprgromia';
   themeId?: ThemeId;
   sfxEnabled?: boolean;
   darkMode?: boolean;
@@ -118,7 +120,11 @@ export function resolveActionCategory(raw: Partial<AgentAction>): AgentPermissio
       if (raw.noteOp === 'delete') return 'destructive';
       return 'write_notes';
     case 'ui_action':
-      if (raw.uiOp === 'open_face_scanner' || raw.uiOp === 'open_ar_trainer') return 'navigation';
+      if (
+        raw.uiOp === 'open_face_scanner' ||
+        raw.uiOp === 'open_ar_trainer' ||
+        raw.uiOp === 'open_hyprgromia'
+      ) return 'navigation';
       return 'change_settings';
     default:
       return 'read_data';
@@ -147,7 +153,8 @@ export function normalizeRawAction(raw: Record<string, unknown>, idx: number): A
       raw.uiOp === 'toggle_sfx' ||
       raw.uiOp === 'toggle_dark' ||
       raw.uiOp === 'open_face_scanner' ||
-      raw.uiOp === 'open_ar_trainer'
+      raw.uiOp === 'open_ar_trainer' ||
+      raw.uiOp === 'open_hyprgromia'
         ? raw.uiOp
         : 'set_theme',
   };
@@ -169,6 +176,8 @@ export function normalizeRawAction(raw: Record<string, unknown>, idx: number): A
     protein: typeof raw.protein === 'number' && Number.isFinite(raw.protein) ? Math.max(0, Math.round(raw.protein * 10) / 10) : undefined,
     fat: typeof raw.fat === 'number' && Number.isFinite(raw.fat) ? Math.max(0, Math.round(raw.fat * 10) / 10) : undefined,
     carbs: typeof raw.carbs === 'number' && Number.isFinite(raw.carbs) ? Math.max(0, Math.round(raw.carbs * 10) / 10) : undefined,
+    sodiumMg: typeof raw.sodiumMg === 'number' && Number.isFinite(raw.sodiumMg) ? Math.max(0, Math.round(raw.sodiumMg)) : undefined,
+    bloatRisk: raw.bloatRisk === 'low' || raw.bloatRisk === 'medium' || raw.bloatRisk === 'high' ? raw.bloatRisk : undefined,
     grams: typeof raw.grams === 'number' && Number.isFinite(raw.grams) ? Math.max(0, Math.round(raw.grams)) : undefined,
     tier: typeof raw.tier === 'string' && VALID_TIERS.has(raw.tier as FoodTier) ? (raw.tier as FoodTier) : 'B',
     noteOp: partial.noteOp,
@@ -220,7 +229,12 @@ export interface AgentSiteSnapshot {
     daysLogged7d: number;
     avgKcal7d: number;
     avgProtein7d: number;
+    avgSodiumMg7d: number;
     avgWaterMl7d: number;
+    avgSleepHours7d: number;
+    saltyNights7d: number;
+    fTierCount7d: number;
+    workouts7d: number;
     recentWeights: Array<{ date: string; weightKg: number }>;
   };
   morningStepsDone?: number;
@@ -292,22 +306,41 @@ export async function buildSiteContextSnapshot(input: {
         .slice(0, 7);
       let kcalSum = 0;
       let protSum = 0;
+      let sodiumSum = 0;
       let waterSum = 0;
+      let sleepSum = 0;
+      let sleepDays = 0;
+      let saltyNights7d = 0;
+      let fTierCount7d = 0;
+      let workouts7d = 0;
       let activeDays = 0;
       for (const [, log] of logEntries) {
         const m = sumDailyMacros(log);
         if (m.kcal > 0 || log.waterMl > 0) {
           kcalSum += m.kcal;
           protSum += m.protein;
+          sodiumSum += m.sodiumMg;
           waterSum += log.waterMl;
           activeDays += 1;
         }
+        if (log.sleepHours > 0) {
+          sleepSum += log.sleepHours;
+          sleepDays += 1;
+        }
+        if (log.saltyNight) saltyNights7d += 1;
+        if (log.workoutDone) workouts7d += 1;
+        fTierCount7d += m.fTierCount;
       }
       snap.trends = {
         daysLogged7d: activeDays,
         avgKcal7d: activeDays > 0 ? Math.round(kcalSum / activeDays) : 0,
         avgProtein7d: activeDays > 0 ? Math.round(protSum / activeDays) : 0,
+        avgSodiumMg7d: activeDays > 0 ? Math.round(sodiumSum / activeDays) : 0,
         avgWaterMl7d: activeDays > 0 ? Math.round(waterSum / activeDays) : 0,
+        avgSleepHours7d: sleepDays > 0 ? Math.round((sleepSum / sleepDays) * 10) / 10 : 0,
+        saltyNights7d,
+        fTierCount7d,
+        workouts7d,
         recentWeights: input.healthState.weightHistory.slice(0, 6).map((w) => ({
           date: w.date,
           weightKg: w.weightKg,
@@ -399,17 +432,36 @@ export async function executeAgentAction(
         handlers.navigate({ section: 'study', tab });
         return `Открыл «Учёба → ${tab}».`;
       }
-      handlers.navigate({ section: sec });
-      if (sec === 'health' && action.tab) {
+      if (sec === 'health') {
         const normalizedTab = action.tab === 'food-scan' ? 'scanner' : action.tab;
-        dispatchHealthTab(normalizedTab, action.foodName);
-        return `Открыл «Здоровье → ${normalizedTab}».`;
+        const validTab =
+          normalizedTab === 'food' ||
+          normalizedTab === 'scanner' ||
+          normalizedTab === 'body' ||
+          normalizedTab === 'face' ||
+          normalizedTab === 'training'
+            ? normalizedTab
+            : undefined;
+        handlers.navigate({ section: 'health', tab: validTab });
+        if (validTab === 'scanner' && action.foodName) {
+          dispatchHealthTab(validTab, action.foodName);
+        }
+        return validTab ? `Открыл «Здоровье → ${validTab}».` : 'Открыл «Здоровье».';
       }
-      if (sec === 'settings' && action.tab) {
+      if (sec === 'settings') {
         const normalized = action.tab === 'agents' ? 'ai' : action.tab;
-        dispatchSettingsTab(normalized);
-        return `Открыл «Настройки → ${normalized}».`;
+        const validTab =
+          normalized === 'theme' ||
+          normalized === 'audio' ||
+          normalized === 'animations' ||
+          normalized === 'ai' ||
+          normalized === 'backup'
+            ? normalized
+            : undefined;
+        handlers.navigate({ section: 'settings', tab: validTab });
+        return validTab ? `Открыл «Настройки → ${validTab}».` : 'Открыл «Настройки».';
       }
+      handlers.navigate({ section: sec });
       return `Перешёл в раздел «${sec}».`;
     }
 
@@ -457,6 +509,8 @@ export async function executeAgentAction(
         protein: action.protein ?? 0,
         fat: action.fat ?? 0,
         carbs: action.carbs ?? 0,
+        sodiumMg: action.sodiumMg,
+        bloatRisk: action.bloatRisk,
         grams: action.grams ?? 100,
         source: 'ai-scan' as const,
         timestamp: Date.now(),
@@ -535,10 +589,22 @@ export async function executeAgentAction(
         handlers.setDarkMode(action.darkMode);
         return action.darkMode ? 'Включил тёмный режим.' : 'Включил светлый режим.';
       }
-      if (action.uiOp === 'open_face_scanner' || action.uiOp === 'open_ar_trainer') {
-        handlers.navigate({ section: 'health' });
-        dispatchHealthTab('face');
-        return 'Открыл модуль «Лицо и AI-Аудит».';
+      if (
+        action.uiOp === 'open_face_scanner' ||
+        action.uiOp === 'open_ar_trainer' ||
+        action.uiOp === 'open_hyprgromia'
+      ) {
+        handlers.navigate({ section: 'health', tab: 'face' });
+        const mode =
+          action.uiOp === 'open_ar_trainer'
+            ? 'ar'
+            : action.uiOp === 'open_hyprgromia'
+              ? 'hyprgromia'
+              : 'scanner3d';
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('netguard:launch-face-mode', { detail: { mode } }));
+        }, 120);
+        return `Открыл «Лицо и AI-Аудит» → ${mode}.`;
       }
       return 'Настройка интерфейса обновлена.';
     }

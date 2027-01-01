@@ -2,15 +2,32 @@ import { useEffect, useState } from 'react';
 import type { NavSection } from '../components/Sidebar';
 import type { StudyCategoryId } from '../data/studyResources';
 
+export type HealthRouteTab = 'food' | 'scanner' | 'body' | 'face' | 'training';
+export type SettingsRouteTab = 'theme' | 'audio' | 'animations' | 'ai' | 'backup';
+
 export type PortalRoute =
-  | { section: Exclude<NavSection, 'study' | 'notes'> }
+  | { section: Exclude<NavSection, 'study' | 'notes' | 'health' | 'settings'> }
   | { section: 'notes'; noteId?: string }
+  | { section: 'health'; tab?: HealthRouteTab }
+  | { section: 'settings'; tab?: SettingsRouteTab }
   | { section: 'study'; tab: StudyCategoryId; lessonId?: string };
 
 const studyTabs: ReadonlySet<string> = new Set(['networks', 'cybersec', 'linux', 'code', 'devops', 'github']);
+const healthTabs: ReadonlySet<string> = new Set(['food', 'scanner', 'body', 'face', 'training']);
+const settingsTabs: ReadonlySet<string> = new Set(['theme', 'audio', 'animations', 'ai', 'backup']);
 
 function isStudyTab(value: string): value is StudyCategoryId {
   return studyTabs.has(value);
+}
+
+function normalizeHealthTab(raw: string): HealthRouteTab | undefined {
+  if (raw === 'food-scan') return 'scanner';
+  return healthTabs.has(raw) ? (raw as HealthRouteTab) : undefined;
+}
+
+function normalizeSettingsTab(raw: string): SettingsRouteTab | undefined {
+  if (raw === 'agents') return 'ai';
+  return settingsTabs.has(raw) ? (raw as SettingsRouteTab) : undefined;
 }
 
 export function readPortalRoute(pathname: string): PortalRoute {
@@ -22,6 +39,12 @@ export function readPortalRoute(pathname: string): PortalRoute {
   if (section === 'notes') {
     return { section, noteId: /^[a-z\d:_-]{1,150}$/i.test(tab) ? tab : undefined };
   }
+  if (section === 'health' && !lessonId) {
+    return { section: 'health', tab: normalizeHealthTab(tab) };
+  }
+  if (section === 'settings' && !lessonId) {
+    return { section: 'settings', tab: normalizeSettingsTab(tab) };
+  }
   if (
     !tab &&
     !lessonId &&
@@ -29,8 +52,6 @@ export function readPortalRoute(pathname: string): PortalRoute {
       section === 'practice' ||
       section === 'profile' ||
       section === 'goals' ||
-      section === 'settings' ||
-      section === 'health' ||
       section === 'setup' ||
       section === 'interview')
   ) {
@@ -42,6 +63,8 @@ export function readPortalRoute(pathname: string): PortalRoute {
 export function portalHref(route: PortalRoute): string {
   if (route.section === 'overview') return '/';
   if (route.section === 'notes') return route.noteId ? `/notes/${route.noteId}` : '/notes';
+  if (route.section === 'health') return route.tab ? `/health/${route.tab}` : '/health';
+  if (route.section === 'settings') return route.tab ? `/settings/${route.tab}` : '/settings';
   if (route.section !== 'study') return `/${route.section}`;
   const directory = `/study/${route.tab}`;
   return route.lessonId ? `${directory}/${route.lessonId}` : directory;

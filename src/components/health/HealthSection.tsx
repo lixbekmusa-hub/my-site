@@ -13,6 +13,9 @@ import {
   type HealthState,
 } from './healthStorage';
 import { WorkoutProtocols } from './WorkoutProtocols';
+import { computeEdemaContext48h } from '../../services/healthAnalytics';
+import { HealthTrendsPanel } from './HealthTrendsPanel';
+import { MealTemplatesBar } from './MealTemplatesBar';
 
 export type HealthTabId = 'food' | 'scanner' | 'body' | 'face' | 'training';
 
@@ -25,6 +28,8 @@ const TABS: Array<{ id: HealthTabId; label: string; icon: typeof Salad }> = [
 ];
 
 interface HealthSectionProps {
+  activeTab?: HealthTabId;
+  onChangeTab?: (tab: HealthTabId) => void;
   state: HealthState;
   onUpdateState: (updater: (prev: HealthState) => HealthState) => void;
   onLogHealthAction?: (label: string) => void;
@@ -32,12 +37,19 @@ interface HealthSectionProps {
 }
 
 export function HealthSection({
+  activeTab: controlledTab,
+  onChangeTab,
   state,
   onUpdateState,
   onLogHealthAction,
   onSaveHealthNote,
 }: HealthSectionProps) {
-  const [activeTab, setActiveTab] = useState<HealthTabId>('food');
+  const [localTab, setLocalTab] = useState<HealthTabId>('food');
+  const activeTab = controlledTab ?? localTab;
+  const setActiveTab = (tab: HealthTabId) => {
+    setLocalTab(tab);
+    onChangeTab?.(tab);
+  };
   const [scannerPrefill, setScannerPrefill] = useState<string | undefined>(undefined);
 
   useEffect(() => {
@@ -60,11 +72,13 @@ export function HealthSection({
     };
     window.addEventListener('netguard:navigate-health-tab', onNavTab);
     return () => window.removeEventListener('netguard:navigate-health-tab', onNavTab);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const today = getTodayLog(state, todayIsoDate());
   const macros = useMemo(() => sumDailyMacros(today), [today]);
   const waterStreak = useMemo(() => computeWaterStreak(state), [state]);
+  const edema48h = useMemo(() => computeEdemaContext48h(state), [state]);
   const latestAudit = state.audits[0];
   const morningDone = today.morningStepsDone.length;
 
@@ -78,7 +92,7 @@ export function HealthSection({
               <Dna size={15} aria-hidden="true" />
               <span>BioGuard · Кибер-Здоровье</span>
             </div>
-            <h1 className="font-display text-3xl sm:text-4xl font-extrabold text-warm-900 dark:text-white">
+            <h1 className="font-display text-2xl sm:text-4xl font-extrabold text-warm-900 dark:text-white break-words">
               Здоровье и эстетика
             </h1>
             <p className="text-sm text-warm-600 dark:text-amber-200/75 max-w-2xl">
@@ -86,7 +100,7 @@ export function HealthSection({
             </p>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-3 shrink-0 text-xs tabular-nums">
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2.5 sm:gap-3 w-full lg:w-auto shrink-0 text-xs tabular-nums">
             <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5">
               <div className="text-emerald-800 dark:text-emerald-200/80 inline-flex items-center gap-1">
                 <Droplets size={12} aria-hidden="true" /> Вода сегодня
@@ -149,44 +163,89 @@ export function HealthSection({
 
       {/* Active Station */}
       {activeTab === 'food' && (
-        <FoodTierList
-          state={state}
-          onUpdateState={onUpdateState}
-          onLogHealthAction={onLogHealthAction}
-          onOpenScanner={() => setActiveTab('scanner')}
-        />
+        <div className="space-y-5">
+          <MealTemplatesBar
+            state={state}
+            onUpdateState={onUpdateState}
+            onLogHealthAction={onLogHealthAction}
+          />
+          <FoodTierList
+            state={state}
+            onUpdateState={onUpdateState}
+            onLogHealthAction={onLogHealthAction}
+            onOpenScanner={() => setActiveTab('scanner')}
+          />
+        </div>
       )}
       {activeTab === 'scanner' && (
-        <FoodScanner
-          state={state}
-          onUpdateState={onUpdateState}
-          onLogHealthAction={onLogHealthAction}
-          onOpenDailyLog={() => setActiveTab('food')}
-          initialDescription={scannerPrefill}
-        />
+        <div className="space-y-5">
+          <MealTemplatesBar
+            state={state}
+            onUpdateState={onUpdateState}
+            onLogHealthAction={onLogHealthAction}
+          />
+          <FoodScanner
+            state={state}
+            onUpdateState={onUpdateState}
+            onLogHealthAction={onLogHealthAction}
+            onOpenDailyLog={() => setActiveTab('food')}
+            initialDescription={scannerPrefill}
+          />
+        </div>
       )}
       {activeTab === 'body' && (
-        <BodyMetrics
-          state={state}
-          onUpdateState={onUpdateState}
-          onSaveMeasurementNote={
-            onSaveHealthNote
-              ? (md) => onSaveHealthNote('health:measurements', `Замеры тела ${todayIsoDate()}`, md)
-              : undefined
-          }
-        />
+        <div className="space-y-5">
+          <HealthTrendsPanel state={state} />
+          <BodyMetrics
+            state={state}
+            onUpdateState={onUpdateState}
+            onSaveMeasurementNote={
+              onSaveHealthNote
+                ? (md) => onSaveHealthNote('health:measurements', `Замеры тела ${todayIsoDate()}`, md)
+                : undefined
+            }
+          />
+        </div>
       )}
       {activeTab === 'face' && (
-        <FaceAesthetics
-          state={state}
-          onUpdateState={onUpdateState}
-          onLogHealthAction={onLogHealthAction}
-          onSaveAuditNote={
-            onSaveHealthNote
-              ? (title, md) => onSaveHealthNote('health:audits', title, md)
-              : undefined
-          }
-        />
+        <div className="space-y-4">
+          <div
+            className={`rounded-2xl border p-4 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+              edema48h.riskLevel === 'high'
+                ? 'border-rose-500/40 bg-rose-500/10 text-rose-900 dark:text-rose-200'
+                : edema48h.riskLevel === 'medium'
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+                  : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
+            }`}
+          >
+            <div className="space-y-1">
+              <div className="font-bold">
+                Фон отёчности за 48 ч: {edema48h.riskLevel === 'high' ? 'Высокий риск' : edema48h.riskLevel === 'medium' ? 'Умеренный риск' : 'Чистый фон'} ({edema48h.score}/100)
+              </div>
+              <div className="opacity-85">{edema48h.summary}</div>
+            </div>
+            {edema48h.factors.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 shrink-0 font-mono text-[10px]">
+                {edema48h.factors.map((f) => (
+                  <span key={f} className="px-2 py-1 rounded-md border border-current/25 bg-white/30 dark:bg-black/20">
+                    {f}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+          <HealthTrendsPanel state={state} compact />
+          <FaceAesthetics
+            state={state}
+            onUpdateState={onUpdateState}
+            onLogHealthAction={onLogHealthAction}
+            onSaveAuditNote={
+              onSaveHealthNote
+                ? (title, md) => onSaveHealthNote('health:audits', title, md)
+                : undefined
+            }
+          />
+        </div>
       )}
       {activeTab === 'training' && (
         <WorkoutProtocols

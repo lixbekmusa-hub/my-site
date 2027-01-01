@@ -10,6 +10,7 @@ import {
 
 interface GoalsTableProps {
   goals: readonly GoalItem[];
+  smartBadges?: Record<string, { pct: number; label: string }>;
   sparkId: string | null;
   onToggleDone: (id: string) => void;
   onUpdate: (id: string, patch: Partial<GoalItem>) => void;
@@ -32,6 +33,7 @@ function priorityClass(priority: GoalPriority): string {
 
 export function GoalsTable({
   goals,
+  smartBadges,
   sparkId,
   onToggleDone,
   onUpdate,
@@ -156,6 +158,13 @@ export function GoalsTable({
                         {goal.description && (
                           <div className="mt-0.5 text-xs text-warm-600 dark:text-amber-200/65 leading-relaxed">
                             {goal.description}
+                          </div>
+                        )}
+                        {smartBadges?.[goal.id] && (
+                          <div className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                            <span>АВТО</span>
+                            <span>{smartBadges[goal.id].label}</span>
+                            <span>({smartBadges[goal.id].pct}%)</span>
                           </div>
                         )}
                       </button>
@@ -287,6 +296,13 @@ export function GoalsTable({
                       </div>
                       {goal.description && (
                         <p className="mt-1 text-xs text-warm-600 dark:text-amber-200/70">{goal.description}</p>
+                      )}
+                      {smartBadges?.[goal.id] && (
+                        <div className="mt-1.5 inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                          <span>АВТО</span>
+                          <span>{smartBadges[goal.id].label}</span>
+                          <span>({smartBadges[goal.id].pct}%)</span>
+                        </div>
                       )}
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-warm-600 dark:text-amber-200/70">
                         <span>{goal.category}</span>

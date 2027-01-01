@@ -12,6 +12,8 @@ import { BackupManager } from './BackupManager';
 type SettingsTabId = 'theme' | 'audio' | 'animations' | 'ai' | 'backup';
 
 interface SettingsSectionProps {
+  activeTab?: SettingsTabId;
+  onChangeTab?: (tab: SettingsTabId) => void;
   reducedMotion: boolean;
   onSyncMotionOff: (off: boolean) => void;
   totalLessonsCount: number;
@@ -32,6 +34,8 @@ const TABS: Array<{ id: SettingsTabId; label: string; icon: typeof Palette }> = 
 ];
 
 export function SettingsSection({
+  activeTab: controlledTab,
+  onChangeTab,
   reducedMotion,
   onSyncMotionOff,
   totalLessonsCount,
@@ -43,7 +47,13 @@ export function SettingsSection({
   onTriggerProactiveTip,
 }: SettingsSectionProps) {
   const { playSound } = useSettings();
-  const [activeTab, setActiveTab] = useState<SettingsTabId>('theme');
+  const [localTab, setLocalTab] = useState<SettingsTabId>('theme');
+  const activeTab = controlledTab ?? localTab;
+
+  const setActiveTab = (tab: SettingsTabId) => {
+    setLocalTab(tab);
+    onChangeTab?.(tab);
+  };
 
   useEffect(() => {
     const onNavTab = (event: Event) => {
@@ -62,6 +72,7 @@ export function SettingsSection({
     };
     window.addEventListener('netguard:navigate-settings-tab', onNavTab);
     return () => window.removeEventListener('netguard:navigate-settings-tab', onNavTab);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   return (

@@ -15,6 +15,7 @@ import type {
   DailyRankInfo,
   DailySummary,
 } from '../types/daily';
+import { safeSetLocalStorage } from './storageQuotaGuard';
 
 export const DAILY_LOG_PREFIX = 'netguard_daily_log_';
 export const DAILY_LOG_EVENT = 'netguard:daily-log';
@@ -100,11 +101,8 @@ export function logActivity(
   if (typeof window !== 'undefined') {
     const current = getActivitiesForDate(dateKey);
     const next = [event, ...current].slice(0, 250);
-    try {
-      window.localStorage.setItem(storageKeyFor(dateKey), JSON.stringify(next));
+    if (safeSetLocalStorage(storageKeyFor(dateKey), JSON.stringify(next))) {
       window.dispatchEvent(new CustomEvent(DAILY_LOG_EVENT, { detail: event }));
-    } catch {
-      // Ignore storage quota issues cleanly.
     }
   }
   return event;
@@ -134,42 +132,74 @@ export function computeDailyRank(input: {
   goalsCompletedToday: number;
   fTierCount: number;
   morningStepsDone: number;
+  eveningStepsDone?: number;
+  workoutDone?: boolean;
+  sleepHours?: number;
+  saltyNight?: boolean;
+  protein?: number;
+  targetProtein?: number;
   notesCount: number;
   practiceEventsToday: number;
   totalEvents: number;
 }): DailyRankInfo {
   const waterOk = input.waterMl >= input.waterTargetMl;
   const cleanNutrition = input.fTierCount === 0;
+  const proteinRatio =
+    input.targetProtein && input.targetProtein > 0
+      ? Math.min(1, (input.protein ?? 0) / input.targetProtein)
+      : 0;
+  const sleepPts =
+    (input.sleepHours ?? 0) >= 7.5
+      ? 10
+      : (input.sleepHours ?? 0) >= 6.5
+        ? 6
+        : (input.sleepHours ?? 0) > 0
+          ? 2
+          : 0;
 
   let score = 0;
-  score += Math.min(35, input.lessonsDoneToday * 12);
-  score += Math.min(20, Math.round((input.waterMl / Math.max(1, input.waterTargetMl)) * 20));
-  score += input.goalsCompletedToday > 0 ? 15 : 0;
-  score += Math.min(12, input.morningStepsDone * 3);
-  score += Math.min(10, input.notesCount * 5);
-  score += Math.min(8, input.practiceEventsToday * 4);
+  score += Math.min(24, input.lessonsDoneToday * 8);
+  score += Math.min(16, Math.round((input.waterMl / Math.max(1, input.waterTargetMl)) * 16));
+  score += input.goalsCompletedToday > 0 ? 12 : 0;
+  score += Math.min(8, input.morningStepsDone * 2);
+  score += Math.min(8, (input.eveningStepsDone ?? 0) * 2);
+  score += input.workoutDone ? 10 : 0;
+  score += sleepPts;
+  score += Math.round(proteinRatio * 8);
+  score += Math.min(6, input.notesCount * 3);
+  score += Math.min(6, input.practiceEventsToday * 3);
   if (input.fTierCount > 0) score = Math.max(0, score - input.fTierCount * 12);
+  if (input.saltyNight) score = Math.max(0, score - 8);
   score = Math.min(100, score);
 
   if (
-    input.lessonsDoneToday >= 3 &&
+    score >= 88 &&
     waterOk &&
-    input.goalsCompletedToday >= 1 &&
-    cleanNutrition
+    cleanNutrition &&
+    !input.saltyNight &&
+    (input.lessonsDoneToday >= 2 || input.goalsCompletedToday >= 1)
   ) {
     return {
       letter: 'S',
       title: 'S-Ранг · Легендарный день',
-      subtitle: 'Закрыты уроки, норма воды, цель дня и чистое питание.',
-      score: Math.max(92, score),
+      subtitle: 'Вода, чистое питание, сон, тренировка/протоколы и учёба закрыты в синергии.',
+      score: Math.max(90, score),
       accent: '#FEF08A',
     };
   }
   if (score >= 55 || (input.lessonsDoneToday >= 2 && waterOk)) {
+    const missing: string[] = [];
+    if (!waterOk) missing.push('воду');
+    if (!input.workoutDone) missing.push('тренировку');
+    if ((input.sleepHours ?? 0) < 7) missing.push('сон 7+ ч');
+    if (proteinRatio < 0.8) missing.push('белок');
+    if (input.saltyNight) missing.push('убрать соль на ночь');
     return {
       letter: 'A',
       title: 'A-Ранг · Продуктивный удар',
-      subtitle: 'Мощный темп дня. Добей воду, цель или ещё урок для S-Ранга.',
+      subtitle: missing.length
+        ? `Мощный темп. До S-ранга добей: ${missing.slice(0, 3).join(', ')}.`
+        : 'Отличный день — осталось совсем чуть-чуть до S-ранга.',
       score,
       accent: '#F59E0B',
     };
@@ -178,7 +208,7 @@ export function computeDailyRank(input: {
     return {
       letter: 'B',
       title: 'B-Ранг · Штатный режим',
-      subtitle: 'Начало положено. Закрой ещё пару ключевых чек-поинтов.',
+      subtitle: 'Начало положено. Закрой воду, протокол утра/вечера, сон или урок.',
       score,
       accent: '#34D399',
     };
@@ -186,7 +216,7 @@ export function computeDailyRank(input: {
   return {
     letter: 'C',
     title: 'C-Ранг · День простоя / Восстановление',
-    subtitle: 'Пока нет зафиксированных действий. Начни с +250 мл воды или 1 урока.',
+    subtitle: 'Пока нет зафиксированных действий. Начни с быстрого чек-ина дня.',
     score: 0,
     accent: '#A8A29E',
   };
@@ -268,6 +298,12 @@ export function getDailyMetrics(input: {
     goalsCompletedToday,
     fTierCount: macros.fTierCount,
     morningStepsDone: dayHealth.morningStepsDone.length,
+    eveningStepsDone: dayHealth.eveningStepsDone.length,
+    workoutDone: dayHealth.workoutDone,
+    sleepHours: dayHealth.sleepHours,
+    saltyNight: dayHealth.saltyNight,
+    protein: macros.protein,
+    targetProtein: targets.proteinG,
     notesCount: notesUpdatedToday.length,
     practiceEventsToday,
     totalEvents: events.length + (profileDay ? profileDay.lessons + profileDay.checks + profileDay.interviews + profileDay.notes : 0),

@@ -8,6 +8,7 @@ import { onRequestGet as handleHealthStatus } from '../functions/api/health/stat
 import { onRequestPost as handleFaceAudit } from '../functions/api/health/face-audit.ts';
 import { onRequestPost as handleFoodScan } from '../functions/api/health/food-scan.ts';
 import { onRequestPost as handleAgentChat } from '../functions/api/agent/chat.ts';
+import { onRequestPost as handleWeeklyReview } from '../functions/api/agent/weekly-review.ts';
 import {
   handleCloudTtsProbeRequest,
   onRequestGet as handleAgentTtsStatus,
@@ -15,6 +16,8 @@ import {
 } from '../functions/api/agent/tts.ts';
 import { onRequestGet as handleAiStatus } from '../functions/api/ai/status.ts';
 import { onRequestPost as handleAiPing } from '../functions/api/ai/ping.ts';
+import { onRequestGet as handleSyncStatus } from '../functions/api/sync/status.ts';
+import { checkOptionalAccessToken, checkRateLimit } from '../functions/api/_security.ts';
 
 interface AssetsBinding {
   fetch(request: Request): Promise<Response>;
@@ -22,6 +25,9 @@ interface AssetsBinding {
 
 export interface WorkerEnv {
   ASSETS: AssetsBinding;
+  DB?: unknown;
+  MEDIA?: unknown;
+  API_ACCESS_TOKEN?: string;
   GEMINI_API_KEY?: string;
   OPENAI_API_KEY?: string;
   DEEPSEEK_API_KEY?: string;
@@ -55,34 +61,9 @@ export default {
       return handleHealthStatus({ env });
     }
 
-    if (pathname === '/api/health/face-audit') {
-      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
-      return handleFaceAudit({ request, env });
-    }
-
-    if (pathname === '/api/health/food-scan') {
-      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
-      return handleFoodScan({ request, env });
-    }
-
-    if (pathname === '/api/agent/chat') {
-      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
-      return handleAgentChat({ request, env });
-    }
-
-    if (pathname === '/api/agent/tts/status') {
+    if (pathname === '/api/sync/status') {
       if (method !== 'GET') return jsonError('Method Not Allowed', 405, 'GET');
-      return handleAgentTtsStatus({ env });
-    }
-
-    if (pathname === '/api/agent/tts/probe') {
-      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
-      return handleCloudTtsProbeRequest(env);
-    }
-
-    if (pathname === '/api/agent/tts') {
-      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
-      return handleAgentTts({ request, env });
+      return handleSyncStatus({ env });
     }
 
     if (pathname === '/api/ai/status') {
@@ -90,8 +71,63 @@ export default {
       return handleAiStatus({ env });
     }
 
+    if (pathname === '/api/agent/tts/status') {
+      if (method !== 'GET') return jsonError('Method Not Allowed', 405, 'GET');
+      return handleAgentTtsStatus({ env });
+    }
+
+    // Optional access token + sliding-window rate limits for costly AI/TTS POST endpoints
+    if (pathname.startsWith('/api/') && method === 'POST') {
+      const auth = checkOptionalAccessToken(request, env);
+      if (!auth.ok) return auth.response;
+    }
+
+    if (pathname === '/api/health/face-audit') {
+      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
+      const rl = checkRateLimit(request, 'face-audit', 12, 60_000);
+      if (!rl.ok) return rl.response;
+      return handleFaceAudit({ request, env });
+    }
+
+    if (pathname === '/api/health/food-scan') {
+      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
+      const rl = checkRateLimit(request, 'food-scan', 25, 60_000);
+      if (!rl.ok) return rl.response;
+      return handleFoodScan({ request, env });
+    }
+
+    if (pathname === '/api/agent/chat') {
+      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
+      const rl = checkRateLimit(request, 'agent-chat', 40, 60_000);
+      if (!rl.ok) return rl.response;
+      return handleAgentChat({ request, env });
+    }
+
+    if (pathname === '/api/agent/weekly-review') {
+      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
+      const rl = checkRateLimit(request, 'weekly-review', 6, 60_000);
+      if (!rl.ok) return rl.response;
+      return handleWeeklyReview({ request, env });
+    }
+
+    if (pathname === '/api/agent/tts/probe') {
+      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
+      const rl = checkRateLimit(request, 'tts-probe', 10, 60_000);
+      if (!rl.ok) return rl.response;
+      return handleCloudTtsProbeRequest(env);
+    }
+
+    if (pathname === '/api/agent/tts') {
+      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
+      const rl = checkRateLimit(request, 'tts', 45, 60_000);
+      if (!rl.ok) return rl.response;
+      return handleAgentTts({ request, env });
+    }
+
     if (pathname === '/api/ai/ping') {
       if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
+      const rl = checkRateLimit(request, 'ai-ping', 15, 60_000);
+      if (!rl.ok) return rl.response;
       return handleAiPing({ request, env });
     }
 

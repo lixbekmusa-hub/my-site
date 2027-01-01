@@ -157,6 +157,23 @@ export function FaceAesthetics({
   const compareAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    const onLaunchMode = (event: Event) => {
+      const mode = (event as CustomEvent<{ mode?: string }>).detail?.mode;
+      if (mode === 'ar') {
+        setScannerMode('trainer');
+        setScannerOpen(true);
+      } else if (mode === 'scanner3d') {
+        setScannerMode('full3d');
+        setScannerOpen(true);
+      } else if (mode === 'hyprgromia') {
+        setHyprgromiaOpen(true);
+      }
+    };
+    window.addEventListener('netguard:launch-face-mode', onLaunchMode);
+    return () => window.removeEventListener('netguard:launch-face-mode', onLaunchMode);
+  }, []);
+
+  useEffect(() => {
     if (!analyzing) {
       setElapsedSec(0);
       return;

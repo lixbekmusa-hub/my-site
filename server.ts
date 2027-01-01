@@ -1,41 +1,25 @@
+/**
+ * Local Node.js / Express dev & preview server for NetGuard.
+ * Reuses the exact Cloudflare Worker handlers under `functions/api/*` via a thin
+ * Web Request/Response streaming adapter so dev and production never drift.
+ */
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type Request as ExpressReq, type Response as ExpressRes } from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI } from '@google/genai';
-import {
-  COMPARE_SCHEMA,
-  COMPARE_SYSTEM_INSTRUCTION,
-  DEEP_AUDIT_MODEL,
-  PHASE1_SCHEMA,
-  PHASE1_SYSTEM_INSTRUCTION,
-  PHASE2_SCHEMA,
-  PHASE2_SYSTEM_INSTRUCTION,
-  extractGeminiError,
-  repairAndParseJson,
-} from './functions/api/health/auditSchemas.ts';
-import {
-  FOOD_SCAN_MODEL,
-  FOOD_SCAN_SCHEMA,
-  FOOD_SCAN_SYSTEM_INSTRUCTION,
-  buildFoodScanPrompt,
-  sanitizeFoodContext,
-  type FoodScanRequestPayload,
-} from './functions/api/health/foodSchemas.ts';
-import {
-  AGENT_CHAT_SCHEMA,
-  AGENT_MODEL,
-  buildAgentContextPrompt,
-  buildAgentSystemInstruction,
-  extractPartialJsonStringField,
-  sanitizeLearnedRules,
-  sanitizePersona,
-  sanitizeTierAndThinking,
-  type AgentChatRequestPayload,
-} from './functions/api/agent/agentSchemas.ts';
-import crypto from 'node:crypto';
-import https from 'node:https';
+import { onRequestGet as handleFetchMeta } from './functions/api/fetch-meta.ts';
+import { onRequestGet as handleHealthStatus } from './functions/api/health/status.ts';
+import { onRequestPost as handleFaceAudit } from './functions/api/health/face-audit.ts';
+import { onRequestPost as handleFoodScan } from './functions/api/health/food-scan.ts';
+import { onRequestPost as handleAgentChat } from './functions/api/agent/chat.ts';
+import { onRequestPost as handleWeeklyReview } from './functions/api/agent/weekly-review.ts';
+import { onRequestGet as handleAiStatus } from './functions/api/ai/status.ts';
+import { onRequestPost as handleAiPing } from './functions/api/ai/ping.ts';
+import { onRequestGet as handleSyncStatus } from './functions/api/sync/status.ts';
+import { checkOptionalAccessToken, checkRateLimit } from './functions/api/_security.ts';
 import {
   EDGE_OUTPUT_FORMAT,
   handleCloudTtsProbeRequest,
@@ -257,902 +241,174 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const ALLOWED_MIME_TYPES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-]);
-
-const HEARTBEAT_MS = 4000;
-
-interface FaceAuditRequestBody {
-  phase?: unknown;
-  imageBase64?: unknown;
-  mimeType?: unknown;
-  profileImageBase64?: unknown;
-  profileMimeType?: unknown;
-  mode?: unknown;
-  beforeImageBase64?: unknown;
-  beforeMimeType?: unknown;
-  afterImageBase64?: unknown;
-  afterMimeType?: unknown;
-  beforeBiometrics3D?: unknown;
-  afterBiometrics3D?: unknown;
-  beforeDate?: unknown;
-  afterDate?: unknown;
-  daysBetween?: unknown;
-  goalContext?: unknown;
-  angle?: unknown;
-  strictness?: unknown;
-  saltyNight?: unknown;
-  preflight?: unknown;
-  biometrics3D?: unknown;
-  phase1Context?: unknown;
-}
-
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-}
-
-function formatSse(event: string, data: unknown): string {
-  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-}
-
-function buildPhasePrompt(body: FaceAuditRequestBody, phase: 1 | 2): string {
-  const angle = typeof body.angle === 'string' ? body.angle : 'front';
-  const angleLabel =
-    angle === 'left' ? 'профиль слева' : angle === 'right' ? 'профиль справа' : 'фас (анфас)';
-  const modeText =
-    body.strictness === 'balanced'
-      ? 'Режим: сбалансированный экспертный разбор.'
-      : 'Режим: строгий честный аудит без лести.';
-  const saltContext = body.saltyNight
-    ? 'Пользователь отметил солёный приём пищи на ночь — обязательно учти это в оценке отёчности.'
-    : 'Флаг «солёное на ночь» не отмечен.';
-
-  const bio3dText = body.biometrics3D && typeof body.biometrics3D === 'object'
-    ? `Точные 3D-измерения MediaPipe (478 точек): ${JSON.stringify(body.biometrics3D)}`
-    : '';
-
-  if (phase === 1) {
-    const preflightText = body.preflight && typeof body.preflight === 'object'
-      ? `Данные Фазы 0 (качество кадра и логи за 7 дней): ${JSON.stringify(body.preflight)}`
-      : '';
-    return [
-      `Ракурс: ${angleLabel}.`,
-      modeText,
-      saltContext,
-      bio3dText,
-      preflightText,
-      'Выполни Фазу 1: строгую биометрическую оценку по 6 шкалам, антропометрическим маркерам и deficiencyZones.',
-    ].filter(Boolean).join('\n');
-  }
-
-  const p1Text = body.phase1Context && typeof body.phase1Context === 'object'
-    ? `Готовые результаты Фазы 1: ${JSON.stringify(body.phase1Context)}`
-    : 'Результаты Фазы 1 не переданы — оцени проблемные зоны по фото.';
-  return [
-    `Ракурс: ${angleLabel}.`,
-    modeText,
-    saltContext,
-    bio3dText,
-    p1Text,
-    'Выполни Фазу 2: глубокий физиологический разбор по 4 системам, 4 протокола коррекции со сроками и groomingAdvice.',
-  ].filter(Boolean).join('\n');
-}
-
-function buildComparePrompt(body: FaceAuditRequestBody): string {
-  const angle = typeof body.angle === 'string' ? body.angle : 'front';
-  const angleLabel = angle === 'left' ? 'профиль слева' : angle === 'right' ? 'профиль справа' : 'фас (анфас)';
-  const beforeDate = typeof body.beforeDate === 'string' ? body.beforeDate : 'не указана';
-  const afterDate = typeof body.afterDate === 'string' ? body.afterDate : 'не указана';
-  const days = typeof body.daysBetween === 'number' && Number.isFinite(body.daysBetween) ? Math.max(0, Math.round(body.daysBetween)) : null;
-  const beforeBio = body.beforeBiometrics3D && typeof body.beforeBiometrics3D === 'object'
-    ? `3D-данные ДО: ${JSON.stringify(body.beforeBiometrics3D)}`
-    : '3D-данные ДО: отсутствуют.';
-  const afterBio = body.afterBiometrics3D && typeof body.afterBiometrics3D === 'object'
-    ? `3D-данные ПОСЛЕ: ${JSON.stringify(body.afterBiometrics3D)}`
-    : '3D-данные ПОСЛЕ: отсутствуют.';
-  const goal = typeof body.goalContext === 'string' && body.goalContext.trim()
-    ? `Контекст/цель: ${body.goalContext.trim()}`
-    : '';
-  const modeText = body.strictness === 'balanced'
-    ? 'Режим: сбалансированное экспертное сверение.'
-    : 'Режим: строгая честная верификация без лести.';
-
-  return [
-    `Задача: сравнить Первое фото (ДО: ${beforeDate}) и Второе фото (ПОСЛЕ: ${afterDate}).`,
-    days !== null ? `Интервал между снимками: ${days} дн.` : '',
-    `Ракурс: ${angleLabel}.`,
-    modeText,
-    goal,
-    beforeBio,
-    afterBio,
-    'Выполни честное экспертное сверение изменений и условий съёмки.',
-  ].filter(Boolean).join('\n');
-}
-
-async function handleAgentChat(req: Request, res: Response): Promise<void> {
-  const ai = getGeminiClient();
-  if (!ai) {
-    res.status(503).json({
-      error: 'API-ключ Gemini не настроен на сервере. Проверьте параметр GEMINI_API_KEY в Settings > Secrets.',
-    });
-    return;
-  }
-
-  const body = (req.body ?? {}) as AgentChatRequestPayload;
-  const message = typeof body.message === 'string' ? body.message.trim() : '';
-  if (!message) {
-    res.status(400).json({ error: 'Введите сообщение или продиктуйте команду.' });
-    return;
-  }
-
-  const persona = sanitizePersona(body.persona);
-  const { tier, thinkingLevel, maxOutputTokens } = sanitizeTierAndThinking(body.tier, body.thinkingLevel);
-  const learnedRules = sanitizeLearnedRules(body.learnedRules);
-  const systemInstruction = buildAgentSystemInstruction(persona, { tier, learnedRules });
-  const promptText = buildAgentContextPrompt(message, body.history, body.siteContext, tier);
-  const wantsSse = (req.headers.accept ?? '').includes('text/event-stream');
-
-  if (!wantsSse) {
-    const startedAt = Date.now();
-    try {
-      const interaction = await ai.interactions.create({
-        model: AGENT_MODEL,
-        system_instruction: systemInstruction,
-        input: promptText,
-        generation_config: {
-          thinking_level: thinkingLevel,
-          max_output_tokens: maxOutputTokens,
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: AGENT_CHAT_SCHEMA as unknown as Record<string, unknown>,
-        },
-        store: false,
-      });
-
-      const parsed = repairAndParseJson(interaction.output_text ?? '');
-      if (!parsed.ok) {
-        res.status(502).json({ error: `Ошибка структуры ответа ИИ: ${parsed.error}` });
-        return;
-      }
-
-      res.json({
-        data: parsed.value,
-        repaired: parsed.repaired,
-        model: AGENT_MODEL,
-        tier,
-        thinkingLevel,
-        durationMs: Date.now() - startedAt,
-      });
-    } catch (err: unknown) {
-      const info = extractGeminiError(err);
-      res.status(info.status).json({ error: info.message, code: info.code });
-    }
-    return;
-  }
-
-  res.status(200);
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store, no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders();
-
-  let closed = false;
-  const safeWrite = (chunk: string) => {
-    if (closed || res.writableEnded) return;
-    res.write(chunk);
+function getEnv() {
+  return {
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+    DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY,
+    GROQ_API_KEY: process.env.GROQ_API_KEY,
+    FISH_AUDIO_API_KEY: process.env.FISH_AUDIO_API_KEY,
+    ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
+    API_ACCESS_TOKEN: process.env.API_ACCESS_TOKEN,
   };
-
-  const startedAt = Date.now();
-  let accumulated = '';
-  let lastDeltaEmit = 0;
-  let lastSentReply = '';
-
-  safeWrite(formatSse('status', {
-    stage: 'thinking',
-    elapsedMs: 0,
-    model: AGENT_MODEL,
-    tier,
-    thinkingLevel,
-  }));
-
-  const heartbeat = setInterval(() => {
-    safeWrite(': keepalive\n\n');
-    safeWrite(formatSse('status', {
-      stage: accumulated.length > 0 ? 'responding' : 'thinking',
-      elapsedMs: Date.now() - startedAt,
-      bytes: accumulated.length,
-      model: AGENT_MODEL,
-      tier,
-      thinkingLevel,
-    }));
-  }, HEARTBEAT_MS);
-
-  const onClose = () => {
-    if (!res.writableEnded) {
-      closed = true;
-      clearInterval(heartbeat);
-    }
-  };
-  res.on('close', onClose);
-
-  try {
-    const aiStream = await ai.interactions.create({
-      model: AGENT_MODEL,
-      system_instruction: systemInstruction,
-      input: promptText,
-      generation_config: {
-        thinking_level: thinkingLevel,
-        max_output_tokens: maxOutputTokens,
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: AGENT_CHAT_SCHEMA as unknown as Record<string, unknown>,
-      },
-      stream: true,
-      store: false,
-    });
-
-    for await (const event of aiStream) {
-      if (closed) break;
-      if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-        accumulated += event.delta.text;
-        const now = Date.now();
-        if (now - lastDeltaEmit >= 160) {
-          lastDeltaEmit = now;
-          const replyPrefix = extractPartialJsonStringField(accumulated, 'reply');
-          if (replyPrefix && replyPrefix.length > lastSentReply.length) {
-            lastSentReply = replyPrefix;
-            safeWrite(formatSse('reply_delta', {
-              text: replyPrefix,
-              elapsedMs: now - startedAt,
-              tier,
-            }));
-          }
-          safeWrite(formatSse('delta', {
-            stage: 'responding',
-            elapsedMs: now - startedAt,
-            bytes: accumulated.length,
-            tier,
-            thinkingLevel,
-          }));
-        }
-      }
-    }
-
-    if (closed) return;
-    const parsed = repairAndParseJson(accumulated);
-    if (!parsed.ok) {
-      safeWrite(formatSse('error', {
-        status: 502,
-        code: 'JSON_PARSE_ERROR',
-        message: `Ошибка разбора ответа агента: ${parsed.error}`,
-        retryable: true,
-      }));
-      return;
-    }
-
-    safeWrite(formatSse('complete', {
-      data: parsed.value,
-      repaired: parsed.repaired,
-      model: AGENT_MODEL,
-      tier,
-      thinkingLevel,
-      durationMs: Date.now() - startedAt,
-    }));
-  } catch (err: unknown) {
-    const info = extractGeminiError(err);
-    safeWrite(formatSse('error', {
-      status: info.status,
-      code: info.code,
-      message: info.message,
-      retryable: info.retryable,
-    }));
-  } finally {
-    clearInterval(heartbeat);
-    res.off('close', onClose);
-    if (!closed && !res.writableEnded) {
-      res.end();
-    }
-  }
 }
 
-async function handleFoodScan(req: Request, res: Response): Promise<void> {
-  const ai = getGeminiClient();
-  if (!ai) {
-    res.status(503).json({
-      error: 'API-ключ Gemini не настроен на сервере. Проверьте параметр GEMINI_API_KEY в Settings > Secrets.',
-    });
-    return;
+function toWebRequest(req: ExpressReq): Request {
+  const protocol = req.headers['x-forwarded-proto'] ? String(req.headers['x-forwarded-proto']).split(',')[0] : req.protocol;
+  const host = req.headers.host || `localhost:${PORT}`;
+  const url = `${protocol}://${host}${req.originalUrl}`;
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (v === undefined) continue;
+    headers.set(k, Array.isArray(v) ? v.join(', ') : String(v));
   }
+  const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
+  const body = hasBody && req.body !== undefined ? JSON.stringify(req.body) : undefined;
+  return new Request(url, { method: req.method, headers, body });
+}
 
-  const body = (req.body ?? {}) as FoodScanRequestPayload;
-  const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
-  const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
-  const ctx = sanitizeFoodContext(body);
-  const hasImage = imageBase64.length > 0;
-
-  if (!hasImage && !ctx.description) {
-    res.status(400).json({ error: 'Приложите фото блюда или опишите его текстом.' });
-    return;
-  }
-  if (hasImage) {
-    if (!ALLOWED_MIME_TYPES.has(mimeType)) {
-      res.status(400).json({ error: 'Поддерживаются только изображения JPEG, PNG или WebP.' });
-      return;
-    }
-    if (imageBase64.length > 8_500_000) {
-      res.status(413).json({ error: 'Фото слишком большое (лимит ~6 МБ).' });
-      return;
-    }
-  }
-
-  const promptText = buildFoodScanPrompt({
-    hasImage,
-    description: ctx.description,
-    cuisine: ctx.cuisine,
-    plateSize: ctx.plateSize,
-    oilLevel: ctx.oilLevel,
+async function sendWebResponse(webRes: Response, res: ExpressRes): Promise<void> {
+  res.status(webRes.status);
+  webRes.headers.forEach((value, key) => {
+    if (key.toLowerCase() === 'transfer-encoding') return;
+    res.setHeader(key, value);
   });
 
-  const inputBlocks: Array<{ type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }> = [];
-  if (hasImage) {
-    inputBlocks.push({ type: 'image', mime_type: mimeType, data: imageBase64 });
+  if (!webRes.body) {
+    res.end();
+    return;
   }
-  inputBlocks.push({ type: 'text', text: promptText });
 
-  const thinkingLevel: 'minimal' | 'medium' = body.deepMode === true ? 'medium' : 'minimal';
-  const maxOutputTokens = 2200;
-  const wantsSse = (req.headers.accept ?? '').includes('text/event-stream');
-
-  if (!wantsSse) {
-    const startedAt = Date.now();
+  const contentType = webRes.headers.get('content-type') ?? '';
+  if (contentType.includes('text/event-stream')) {
+    res.flushHeaders?.();
+    const reader = webRes.body.getReader();
+    let closed = false;
+    const onClose = () => {
+      closed = true;
+      void reader.cancel().catch(() => {});
+    };
+    res.on('close', onClose);
     try {
-      const interaction = await ai.interactions.create({
-        model: FOOD_SCAN_MODEL,
-        system_instruction: FOOD_SCAN_SYSTEM_INSTRUCTION,
-        input: inputBlocks,
-        generation_config: {
-          thinking_level: thinkingLevel,
-          max_output_tokens: maxOutputTokens,
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: FOOD_SCAN_SCHEMA as unknown as Record<string, unknown>,
-        },
-        store: false,
-      });
-
-      const rawText = interaction.output_text ?? '';
-      const parsed = repairAndParseJson(rawText);
-      if (!parsed.ok) {
-        res.status(502).json({ error: `Ошибка структуры JSON: ${parsed.error}` });
-        return;
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && !res.writableEnded) {
+          res.write(Buffer.from(value));
+        }
       }
-
-      res.json({
-        data: parsed.value,
-        repaired: parsed.repaired,
-        model: FOOD_SCAN_MODEL,
-        durationMs: Date.now() - startedAt,
-        analyzedAt: new Date().toISOString(),
-      });
-    } catch (err: unknown) {
-      const info = extractGeminiError(err);
-      res.status(info.status).json({ error: info.message, code: info.code });
+    } finally {
+      res.off('close', onClose);
+      if (!res.writableEnded) res.end();
     }
     return;
   }
 
-  res.status(200);
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store, no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders();
-
-  let closed = false;
-  const safeWrite = (chunk: string) => {
-    if (closed || res.writableEnded) return;
-    res.write(chunk);
-  };
-
-  const startedAt = Date.now();
-  let accumulated = '';
-  let lastDeltaEmit = 0;
-
-  safeWrite(formatSse('status', {
-    stage: 'connecting',
-    elapsedMs: 0,
-    bytes: 0,
-    approxTokens: 0,
-    model: FOOD_SCAN_MODEL,
-  }));
-
-  const heartbeat = setInterval(() => {
-    safeWrite(': keepalive\n\n');
-    safeWrite(formatSse('status', {
-      stage: accumulated.length > 0 ? 'generating' : 'analyzing',
-      elapsedMs: Date.now() - startedAt,
-      bytes: accumulated.length,
-      approxTokens: Math.ceil(accumulated.length / 4),
-      model: FOOD_SCAN_MODEL,
-    }));
-  }, HEARTBEAT_MS);
-
-  const onClose = () => {
-    if (!res.writableEnded) {
-      closed = true;
-      clearInterval(heartbeat);
-    }
-  };
-  res.on('close', onClose);
-
-  try {
-    const aiStream = await ai.interactions.create({
-      model: FOOD_SCAN_MODEL,
-      system_instruction: FOOD_SCAN_SYSTEM_INSTRUCTION,
-      input: inputBlocks,
-      generation_config: {
-        thinking_level: thinkingLevel,
-        max_output_tokens: maxOutputTokens,
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: FOOD_SCAN_SCHEMA as unknown as Record<string, unknown>,
-      },
-      stream: true,
-      store: false,
-    });
-
-    for await (const event of aiStream) {
-      if (closed) break;
-      if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-        accumulated += event.delta.text;
-        const now = Date.now();
-        if (now - lastDeltaEmit >= 200) {
-          lastDeltaEmit = now;
-          safeWrite(formatSse('delta', {
-            stage: 'generating',
-            elapsedMs: now - startedAt,
-            bytes: accumulated.length,
-            approxTokens: Math.ceil(accumulated.length / 4),
-          }));
-        }
-      }
-    }
-
-    if (closed) return;
-    const parsed = repairAndParseJson(accumulated);
-    if (!parsed.ok) {
-      safeWrite(formatSse('error', {
-        status: 502,
-        code: 'JSON_PARSE_ERROR',
-        message: `Ошибка разбора ответа ИИ: ${parsed.error}`,
-        retryable: true,
-      }));
-      return;
-    }
-
-    safeWrite(formatSse('complete', {
-      data: parsed.value,
-      repaired: parsed.repaired,
-      model: FOOD_SCAN_MODEL,
-      durationMs: Date.now() - startedAt,
-      bytes: accumulated.length,
-      approxTokens: Math.ceil(accumulated.length / 4),
-      analyzedAt: new Date().toISOString(),
-    }));
-  } catch (err: unknown) {
-    const info = extractGeminiError(err);
-    safeWrite(formatSse('error', {
-      status: info.status,
-      code: info.code,
-      message: info.message,
-      retryable: info.retryable,
-    }));
-  } finally {
-    clearInterval(heartbeat);
-    res.off('close', onClose);
-    if (!closed && !res.writableEnded) {
-      res.end();
-    }
-  }
+  const buf = Buffer.from(await webRes.arrayBuffer());
+  res.send(buf);
 }
 
-async function handleFaceAudit(req: Request, res: Response): Promise<void> {
-  const ai = getGeminiClient();
-  if (!ai) {
-    res.status(503).json({
-      error: 'API-ключ Gemini не настроен на сервере. Проверьте параметр GEMINI_API_KEY в Settings > Secrets.',
-    });
-    return;
-  }
-
-  const body = (req.body ?? {}) as FaceAuditRequestBody;
-  const isCompare = body.mode === 'compare';
-  const phase: 1 | 2 = body.phase === 2 ? 2 : 1;
-
-  let systemInstruction: string;
-  let schema: Record<string, unknown>;
-  let maxOutputTokens: number;
-  let thinkingLevel: 'low' | 'medium';
-  let inputBlocks: Array<{ type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }>;
-
-  if (isCompare) {
-    const beforeB64 = typeof body.beforeImageBase64 === 'string' ? body.beforeImageBase64.trim() : '';
-    const beforeMime = typeof body.beforeMimeType === 'string' ? body.beforeMimeType.trim().toLowerCase() : '';
-    const afterB64 = typeof body.afterImageBase64 === 'string' ? body.afterImageBase64.trim() : '';
-    const afterMime = typeof body.afterMimeType === 'string' ? body.afterMimeType.trim().toLowerCase() : '';
-
-    if (!beforeB64 || !afterB64) {
-      res.status(400).json({ error: 'Для сверения нужны оба снимка (ДО и ПОСЛЕ).' });
-      return;
-    }
-    if (!ALLOWED_MIME_TYPES.has(beforeMime) || !ALLOWED_MIME_TYPES.has(afterMime)) {
-      res.status(400).json({ error: 'Поддерживаются только изображения JPEG, PNG или WebP.' });
-      return;
-    }
-    if (beforeB64.length > 8_500_000 || afterB64.length > 8_500_000) {
-      res.status(413).json({ error: 'Один из снимков слишком большой (лимит ~6 МБ).' });
-      return;
-    }
-
-    systemInstruction = COMPARE_SYSTEM_INSTRUCTION;
-    schema = COMPARE_SCHEMA as unknown as Record<string, unknown>;
-    maxOutputTokens = 2800;
-    const hasBothBio = Boolean(
-      body.beforeBiometrics3D && typeof body.beforeBiometrics3D === 'object' &&
-      body.afterBiometrics3D && typeof body.afterBiometrics3D === 'object',
-    );
-    thinkingLevel = hasBothBio ? 'low' : 'medium';
-    inputBlocks = [
-      { type: 'image', mime_type: beforeMime, data: beforeB64 },
-      { type: 'image', mime_type: afterMime, data: afterB64 },
-      { type: 'text', text: buildComparePrompt(body) },
-    ];
-  } else {
-    const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
-    const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
-
-    if (!imageBase64) {
-      res.status(400).json({ error: 'Фото не передано. Выберите снимок из еженедельного чек-ина.' });
-      return;
-    }
-    if (!ALLOWED_MIME_TYPES.has(mimeType)) {
-      res.status(400).json({ error: 'Поддерживаются только изображения JPEG, PNG или WebP.' });
-      return;
-    }
-    if (imageBase64.length > 8_500_000) {
-      res.status(413).json({ error: 'Фото слишком большое (лимит ~6 МБ). Загрузите более компактный снимок.' });
-      return;
-    }
-
-    systemInstruction = phase === 1 ? PHASE1_SYSTEM_INSTRUCTION : PHASE2_SYSTEM_INSTRUCTION;
-    schema = (phase === 1 ? PHASE1_SCHEMA : PHASE2_SCHEMA) as unknown as Record<string, unknown>;
-    maxOutputTokens = phase === 1 ? 2500 : 3000;
-    const profileBase64 = typeof body.profileImageBase64 === 'string' ? body.profileImageBase64.trim() : '';
-    const profileMime = typeof body.profileMimeType === 'string' ? body.profileMimeType.trim().toLowerCase() : 'image/jpeg';
-    const hasBio3D = Boolean(body.biometrics3D && typeof body.biometrics3D === 'object');
-    thinkingLevel = phase === 1 && hasBio3D ? 'low' : 'medium';
-
-    inputBlocks = [{ type: 'image', mime_type: mimeType, data: imageBase64 }];
-    if (profileBase64 && ALLOWED_MIME_TYPES.has(profileMime) && profileBase64.length <= 4_500_000) {
-      inputBlocks.push({ type: 'image', mime_type: profileMime, data: profileBase64 });
-    }
-    inputBlocks.push({ type: 'text', text: buildPhasePrompt(body, phase) });
-  }
-
-  res.status(200);
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store, no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders();
-
-  let closed = false;
-  const safeWrite = (chunk: string) => {
-    if (closed || res.writableEnded) return;
-    res.write(chunk);
-  };
-
-  const startedAt = Date.now();
-  let accumulated = '';
-  let thoughtTicks = 0;
-  let lastDeltaEmit = 0;
-
-  safeWrite(formatSse('status', {
-    phase,
-    stage: 'connecting',
-    elapsedMs: 0,
-    bytes: 0,
-    approxTokens: 0,
-    model: DEEP_AUDIT_MODEL,
-  }));
-
-  const heartbeat = setInterval(() => {
-    safeWrite(': keepalive\n\n');
-    safeWrite(formatSse('status', {
-      phase,
-      stage: accumulated.length > 0 ? 'generating' : 'thinking',
-      elapsedMs: Date.now() - startedAt,
-      bytes: accumulated.length,
-      approxTokens: Math.ceil(accumulated.length / 4),
-      thoughtTicks,
-      model: DEEP_AUDIT_MODEL,
-    }));
-  }, HEARTBEAT_MS);
-
-  const onClose = () => {
-    if (!res.writableEnded) {
-      closed = true;
-      clearInterval(heartbeat);
-    }
-  };
-  res.on('close', onClose);
-
-  try {
-    const aiStream = await ai.interactions.create({
-      model: DEEP_AUDIT_MODEL,
-      system_instruction: systemInstruction,
-      input: inputBlocks,
-      generation_config: {
-        thinking_level: thinkingLevel,
-        max_output_tokens: maxOutputTokens,
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema,
-      },
-      stream: true,
-      store: false,
-    });
-
-    for await (const event of aiStream) {
-      if (closed) break;
-      if (event.event_type === 'step.delta') {
-        if (event.delta.type === 'text' && event.delta.text) {
-          accumulated += event.delta.text;
-          const now = Date.now();
-          if (now - lastDeltaEmit >= 250) {
-            lastDeltaEmit = now;
-            safeWrite(formatSse('delta', {
-              phase,
-              stage: 'generating',
-              elapsedMs: now - startedAt,
-              bytes: accumulated.length,
-              approxTokens: Math.ceil(accumulated.length / 4),
-            }));
-          }
-        } else if (event.delta.type === 'thought_summary') {
-          thoughtTicks += 1;
-        }
-      }
-    }
-
-    if (closed) return;
-    const parsed = repairAndParseJson(accumulated);
-    if (!parsed.ok) {
-      safeWrite(formatSse('error', {
-        phase,
-        status: 502,
-        code: 'JSON_PARSE_ERROR',
-        message: `Ошибка структуры JSON в Фазе ${phase}: ${parsed.error}`,
-        retryable: true,
-      }));
-      return;
-    }
-
-    safeWrite(formatSse('complete', {
-      phase,
-      data: parsed.value,
-      repaired: parsed.repaired,
-      model: DEEP_AUDIT_MODEL,
-      durationMs: Date.now() - startedAt,
-      bytes: accumulated.length,
-      approxTokens: Math.ceil(accumulated.length / 4),
-      analyzedAt: new Date().toISOString(),
-    }));
-  } catch (err: unknown) {
-    const info = extractGeminiError(err);
-    safeWrite(formatSse('error', {
-      phase,
-      status: info.status,
-      code: info.code,
-      message: info.message,
-      retryable: info.retryable,
-    }));
-  } finally {
-    clearInterval(heartbeat);
-    res.off('close', onClose);
-    if (!res.writableEnded) res.end();
-  }
+function guardPost(req: ExpressReq, bucket: string, maxRequests: number): Response | null {
+  const webReq = toWebRequest(req);
+  const auth = checkOptionalAccessToken(webReq, getEnv());
+  if (!auth.ok) return auth.response;
+  const rl = checkRateLimit(webReq, bucket, maxRequests, 60_000);
+  if (!rl.ok) return rl.response;
+  return null;
 }
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  // Match multi-angle base64 payload limit from functions/api/health/face-audit.ts (12MB b64 + JSON overhead)
+  app.use(express.json({ limit: '16mb' }));
+
+  app.get('/api/fetch-meta', (req, res) => {
+    void handleFetchMeta({ request: toWebRequest(req) }).then((out) => sendWebResponse(out, res));
+  });
 
   app.get('/api/health/status', (_req, res) => {
-    res.json({
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-      model: 'gemini-helium',
-    });
+    void handleHealthStatus({ env: getEnv() }).then((out) => sendWebResponse(out, res));
+  });
+
+  app.get('/api/sync/status', (_req, res) => {
+    void handleSyncStatus({ env: getEnv() }).then((out) => sendWebResponse(out, res));
   });
 
   app.get('/api/ai/status', (_req, res) => {
-    res.json({
-      providers: {
-        gemini: { configured: Boolean(process.env.GEMINI_API_KEY?.trim()), model: 'gemini-helium', envVar: 'GEMINI_API_KEY' },
-        openai: { configured: Boolean(process.env.OPENAI_API_KEY?.trim()), model: 'gpt-4o-mini', envVar: 'OPENAI_API_KEY' },
-        deepseek: { configured: Boolean(process.env.DEEPSEEK_API_KEY?.trim()), model: 'deepseek-flash', envVar: 'DEEPSEEK_API_KEY' },
-        groq: { configured: Boolean(process.env.GROQ_API_KEY?.trim()), model: 'openai/gpt-oss-20b', envVar: 'GROQ_API_KEY' },
-      },
-    });
+    void handleAiStatus({ env: getEnv() }).then((out) => sendWebResponse(out, res));
   });
 
-  app.post('/api/ai/ping', async (req, res) => {
-    const provider = (req.body as { provider?: unknown } | undefined)?.provider;
-    if (provider !== 'gemini' && provider !== 'openai' && provider !== 'deepseek' && provider !== 'groq') {
-      res.status(400).json({ ok: false, error: 'Неизвестный провайдер ИИ.' });
+  app.post('/api/ai/ping', (req, res) => {
+    const blocked = guardPost(req, 'ai-ping', 15);
+    if (blocked) {
+      void sendWebResponse(blocked, res);
       return;
     }
-
-    const startedAt = Date.now();
-    try {
-      if (provider === 'gemini') {
-        const ai = getGeminiClient();
-        if (!ai) {
-          res.json({ ok: false, provider, configured: false, latencyMs: null, error: 'Переменная GEMINI_API_KEY не задана на сервере.' });
-          return;
-        }
-        const interaction = await ai.interactions.create({
-          model: 'gemini-3.5-flash-lite',
-          input: [{ type: 'text', text: 'Reply with exactly: OK' }],
-          generation_config: { thinking_level: 'minimal' },
-          store: false,
-        });
-        const latencyMs = Date.now() - startedAt;
-        const ok = Boolean(interaction.output_text?.trim());
-        res.json({ ok, provider, configured: true, latencyMs, model: 'gemini-3.5-flash-lite' });
-        return;
-      }
-
-      const configMap = {
-        openai: {
-          key: process.env.OPENAI_API_KEY?.trim(),
-          envVar: 'OPENAI_API_KEY',
-          url: 'https://api.openai.com/v1/models',
-          model: 'gpt-4o-mini',
-        },
-        deepseek: {
-          key: process.env.DEEPSEEK_API_KEY?.trim(),
-          envVar: 'DEEPSEEK_API_KEY',
-          url: 'https://api.deepseek.com/v1/models',
-          model: 'deepseek-flash',
-        },
-        groq: {
-          key: process.env.GROQ_API_KEY?.trim(),
-          envVar: 'GROQ_API_KEY',
-          url: 'https://api.groq.com/openai/v1/models',
-          model: 'openai/gpt-oss-20b',
-        },
-      } as const;
-
-      const cfg = configMap[provider];
-      if (!cfg.key) {
-        res.json({ ok: false, provider, configured: false, latencyMs: null, error: `Переменная ${cfg.envVar} не задана на сервере.` });
-        return;
-      }
-
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8000);
-      try {
-        const upstream = await fetch(cfg.url, {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${cfg.key}` },
-          signal: controller.signal,
-        });
-        const latencyMs = Date.now() - startedAt;
-        if (!upstream.ok) {
-          res.json({
-            ok: false,
-            provider,
-            configured: true,
-            latencyMs,
-            model: cfg.model,
-            error: upstream.status === 401 ? 'Ошибка авторизации (401). Проверьте ключ на сервере.' : `HTTP ${upstream.status}`,
-          });
-          return;
-        }
-        res.json({ ok: true, provider, configured: true, latencyMs, model: cfg.model });
-      } finally {
-        clearTimeout(timeout);
-      }
-    } catch (err: unknown) {
-      const latencyMs = Date.now() - startedAt;
-      const msg = err instanceof Error ? err.message : 'Ошибка соединения';
-      res.json({ ok: false, provider, configured: true, latencyMs, error: msg });
-    }
+    void handleAiPing({ request: toWebRequest(req), env: getEnv() }).then((out) => sendWebResponse(out, res));
   });
 
   app.post('/api/health/face-audit', (req, res) => {
-    void handleFaceAudit(req, res);
+    const blocked = guardPost(req, 'face-audit', 12);
+    if (blocked) {
+      void sendWebResponse(blocked, res);
+      return;
+    }
+    void handleFaceAudit({ request: toWebRequest(req), env: getEnv() }).then((out) => sendWebResponse(out, res));
   });
 
   app.post('/api/health/food-scan', (req, res) => {
-    void handleFoodScan(req, res);
+    const blocked = guardPost(req, 'food-scan', 25);
+    if (blocked) {
+      void sendWebResponse(blocked, res);
+      return;
+    }
+    void handleFoodScan({ request: toWebRequest(req), env: getEnv() }).then((out) => sendWebResponse(out, res));
   });
 
   app.post('/api/agent/chat', (req, res) => {
-    void handleAgentChat(req, res);
+    const blocked = guardPost(req, 'agent-chat', 40);
+    if (blocked) {
+      void sendWebResponse(blocked, res);
+      return;
+    }
+    void handleAgentChat({ request: toWebRequest(req), env: getEnv() }).then((out) => sendWebResponse(out, res));
+  });
+
+  app.post('/api/agent/weekly-review', (req, res) => {
+    const blocked = guardPost(req, 'weekly-review', 6);
+    if (blocked) {
+      void sendWebResponse(blocked, res);
+      return;
+    }
+    void handleWeeklyReview({ request: toWebRequest(req), env: getEnv() }).then((out) => sendWebResponse(out, res));
   });
 
   app.get('/api/agent/tts/status', async (_req, res) => {
-    const out = await handleCloudTtsStatusRequest({
-      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
-      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
-      FISH_AUDIO_API_KEY: process.env.FISH_AUDIO_API_KEY,
-      ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
-    });
-    res.status(out.status);
-    res.setHeader('content-type', out.headers.get('content-type') || 'application/json; charset=utf-8');
-    res.setHeader('cache-control', 'no-store');
-    res.send(await out.text());
+    const out = await handleCloudTtsStatusRequest(getEnv());
+    await sendWebResponse(out, res);
   });
 
-  app.post('/api/agent/tts/probe', async (_req, res) => {
-    const out = await handleCloudTtsProbeRequest({
-      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
-      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
-      FISH_AUDIO_API_KEY: process.env.FISH_AUDIO_API_KEY,
-      ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
-    });
-    res.status(out.status);
-    res.setHeader('content-type', out.headers.get('content-type') || 'application/json; charset=utf-8');
-    res.setHeader('cache-control', 'no-store');
-    res.send(await out.text());
+  app.post('/api/agent/tts/probe', async (req, res) => {
+    const blocked = guardPost(req, 'tts-probe', 10);
+    if (blocked) {
+      await sendWebResponse(blocked, res);
+      return;
+    }
+    const out = await handleCloudTtsProbeRequest(getEnv());
+    await sendWebResponse(out, res);
   });
 
   app.post('/api/agent/tts', async (req, res) => {
+    const blocked = guardPost(req, 'tts', 45);
+    if (blocked) {
+      await sendWebResponse(blocked, res);
+      return;
+    }
     const out = await handleCloudTtsSynthesize(req.body, {
-      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
-      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
-      FISH_AUDIO_API_KEY: process.env.FISH_AUDIO_API_KEY,
-      ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
+      ...getEnv(),
       edgeSynthesizeNode,
     });
-    res.status(out.status);
-    res.setHeader('content-type', out.headers.get('content-type') || 'application/json; charset=utf-8');
-    res.setHeader('cache-control', 'no-store');
-    for (const h of [
-      'x-tts-provider',
-      'x-tts-voice',
-      'x-tts-bitrate',
-      'x-tts-latency',
-      'x-tts-ttfb',
-      'x-tts-model',
-      'x-tts-mime',
-      'x-tts-attempts',
-    ]) {
-      const val = out.headers.get(h);
-      if (val) res.setHeader(h, val);
-    }
-    res.send(Buffer.from(await out.arrayBuffer()));
+    await sendWebResponse(out, res);
   });
 
   if (!IS_PROD) {

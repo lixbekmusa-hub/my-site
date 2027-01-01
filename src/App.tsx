@@ -2,7 +2,9 @@ import { usePortalRoute, type PortalRoute } from './navigation/portalRoute';
 import { PortalMotion, usePortalMotion } from './components/PortalMotion';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import { AlertTriangle, X } from 'lucide-react';
 import { CodeDrawer } from './components/CodeDrawer';
+import { MobileBottomNav } from './components/MobileBottomNav';
 import { Sidebar, type NavSection } from './components/Sidebar';
 import { InterviewSection } from './components/InterviewSection';
 import { OverviewSection } from './components/OverviewSection';
@@ -42,6 +44,7 @@ import { SettingsSection } from './components/settings/SettingsSection';
 import { useSettings } from './context/SettingsContext';
 import { todayIsoDate } from './components/profile/profileStorage';
 import { logActivity } from './services/dailyTrackerService';
+import { STORAGE_QUOTA_EVENT, safeSetLocalStorage } from './services/storageQuotaGuard';
 import {
   getProactiveRangeMs,
   isWithinQuietHours,
@@ -52,7 +55,6 @@ import {
 } from './agent/agentConfig';
 import { buildLocalProactiveTip, type ProactiveTip } from './agent/agentService';
 import {
-  dispatchSettingsTab,
   executeAgentAction,
   type AgentActionHandlers,
 } from './agent/siteActions';
@@ -129,6 +131,7 @@ export default function App() {
   healthStateRef.current = healthState;
   const [zipBusy, setZipBusy] = useState(false);
   const [focusNotesSearch, setFocusNotesSearch] = useState(false);
+  const [quotaWarning, setQuotaWarning] = useState<string | null>(null);
 
   // AI Companion state
   const [agentConfig, setAgentConfig] = useState<AgentConfig>(loadAgentConfig);
@@ -151,6 +154,15 @@ export default function App() {
     void ensureHealthFolders().catch(() => {
       // IndexedDB may be unavailable in restricted contexts.
     });
+    const onQuota = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string }>).detail;
+      setQuotaWarning(
+        detail?.message ||
+          'Память браузера (localStorage) почти заполнена. Заархивируйте старые дни или скачайте ZIP-бэкап в Настройках.',
+      );
+    };
+    window.addEventListener(STORAGE_QUOTA_EVENT, onQuota);
+    return () => window.removeEventListener(STORAGE_QUOTA_EVENT, onQuota);
   }, []);
 
   const triggerProactiveTip = useCallback(() => {
@@ -326,11 +338,7 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore storage quota errors
-    }
+    safeSetLocalStorage(STORAGE_KEY, JSON.stringify(state));
   }, [state]);
 
   const goTo = (destination: PortalRoute) => {
@@ -407,8 +415,7 @@ export default function App() {
 
   const handleOpenAgentSettings = useCallback(() => {
     setAgentOpen(false);
-    navigate({ section: 'settings' });
-    dispatchSettingsTab('agents');
+    navigate({ section: 'settings', tab: 'ai' });
   }, [navigate]);
 
   const handleExecuteProactiveTip = useCallback(async (tip: ProactiveTip) => {
@@ -567,7 +574,35 @@ export default function App() {
         </button>
       )}
       <div key={section} className="ng-section-slash" aria-hidden="true" />
-      <main id="netguard-main" tabIndex={-1} ref={motion.mainRef} className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 pt-8 sm:pt-10 pb-14">
+      <main id="netguard-main" tabIndex={-1} ref={motion.mainRef} className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 pt-4 sm:pt-8 lg:pt-10 pb-24 lg:pb-14">
+        {quotaWarning && (
+          <div
+            role="alert"
+            className="mb-5 flex items-start justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-500/12 px-4 py-3 text-xs text-rose-900 dark:text-rose-100"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle size={16} className="text-rose-500 dark:text-rose-300 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-1">
+                <p className="font-semibold">{quotaWarning}</p>
+                <button
+                  type="button"
+                  onClick={() => goTo({ section: 'settings', tab: 'backup' })}
+                  className="underline font-semibold hover:opacity-80 cursor-pointer"
+                >
+                  Открыть «Данные &amp; Бэкап»
+                </button>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setQuotaWarning(null)}
+              aria-label="Скрыть предупреждение"
+              className="p-1 rounded-lg hover:bg-rose-500/20 cursor-pointer shrink-0"
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+        )}
         {section === 'overview' && (
           <OverviewSection
             onNavigate={handleNavigate}
@@ -593,6 +628,8 @@ export default function App() {
           <DailyMonitoringSection
             profile={profile}
             healthState={healthState}
+            onUpdateHealthState={handleUpdateHealthState}
+            onSaveHealthNote={handleSaveHealthNote}
             onAddWater={handleQuickAddWater}
             onRecordWeight={handleQuickRecordWeight}
             onSaveQuickNote={handleQuickSaveNote}
@@ -658,6 +695,8 @@ export default function App() {
 
         {section === 'goals' && (
           <GoalsSection
+            healthState={healthState}
+            studyDoneCount={doneLessonsCount}
             onGoalCompleted={(title) => {
               playSound('success');
               logActivity('goals', `Выполнена цель: ${title}`, 'График и Цели', 75);
@@ -668,6 +707,8 @@ export default function App() {
 
         {section === 'settings' && (
           <SettingsSection
+            activeTab={route.section === 'settings' ? route.tab : undefined}
+            onChangeTab={(tab) => navigate({ section: 'settings', tab })}
             reducedMotion={motion.reduced}
             onSyncMotionOff={motion.setOff}
             totalLessonsCount={totalLessonsCount}
@@ -686,6 +727,8 @@ export default function App() {
 
         {section === 'health' && (
           <HealthSection
+            activeTab={route.section === 'health' ? route.tab : undefined}
+            onChangeTab={(tab) => navigate({ section: 'health', tab })}
             state={healthState}
             onUpdateState={handleUpdateHealthState}
             onLogHealthAction={(label) => {
@@ -800,6 +843,22 @@ export default function App() {
         onClose={() => setCodeDrawerOpen(false)}
         onDownloadZip={handleDownloadZip}
         zipBusy={zipBusy}
+      />
+      <MobileBottomNav
+        route={route}
+        onNavigate={(next) => {
+          playSound('click');
+          goTo(next);
+        }}
+        onAddWater={() => {
+          playSound('click');
+          handleQuickAddWater(250);
+        }}
+        onOpenAgent={() => {
+          unlockAudioAndSpeech();
+          setProactiveTip(null);
+          setAgentOpen(true);
+        }}
       />
     </div>
     </PortalMotion.Provider>

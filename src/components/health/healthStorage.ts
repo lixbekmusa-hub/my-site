@@ -1,5 +1,6 @@
 import type { FoodTier } from '../../data/foodCatalog';
 import { todayIsoDate } from '../profile/profileStorage';
+import { safeSetLocalStorage } from '../../services/storageQuotaGuard';
 
 export const HEALTH_STORAGE_KEY = 'netguard_health_v1';
 
@@ -257,6 +258,18 @@ export interface FaceCompareRecord {
   nextSteps: string[];
 }
 
+export interface MealTemplateItem {
+  id: string;
+  name: string;
+  kcal: number;
+  protein: number;
+  fat: number;
+  carbs: number;
+  sodiumMg?: number;
+  grams?: number;
+  tier: FoodTier;
+}
+
 export interface HealthState {
   version: 1;
   passport: BodyPassport;
@@ -267,6 +280,7 @@ export interface HealthState {
   audits: FaceAuditRecord[];
   comparisons?: FaceCompareRecord[];
   foodScanHistory?: import('../../services/foodScanService').FoodScanHistoryItem[];
+  mealTemplates?: MealTemplateItem[];
   strictness: 'strict' | 'balanced';
 }
 
@@ -340,6 +354,7 @@ export function loadHealthState(): HealthState {
       audits: Array.isArray(parsed.audits) ? parsed.audits : [],
       comparisons: Array.isArray(parsed.comparisons) ? parsed.comparisons : [],
       foodScanHistory: Array.isArray(parsed.foodScanHistory) ? parsed.foodScanHistory : [],
+      mealTemplates: Array.isArray(parsed.mealTemplates) ? parsed.mealTemplates : [],
       strictness: parsed.strictness === 'balanced' ? 'balanced' : 'strict',
     };
   } catch {
@@ -348,11 +363,7 @@ export function loadHealthState(): HealthState {
 }
 
 export function saveHealthState(state: HealthState): void {
-  try {
-    window.localStorage.setItem(HEALTH_STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // Ignore storage quota issues cleanly.
-  }
+  safeSetLocalStorage(HEALTH_STORAGE_KEY, JSON.stringify(state));
 }
 
 export function getTodayLog(state: HealthState, dateKey = todayIsoDate()): DailyHealthLog {

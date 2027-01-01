@@ -1,25 +1,49 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CSSProperties, PointerEvent } from 'react';
+import type { PointerEvent } from 'react';
 import {
   Activity, BookOpen, Dna, Github, House, Menu, MessagesSquare, Moon, NotebookPen, PanelLeftClose,
   PanelLeftOpen, Rocket, Settings, Shield, Sun, Target, Terminal, User, X, Zap, ZapOff,
 } from 'lucide-react';
 
-const ITEMS = [
-  { id: 'overview', label: 'Обзор', icon: House },
-  { id: 'daily', label: 'Мониторинг дня', icon: Activity },
-  { id: 'study', label: 'Учёба', icon: BookOpen },
-  { id: 'practice', label: 'Практика', icon: Terminal },
-  { id: 'notes', label: 'Заметки', icon: NotebookPen },
-  { id: 'profile', label: 'Характеристика', icon: User },
-  { id: 'goals', label: 'График и Цели', icon: Target },
-  { id: 'settings', label: 'Настройки', icon: Settings },
-  { id: 'health', label: 'Здоровье', icon: Dna },
-  { id: 'setup', label: 'Установка', icon: Rocket },
-  { id: 'interview', label: 'Собеседование', icon: MessagesSquare },
+const ITEM_GROUPS = [
+  {
+    id: 'command',
+    label: 'Пульт',
+    items: [
+      { id: 'overview', label: 'Обзор', icon: House },
+      { id: 'daily', label: 'Мониторинг дня', icon: Activity },
+      { id: 'goals', label: 'График и Цели', icon: Target },
+    ],
+  },
+  {
+    id: 'bio',
+    label: 'Тело и Био',
+    items: [
+      { id: 'health', label: 'Здоровье', icon: Dna },
+      { id: 'profile', label: 'Характеристика', icon: User },
+    ],
+  },
+  {
+    id: 'growth',
+    label: 'Развитие',
+    items: [
+      { id: 'study', label: 'Учёба', icon: BookOpen },
+      { id: 'practice', label: 'Практика', icon: Terminal },
+      { id: 'notes', label: 'Заметки', icon: NotebookPen },
+      { id: 'interview', label: 'Собеседование', icon: MessagesSquare },
+    ],
+  },
+  {
+    id: 'system',
+    label: 'Система',
+    items: [
+      { id: 'setup', label: 'Установка', icon: Rocket },
+      { id: 'settings', label: 'Настройки', icon: Settings },
+    ],
+  },
 ] as const;
 
-export type NavSection = typeof ITEMS[number]['id'];
+export type NavSection = typeof ITEM_GROUPS[number]['items'][number]['id'];
 
 interface SidebarProps {
   activeSection: NavSection;
@@ -51,20 +75,26 @@ function SidebarLinks({
       <nav
         className="ng-sidebar-links"
         aria-label="Основная навигация"
-        style={{ '--active-row': ITEMS.findIndex(({ id }) => id === activeSection) } as CSSProperties}
       >
-        {ITEMS.map(({ id, label, icon: Icon }) => (
-          <button
-            key={id}
-            type="button"
-            aria-current={id === activeSection ? 'page' : undefined}
-            aria-label={label}
-            title={label}
-            onClick={() => onNavigate(id)}
-          >
-            <Icon size={20} aria-hidden="true" />
-            <span>{label}</span>
-          </button>
+        {ITEM_GROUPS.map((group) => (
+          <div key={group.id} className="ng-sidebar-group" role="group" aria-label={group.label}>
+            <div className="ng-sidebar-group-label" aria-hidden="true">
+              {group.label}
+            </div>
+            {group.items.map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                aria-current={id === activeSection ? 'page' : undefined}
+                aria-label={label}
+                title={label}
+                onClick={() => onNavigate(id)}
+              >
+                <Icon size={20} aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
         ))}
       </nav>
       <div className="ng-sidebar-actions">

@@ -3,8 +3,10 @@ import {
   Activity,
   ChevronLeft,
   ChevronRight,
+  Clock3,
   Gem,
   ScrollText,
+  Sparkles,
 } from 'lucide-react';
 import { loadGoalsState, saveGoalsState, type GoalItem } from '../../data/initialGoals';
 import { listNotesLibrary, subscribeNotes } from '../../features/notes/notesStore';
@@ -16,17 +18,25 @@ import {
   subscribeDailyLog,
 } from '../../services/dailyTrackerService';
 import type { HealthState } from '../health/healthStorage';
-import { useMotionDisabled } from '../PortalMotion';
 import { todayIsoDate, type ProfileData } from '../profile/profileStorage';
 import { ObsidianPanel } from '../ui/ObsidianUI';
+import { DailyCheckinModal } from './DailyCheckinModal';
 import { DetailedLogView } from './DetailedLogView';
 import { ExecutiveView } from './ExecutiveView';
+import { StreakHeatmapCard } from './StreakHeatmapCard';
+import { WeeklyReviewModal } from './WeeklyReviewModal';
 
 type DailyMode = 'executive' | 'detailed';
 
 interface DailyMonitoringSectionProps {
   profile: ProfileData;
   healthState: HealthState;
+  onUpdateHealthState?: (updater: (prev: HealthState) => HealthState) => void;
+  onSaveHealthNote?: (
+    folderId: 'health:audits' | 'health:measurements' | 'health:protocols',
+    title: string,
+    body: string,
+  ) => Promise<void>;
   onAddWater: (ml: number) => void;
   onRecordWeight: (weightKg: number) => void;
   onSaveQuickNote: (text: string) => Promise<void>;
@@ -36,15 +46,28 @@ interface DailyMonitoringSectionProps {
   onOpenNote: (noteId: string) => void;
 }
 
-function formatLiveClock(date: Date, withMs: boolean): string {
-  const base = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}:${String(date.getSeconds()).padStart(2, '0')}`;
-  if (!withMs) return base;
-  return `${base}.${String(date.getMilliseconds()).padStart(3, '0')}`;
+function formatLiveClock(date: Date): string {
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}:${String(date.getSeconds()).padStart(2, '0')}`;
+}
+
+function LiveClock() {
+  const [now, setNow] = useState<Date>(() => new Date());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(new Date()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  return (
+    <span className="text-warm-500 dark:text-amber-300/80 tabular-nums">
+      {formatLiveClock(now)}
+    </span>
+  );
 }
 
 export function DailyMonitoringSection({
   profile,
   healthState,
+  onUpdateHealthState,
+  onSaveHealthNote,
   onAddWater,
   onRecordWeight,
   onSaveQuickNote,
@@ -53,22 +76,16 @@ export function DailyMonitoringSection({
   onOpenSection,
   onOpenNote,
 }: DailyMonitoringSectionProps) {
-  const motionDisabled = useMotionDisabled();
   const [mode, setMode] = useState<DailyMode>('executive');
   const [selectedDate, setSelectedDate] = useState<string>(todayIsoDate());
   const [tick, setTick] = useState(0);
-  const [now, setNow] = useState<Date>(() => new Date());
   const [notes, setNotes] = useState<NoteRecord[]>([]);
   const [goalsState, setGoalsState] = useState(loadGoalsState);
+  const [checkinOpen, setCheckinOpen] = useState(false);
+  const [weeklyOpen, setWeeklyOpen] = useState(false);
 
   const todayKey = todayIsoDate();
   const isToday = selectedDate === todayKey;
-
-  useEffect(() => {
-    const interval = motionDisabled ? 1000 : 73;
-    const id = window.setInterval(() => setNow(new Date()), interval);
-    return () => window.clearInterval(id);
-  }, [motionDisabled]);
 
   useEffect(() => {
     let active = true;
@@ -134,9 +151,7 @@ export function DailyMonitoringSection({
               <span className="ng-daily-radar-dot" aria-hidden="true" />
               <Activity size={14} aria-hidden="true" />
               <span>DAILY HUD · LIVE</span>
-              <span className="text-warm-500 dark:text-amber-300/80 tabular-nums">
-                {formatLiveClock(now, !motionDisabled)}
-              </span>
+              <LiveClock />
             </div>
             <h1 className="font-display text-3xl sm:text-4xl font-extrabold text-warm-900 dark:text-white">
               Мониторинг дня
@@ -176,42 +191,71 @@ export function DailyMonitoringSection({
           </div>
         </div>
 
-        {/* Mode Switcher */}
-        <div
-          role="tablist"
-          aria-label="Режим отображения Мониторинга дня"
-          className="inline-flex flex-wrap items-center gap-1.5 p-1.5 rounded-2xl border border-amber-500/25 bg-warm-100/70 dark:bg-[#14110C]/80 w-fit max-w-full"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'executive'}
-            onClick={() => setMode('executive')}
-            className={`px-4 py-2 text-xs font-semibold rounded-xl transition-all cursor-pointer inline-flex items-center gap-2 whitespace-nowrap ${
-              mode === 'executive'
-                ? 'bg-flame-600 text-white shadow-[0_0_20px_-4px_rgba(245,158,11,0.65)] dark:bg-amber-500/20 dark:text-[#FEF08A] dark:ring-1 dark:ring-amber-400/55'
-                : 'text-warm-700 dark:text-amber-100/75 hover:bg-warm-200/60 dark:hover:bg-white/[0.06]'
-            }`}
+        {/* Mode Switcher & Quick Rituals */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div
+            role="tablist"
+            aria-label="Режим отображения Мониторинга дня"
+            className="inline-flex flex-wrap items-center gap-1.5 p-1.5 rounded-2xl border border-amber-500/25 bg-warm-100/70 dark:bg-[#14110C]/80 w-fit max-w-full"
           >
-            <Gem size={14} aria-hidden="true" />
-            <span>Ценное (Executive Briefing)</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'detailed'}
-            onClick={() => setMode('detailed')}
-            className={`px-4 py-2 text-xs font-semibold rounded-xl transition-all cursor-pointer inline-flex items-center gap-2 whitespace-nowrap ${
-              mode === 'detailed'
-                ? 'bg-flame-600 text-white shadow-[0_0_20px_-4px_rgba(245,158,11,0.65)] dark:bg-amber-500/20 dark:text-[#FEF08A] dark:ring-1 dark:ring-amber-400/55'
-                : 'text-warm-700 dark:text-amber-100/75 hover:bg-warm-200/60 dark:hover:bg-white/[0.06]'
-            }`}
-          >
-            <ScrollText size={14} aria-hidden="true" />
-            <span>Подробное (Full Cyber-Log)</span>
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'executive'}
+              onClick={() => setMode('executive')}
+              className={`px-4 py-2 text-xs font-semibold rounded-xl transition-all cursor-pointer inline-flex items-center gap-2 whitespace-nowrap ${
+                mode === 'executive'
+                  ? 'bg-flame-600 text-white shadow-[0_0_20px_-4px_rgba(245,158,11,0.65)] dark:bg-amber-500/20 dark:text-[#FEF08A] dark:ring-1 dark:ring-amber-400/55'
+                  : 'text-warm-700 dark:text-amber-100/75 hover:bg-warm-200/60 dark:hover:bg-white/[0.06]'
+              }`}
+            >
+              <Gem size={14} aria-hidden="true" />
+              <span>Ценное (Executive Briefing)</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'detailed'}
+              onClick={() => setMode('detailed')}
+              className={`px-4 py-2 text-xs font-semibold rounded-xl transition-all cursor-pointer inline-flex items-center gap-2 whitespace-nowrap ${
+                mode === 'detailed'
+                  ? 'bg-flame-600 text-white shadow-[0_0_20px_-4px_rgba(245,158,11,0.65)] dark:bg-amber-500/20 dark:text-[#FEF08A] dark:ring-1 dark:ring-amber-400/55'
+                  : 'text-warm-700 dark:text-amber-100/75 hover:bg-warm-200/60 dark:hover:bg-white/[0.06]'
+              }`}
+            >
+              <ScrollText size={14} aria-hidden="true" />
+              <span>Подробное (Full Cyber-Log)</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onUpdateHealthState && (
+              <button
+                type="button"
+                onClick={() => setCheckinOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-200 cursor-pointer whitespace-nowrap"
+              >
+                <Clock3 size={14} aria-hidden="true" />
+                <span>Чек-ин 45с</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setWeeklyOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 px-3.5 py-2 text-xs font-semibold text-flame-700 dark:text-[#FEF08A] cursor-pointer whitespace-nowrap"
+            >
+              <Sparkles size={14} aria-hidden="true" />
+              <span>Воскресный разбор (AI)</span>
+            </button>
+          </div>
         </div>
       </ObsidianPanel>
+
+      <StreakHeatmapCard
+        healthState={healthState}
+        profile={profile}
+        onSelectDate={(dateKey) => setSelectedDate(dateKey)}
+      />
 
       {mode === 'executive' ? (
         <ExecutiveView
@@ -227,6 +271,29 @@ export function DailyMonitoringSection({
       ) : (
         <DetailedLogView summary={summary} onOpenNote={onOpenNote} />
       )}
+
+      {onUpdateHealthState && (
+        <DailyCheckinModal
+          open={checkinOpen}
+          onClose={() => setCheckinOpen(false)}
+          healthState={healthState}
+          onUpdateHealthState={onUpdateHealthState}
+          onRecordWeight={onRecordWeight}
+          onAddWater={onAddWater}
+          onCheckinSaved={(m) =>
+            onLogSolvedTask(m === 'morning' ? 'Утренний чек-ин (45с)' : 'Вечерний чек-ин (45с)')
+          }
+        />
+      )}
+
+      <WeeklyReviewModal
+        open={weeklyOpen}
+        onClose={() => setWeeklyOpen(false)}
+        healthState={healthState}
+        profile={profile}
+        goals={goalsState.goals}
+        onSaveNote={onSaveHealthNote}
+      />
     </div>
   );
 }
