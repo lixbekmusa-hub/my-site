@@ -1,18 +1,14 @@
 /**
  * Cloudflare Pages Function: POST /api/ai/ping
+ * Powered by the unified Multi-Key & Multi-Provider AI Router.
  */
-import { GoogleGenAI } from '@google/genai';
-
-interface Env {
-  GEMINI_API_KEY?: string;
-  OPENAI_API_KEY?: string;
-  DEEPSEEK_API_KEY?: string;
-  GROQ_API_KEY?: string;
-}
+import { resolveKeyPool, type AiRouterEnv } from '../_shared/aiRouter.ts';
+import { pingKeySlot } from '../_shared/aiAdapters.ts';
+import { isAiProviderId } from '../_shared/aiTypes.ts';
 
 interface PagesContext {
   request: Request;
-  env: Env;
+  env: AiRouterEnv;
 }
 
 function json(payload: unknown, status = 200): Response {
@@ -24,75 +20,45 @@ function json(payload: unknown, status = 200): Response {
 
 export async function onRequestPost(context: PagesContext): Promise<Response> {
   let provider: unknown;
+  let keyId: unknown;
   try {
-    const body = (await context.request.json()) as { provider?: unknown };
+    const body = (await context.request.json()) as { provider?: unknown; keyId?: unknown };
     provider = body?.provider;
+    keyId = body?.keyId;
   } catch {
     return json({ ok: false, error: 'Некорректное тело запроса JSON.' }, 400);
   }
 
-  if (provider !== 'gemini' && provider !== 'openai' && provider !== 'deepseek' && provider !== 'groq') {
+  if (!isAiProviderId(provider)) {
     return json({ ok: false, error: 'Неизвестный провайдер ИИ.' }, 400);
   }
 
-  const startedAt = Date.now();
-  try {
-    if (provider === 'gemini') {
-      const apiKey = context.env.GEMINI_API_KEY?.trim();
-      if (!apiKey) {
-        return json({ ok: false, provider, configured: false, latencyMs: null, error: 'Переменная GEMINI_API_KEY не задана на сервере.' });
-      }
-      const ai = new GoogleGenAI({ apiKey, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } });
-      const interaction = await ai.interactions.create({
-        model: 'gemini-3.5-flash-lite',
-        input: [{ type: 'text', text: 'Reply with exactly: OK' }],
-        generation_config: { thinking_level: 'minimal' },
-        store: false,
-      });
-      const latencyMs = Date.now() - startedAt;
-      return json({
-        ok: Boolean(interaction.output_text?.trim()),
-        provider,
-        configured: true,
-        latencyMs,
-        model: 'gemini-3.5-flash-lite',
-        primaryModel: 'gemini-helium',
-      });
-    }
+  const pool = resolveKeyPool(context.env, context.request);
+  const target = typeof keyId === 'string' && keyId.trim()
+    ? pool.slots.find((s) => s.keyId === keyId.trim())
+    : pool.byProvider[provider].find((s) => s.enabled) ?? pool.byProvider[provider][0];
 
-    const map = {
-      openai: { key: context.env.OPENAI_API_KEY?.trim(), envVar: 'OPENAI_API_KEY', url: 'https://api.openai.com/v1/models', model: 'gpt-4o-mini' },
-      deepseek: { key: context.env.DEEPSEEK_API_KEY?.trim(), envVar: 'DEEPSEEK_API_KEY', url: 'https://api.deepseek.com/v1/models', model: 'deepseek-flash' },
-      groq: { key: context.env.GROQ_API_KEY?.trim(), envVar: 'GROQ_API_KEY', url: 'https://api.groq.com/openai/v1/models', model: 'openai/gpt-oss-20b' },
-    } as const;
-
-    const cfg = map[provider];
-    if (!cfg.key) {
-      return json({ ok: false, provider, configured: false, latencyMs: null, error: `Переменная ${cfg.envVar} не задана на сервере.` });
-    }
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
-    try {
-      const upstream = await fetch(cfg.url, { method: 'GET', headers: { Authorization: `Bearer ${cfg.key}` }, signal: controller.signal });
-      const latencyMs = Date.now() - startedAt;
-      if (!upstream.ok) {
-        return json({
-          ok: false,
-          provider,
-          configured: true,
-          latencyMs,
-          model: cfg.model,
-          error: upstream.status === 401 ? 'Ошибка авторизации (401).' : `HTTP ${upstream.status}`,
-        });
-      }
-      return json({ ok: true, provider, configured: true, latencyMs, model: cfg.model });
-    } finally {
-      clearTimeout(timeout);
-    }
-  } catch (err: unknown) {
-    const latencyMs = Date.now() - startedAt;
-    const msg = err instanceof Error ? err.message : 'Ошибка соединения';
-    return json({ ok: false, provider, configured: true, latencyMs, error: msg });
+  if (!target) {
+    return json({
+      ok: false,
+      provider,
+      configured: false,
+      latencyMs: null,
+      error: 'API-ключи для этого провайдера не заданы.',
+    });
   }
+
+  const res = await pingKeySlot(target, context.env);
+  return json({
+    ok: res.ok,
+    provider,
+    keyId: res.keyId,
+    label: res.label,
+    configured: true,
+    latencyMs: res.latencyMs,
+    model: res.model,
+    balanceUsd: res.balanceUsd ?? null,
+    quotaLabel: res.quotaLabel ?? null,
+    error: res.error,
+  });
 }

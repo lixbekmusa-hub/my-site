@@ -2,6 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, FilePlus2, Loader2, Sparkles, X } from 'lucide-react';
 import type { GoalItem } from '../../data/initialGoals';
 import { buildWeeklyReviewSnapshot } from '../../services/healthAnalytics';
+import {
+  buildAiRouterHeaders,
+  formatRouteBadge,
+  type AiRouteMeta,
+} from '../../services/aiRouterClient';
 import type { HealthState } from '../health/healthStorage';
 import { todayIsoDate, type ProfileData } from '../profile/profileStorage';
 
@@ -40,6 +45,7 @@ export function WeeklyReviewModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [review, setReview] = useState<WeeklyReviewPayload | null>(null);
+  const [routeMeta, setRouteMeta] = useState<AiRouteMeta | null>(null);
   const [savedNotice, setSavedNotice] = useState('');
 
   useEffect(() => {
@@ -60,15 +66,23 @@ export function WeeklyReviewModal({
       const snapshot = buildWeeklyReviewSnapshot({ healthState, profile, goals });
       const res = await fetch('/api/agent/weekly-review', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          ...buildAiRouterHeaders(),
+        },
         body: JSON.stringify({ snapshot }),
       });
-      const data = (await res.json()) as { review?: WeeklyReviewPayload; error?: string };
+      const data = (await res.json()) as {
+        review?: WeeklyReviewPayload;
+        route?: AiRouteMeta;
+        error?: string;
+      };
       if (!res.ok || !data.review) {
         setError(data.error || `Не удалось сформировать разбор (${res.status}).`);
         return;
       }
       setReview(data.review);
+      setRouteMeta(data.route ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Сетевая ошибка при обращении к серверу.');
     } finally {
@@ -157,8 +171,13 @@ export function WeeklyReviewModal({
                 <div className="font-display text-base font-bold text-white leading-snug">
                   {review.headline}
                 </div>
-                <div className="text-[11px] font-mono text-amber-200/70">
-                  Объективная сводка по фактическим записям
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-amber-200/70">
+                  <span>Объективная сводка по фактическим записям</span>
+                  {routeMeta && (
+                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-md border border-amber-400/25 bg-black/30 text-[10px] text-amber-200/90">
+                      {formatRouteBadge(routeMeta)}
+                    </span>
+                  )}
                 </div>
               </div>
               <div className="shrink-0 text-right">

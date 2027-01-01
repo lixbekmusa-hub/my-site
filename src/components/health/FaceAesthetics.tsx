@@ -671,6 +671,9 @@ export function FaceAesthetics({
 
   const formatStreamProgress = (ev: SseProgressEvent): string => {
     const sec = (ev.elapsedMs / 1000).toFixed(1);
+    if (ev.stage === 'failover') {
+      return `${ev.message || 'переключение на резервный ключ…'} · ${sec}s`;
+    }
     return ev.stage === 'generating'
       ? `поток активен · ${sec}s · ~${ev.approxTokens} tok`
       : ev.stage === 'thinking'

@@ -3,7 +3,15 @@
  * Supports 2-phase Deep Biometric Audit over SSE streaming with 4s keep-alive heartbeats
  * to prevent Cloudflare 524 / idle timeouts during deep model reasoning.
  */
-import { GoogleGenAI } from '@google/genai';
+import {
+  resolveKeyPool,
+  selectCandidates,
+  type AiRouterEnv,
+} from '../_shared/aiRouter.ts';
+import {
+  AdapterHttpError,
+  streamTextWithRouter,
+} from '../_shared/aiAdapters.ts';
 import {
   COMPARE_SCHEMA,
   COMPARE_SYSTEM_INSTRUCTION,
@@ -12,19 +20,14 @@ import {
   PHASE1_SYSTEM_INSTRUCTION,
   PHASE2_SCHEMA,
   PHASE2_SYSTEM_INSTRUCTION,
-  extractGeminiError,
   enforceServerCompareCalibration,
   enforceServerPhase1Calibration,
   repairAndParseJson,
 } from './auditSchemas.ts';
 
-interface Env {
-  GEMINI_API_KEY?: string;
-}
-
 interface PagesContext {
   request: Request;
-  env: Env;
+  env: AiRouterEnv;
 }
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -295,10 +298,11 @@ function buildComparePrompt(
 }
 
 export async function onRequestPost(context: PagesContext): Promise<Response> {
-  const apiKey = context.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  const pool = resolveKeyPool(context.env, context.request);
+  const candidates = selectCandidates(pool, { capabilities: ['vision'] });
+  if (candidates.length === 0) {
     return jsonResponse(
-      { error: 'API-ключ Gemini не настроен на сервере. Добавьте переменную GEMINI_API_KEY в настройки окружения.' },
+      { error: 'Нет доступных vision-ключей (Gemini / OpenRouter / Tooken Club / OpenAI / Groq Vision). Настройте пул в «Настройки → Провайдеры ИИ».' },
       503,
     );
   }
@@ -460,11 +464,6 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     inputBlocks.push({ type: 'text', text: buildPhasePrompt(body, phase, items) });
   }
 
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-
   const encoder = new TextEncoder();
   let cancelled = false;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -475,6 +474,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       let accumulated = '';
       let thoughtTicks = 0;
       let lastDeltaEmit = 0;
+      let activeModel = candidates[0]?.model ?? DEEP_AUDIT_MODEL;
+      let activeProvider = candidates[0]?.provider ?? 'gemini';
 
       const safeEnqueue = (chunk: string) => {
         if (cancelled) return;
@@ -506,7 +507,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         elapsedMs: 0,
         bytes: 0,
         approxTokens: 0,
-        model: DEEP_AUDIT_MODEL,
+        provider: activeProvider,
+        model: activeModel,
       }));
 
       heartbeat = setInterval(() => {
@@ -518,33 +520,47 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           bytes: accumulated.length,
           approxTokens: Math.ceil(accumulated.length / 4),
           thoughtTicks,
-          model: DEEP_AUDIT_MODEL,
+          provider: activeProvider,
+          model: activeModel,
         }));
       }, HEARTBEAT_MS);
 
       try {
-        const aiStream = await ai.interactions.create({
-          model: DEEP_AUDIT_MODEL,
-          system_instruction: systemInstruction,
-          input: inputBlocks,
-          generation_config: {
-            thinking_level: thinkingLevel,
-            max_output_tokens: maxOutputTokens,
+        const result = await streamTextWithRouter(
+          context.env,
+          pool,
+          {
+            systemInstruction,
+            input: inputBlocks,
+            jsonSchema: schema,
+            expectJson: true,
+            thinkingLevel,
+            maxOutputTokens,
+            capabilities: ['vision'],
+            ttfbTimeoutMs: 18_000,
           },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema,
-          },
-          stream: true,
-          store: false,
-        });
-
-        for await (const event of aiStream) {
-          if (cancelled) break;
-          if (event.event_type === 'step.delta') {
-            if (event.delta.type === 'text' && event.delta.text) {
-              accumulated += event.delta.text;
+          (event) => {
+            if (cancelled) return;
+            if (event.type === 'failover' && event.failover) {
+              activeModel = event.failover.toModel;
+              activeProvider = event.failover.toProvider;
+              safeEnqueue(formatSse('status', {
+                phase,
+                stage: 'failover',
+                elapsedMs: Date.now() - startedAt,
+                provider: activeProvider,
+                model: activeModel,
+                failover: event.failover,
+                message: `↻ Auto-Failover: ${event.failover.fromProvider} ${event.failover.fromKeyLabel} → ${event.failover.toProvider} ${event.failover.toKeyLabel}`,
+              }));
+              return;
+            }
+            if (event.type === 'thought') {
+              thoughtTicks += 1;
+              return;
+            }
+            if (event.type === 'text' && event.text) {
+              accumulated += event.text;
               const now = Date.now();
               if (now - lastDeltaEmit >= 250) {
                 lastDeltaEmit = now;
@@ -554,16 +570,16 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                   elapsedMs: now - startedAt,
                   bytes: accumulated.length,
                   approxTokens: Math.ceil(accumulated.length / 4),
+                  provider: activeProvider,
+                  model: activeModel,
                 }));
               }
-            } else if (event.delta.type === 'thought_summary') {
-              thoughtTicks += 1;
             }
-          }
-        }
+          },
+        );
 
         if (cancelled) return;
-        const parsed = repairAndParseJson(accumulated);
+        const parsed = repairAndParseJson(result.text);
         if (!parsed.ok) {
           safeEnqueue(formatSse('error', {
             phase,
@@ -571,6 +587,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             code: 'JSON_PARSE_ERROR',
             message: `Ошибка структуры JSON в Фазе ${phase}: ${parsed.error}`,
             retryable: true,
+            route: result.meta,
           }));
           closeStream();
           return;
@@ -587,20 +604,22 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           phase,
           data: calibratedData,
           repaired: parsed.repaired,
-          model: DEEP_AUDIT_MODEL,
+          model: result.meta.model,
+          route: result.meta,
           durationMs: Date.now() - startedAt,
           bytes: accumulated.length,
           approxTokens: Math.ceil(accumulated.length / 4),
           analyzedAt: new Date().toISOString(),
         }));
       } catch (err: unknown) {
-        const info = extractGeminiError(err);
+        const status = err instanceof AdapterHttpError && err.status ? err.status : 502;
+        const message = err instanceof Error ? err.message : 'Ошибка анализа лица.';
         safeEnqueue(formatSse('error', {
           phase,
-          status: info.status,
-          code: info.code,
-          message: info.message,
-          retryable: info.retryable,
+          status,
+          code: status === 429 ? 'RATE_LIMIT' : status === 401 ? 'AUTH_ERROR' : 'UPSTREAM_ERROR',
+          message,
+          retryable: status === 429 || status >= 500,
         }));
       } finally {
         closeStream();

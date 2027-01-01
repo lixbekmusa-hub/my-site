@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import type { EdemaRisk, FoodTier } from '../../data/foodCatalog';
+import { formatRouteBadge } from '../../services/aiRouterClient';
 import {
   captureVideoFrameCompressed,
   compressFoodImage,
@@ -395,11 +396,13 @@ export function FoodScanner({
   };
 
   const stageLabel =
-    progress?.stage === 'generating'
-      ? 'Декомпозиция компонентов и БЖУ…'
-      : progress?.stage === 'analyzing'
-        ? 'Оценка порции, масла и натрия…'
-        : 'Подключение к ИИ-анализатору…';
+    progress?.stage === 'failover'
+      ? progress.message || 'Переключение на резервный ключ…'
+      : progress?.stage === 'generating'
+        ? 'Декомпозиция компонентов и БЖУ…'
+        : progress?.stage === 'analyzing'
+          ? 'Оценка порции, масла и натрия…'
+          : 'Подключение к ИИ-анализатору…';
 
   const tierStyle = result ? TIER_COLORS[result.netguardImpact.tier] : null;
   const bloatStyle = adjusted ? BLOAT_META[adjusted.bloatRisk] : null;
@@ -759,6 +762,11 @@ export function FoodScanner({
                   <span className="font-mono text-[11px] text-warm-500 dark:text-amber-200/55 inline-flex items-center gap-1 tabular-nums">
                     <Clock size={11} aria-hidden="true" />
                     {(result.durationMs / 1000).toFixed(1)}с
+                  </span>
+                )}
+                {result.routeMeta && (
+                  <span className="inline-flex items-center px-1.5 py-0.5 rounded-md border border-amber-500/25 bg-black/20 font-mono text-[10px] text-warm-700 dark:text-amber-200/85">
+                    {formatRouteBadge(result.routeMeta)}
                   </span>
                 )}
               </div>

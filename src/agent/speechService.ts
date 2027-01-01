@@ -14,6 +14,7 @@
  * - Sentence chunking (<=160 chars) with background prefetch of next chunk while current plays
  * - Exact trace showing engine, voice name, latency & MIME
  */
+import { buildAiRouterHeaders } from '../services/aiRouterClient';
 import {
   getLastMigrationReport,
   type AgentFemaleEdgeVoice,
@@ -1152,7 +1153,7 @@ async function fetchServerTtsChunk(
   try {
     const res = await fetch('/api/agent/tts', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...buildAiRouterHeaders() },
       body: JSON.stringify({
         provider: serverProvider,
         strictProvider,

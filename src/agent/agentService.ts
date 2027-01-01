@@ -7,6 +7,7 @@ import {
   type AgentAction,
   type AgentSiteSnapshot,
 } from './siteActions';
+import { buildAiRouterHeaders, type AiRouteMeta } from '../services/aiRouterClient';
 
 export interface AgentChatMessage {
   id: string;
@@ -22,6 +23,7 @@ export interface AgentChatMessage {
   actions?: AgentAction[];
   userPrompt?: string;
   feedback?: 'up' | 'down';
+  routeMeta?: AiRouteMeta;
   createdAt: number;
 }
 
@@ -33,6 +35,7 @@ export interface AgentReplyPayload {
   actions: AgentAction[];
   durationMs: number;
   model: string;
+  route?: AiRouteMeta;
   tier: 1 | 2;
   thinkingLevel: 'low' | 'medium' | 'high';
 }
@@ -41,7 +44,7 @@ const VALID_MOODS = new Set<AgentMood>(['idle', 'listening', 'thinking', 'talkin
 
 function normalizeAgentResponse(
   raw: Record<string, unknown>,
-  meta: { durationMs: number; model: string; tier: 1 | 2; thinkingLevel: 'low' | 'medium' | 'high' },
+  meta: { durationMs: number; model: string; route?: AiRouteMeta; tier: 1 | 2; thinkingLevel: 'low' | 'medium' | 'high' },
 ): AgentReplyPayload {
   const rawReply = typeof raw.reply === 'string' && raw.reply.trim()
     ? raw.reply.trim()
@@ -75,6 +78,7 @@ function normalizeAgentResponse(
     actions,
     durationMs: meta.durationMs,
     model: meta.model,
+    route: meta.route,
     tier: meta.tier,
     thinkingLevel: meta.thinkingLevel,
   };
@@ -90,7 +94,7 @@ export async function sendAgentMessage(input: {
   learnedRules?: string[];
   contextModules?: string[];
   signal?: AbortSignal;
-  onStatus?: (stage: 'thinking' | 'responding', elapsedMs: number) => void;
+  onStatus?: (stage: 'thinking' | 'responding' | 'failover', elapsedMs: number, message?: string) => void;
   onReplyDelta?: (replyPrefix: string) => void;
 }): Promise<AgentReplyPayload> {
   const tier: 1 | 2 = input.tier === 2 ? 2 : 1;
@@ -122,6 +126,7 @@ export async function sendAgentMessage(input: {
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'text/event-stream',
+        ...buildAiRouterHeaders(),
       },
       signal: controller.signal,
       body: JSON.stringify({
@@ -155,12 +160,14 @@ export async function sendAgentMessage(input: {
         data?: Record<string, unknown>;
         durationMs?: number;
         model?: string;
+        route?: AiRouteMeta;
         error?: string;
       };
       if (!plain.data) throw new Error(plain.error ?? 'Пустой ответ от агента.');
       return normalizeAgentResponse(plain.data, {
         durationMs: plain.durationMs ?? 0,
         model: plain.model ?? 'gemini-helium',
+        route: plain.route,
         tier,
         thinkingLevel,
       });
@@ -169,7 +176,7 @@ export async function sendAgentMessage(input: {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
-    let completed: { data: Record<string, unknown>; durationMs?: number; model?: string } | null = null;
+    let completed: { data: Record<string, unknown>; durationMs?: number; model?: string; route?: AiRouteMeta } | null = null;
     let streamError: string | null = null;
 
     const processBlock = (block: string) => {
@@ -192,16 +199,21 @@ export async function sendAgentMessage(input: {
       }
 
       if (eventName === 'status' || eventName === 'delta') {
-        const stage = parsed.stage === 'responding' ? 'responding' : 'thinking';
+        const stage = parsed.stage === 'failover'
+          ? 'failover'
+          : parsed.stage === 'responding'
+            ? 'responding'
+            : 'thinking';
         const elapsedMs = typeof parsed.elapsedMs === 'number' ? parsed.elapsedMs : 0;
-        input.onStatus?.(stage, elapsedMs);
+        const msg = typeof parsed.message === 'string' ? parsed.message : undefined;
+        input.onStatus?.(stage, elapsedMs, msg);
       } else if (eventName === 'reply_delta') {
         if (typeof parsed.text === 'string' && parsed.text) {
           const cleanDelta = parsed.text.replace(/\[\s*emotion\s*:\s*[a-z_]+\s*\]/gi, '').trim();
           if (cleanDelta) input.onReplyDelta?.(cleanDelta);
         }
       } else if (eventName === 'complete') {
-        completed = parsed as { data: Record<string, unknown>; durationMs?: number; model?: string };
+        completed = parsed as { data: Record<string, unknown>; durationMs?: number; model?: string; route?: AiRouteMeta };
       } else if (eventName === 'error') {
         streamError = typeof parsed.message === 'string' ? parsed.message : 'Ошибка ответа агента.';
       }
@@ -227,6 +239,7 @@ export async function sendAgentMessage(input: {
     return normalizeAgentResponse((completed as { data: Record<string, unknown> }).data, {
       durationMs: (completed as { durationMs?: number }).durationMs ?? 0,
       model: (completed as { model?: string }).model ?? 'gemini-helium',
+      route: (completed as { route?: AiRouteMeta }).route,
       tier,
       thinkingLevel,
     });

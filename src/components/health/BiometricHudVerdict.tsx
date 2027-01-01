@@ -22,6 +22,7 @@ import {
   UserCheck,
   Waves,
 } from 'lucide-react';
+import { formatRouteBadge } from '../../services/aiRouterClient';
 import { deriveTier, getNormalizedMetrics } from '../../services/geminiHealthService';
 import { enforceStrictPotential } from '../../services/strictCalibration';
 import { AscendBlueprintView } from './AscendBlueprintView';
@@ -312,6 +313,11 @@ export function BiometricHudVerdict({
           </div>
           <div className="font-mono text-[11px] text-amber-200/65 flex flex-wrap items-center gap-x-2 gap-y-0.5">
             <span>{audit.analyzedAt.slice(0, 10)} · модель {audit.model}</span>
+            {audit.routeMeta && (
+              <span className="inline-flex items-center px-1.5 py-0.5 rounded border border-amber-400/25 bg-black/30 text-[10px] text-amber-200/90">
+                {formatRouteBadge(audit.routeMeta)}
+              </span>
+            )}
             <span>·</span>
             <span className="text-emerald-300/90">
               источник: {audit.sourceLabel || 'загруженный сет'} ·{' '}

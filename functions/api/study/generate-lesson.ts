@@ -3,12 +3,20 @@
  * Generates 1 checkpointed exam-ready lesson matching NetGuard's CompactLesson shape
  * plus examTraps, flashcards, and quizList. Streams SSE with 4s `: keepalive`.
  */
-import { GoogleGenAI } from '@google/genai';
+import {
+  resolveKeyPool,
+  selectCandidates,
+  type AiRouterEnv,
+} from '../_shared/aiRouter.ts';
+import {
+  AdapterHttpError,
+  streamTextWithRouter,
+} from '../_shared/aiAdapters.ts';
+import type { AiRouteMeta } from '../_shared/aiTypes.ts';
 import {
   GENERATE_LESSON_SCHEMA,
   GENERATE_LESSON_SYSTEM_INSTRUCTION,
   STUDY_AI_MODEL,
-  extractGeminiError,
   formatQualityRetryFeedback,
   repairAndParseJson,
   resolveLessonThinkingLevel,
@@ -17,13 +25,9 @@ import {
   type StudySourceKind,
 } from './studySchemas.ts';
 
-interface Env {
-  GEMINI_API_KEY?: string;
-}
-
 interface PagesContext {
   request: Request;
-  env: Env;
+  env: AiRouterEnv;
 }
 
 const HEARTBEAT_MS = 4000;
@@ -53,10 +57,11 @@ function formatSse(event: string, data: unknown): string {
 }
 
 export async function onRequestPost(context: PagesContext): Promise<Response> {
-  const apiKey = context.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  const pool = resolveKeyPool(context.env, context.request);
+  const candidates = selectCandidates(pool, { capabilities: ['text'] });
+  if (candidates.length === 0) {
     return jsonResponse(
-      { error: 'API-ключ Gemini не настроен на сервере. Добавьте GEMINI_API_KEY в переменные окружения.' },
+      { error: 'Нет доступных API-ключей ИИ для генерации урока. Настройте пул в «Настройки → Провайдеры ИИ».' },
       503,
     );
   }
@@ -117,11 +122,6 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     '--- КОНЕЦ КОНТЕКСТА ---',
   ].filter(Boolean).join('\n');
 
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-
   const encoder = new TextEncoder();
   let cancelled = false;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -132,6 +132,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       let accumulated = '';
       let thoughtTicks = 0;
       let lastDeltaEmit = 0;
+      let activeModel = candidates[0]?.model ?? STUDY_AI_MODEL;
+      let activeProvider = candidates[0]?.provider ?? 'gemini';
+      let lastRouteMeta: AiRouteMeta | null = null;
 
       const safeEnqueue = (chunk: string) => {
         if (cancelled) return;
@@ -164,7 +167,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         elapsedMs: 0,
         bytes: 0,
         approxTokens: 0,
-        model: STUDY_AI_MODEL,
+        provider: activeProvider,
+        model: activeModel,
       }));
 
       heartbeat = setInterval(() => {
@@ -178,34 +182,51 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           bytes: accumulated.length,
           approxTokens: Math.ceil(accumulated.length / 4),
           thoughtTicks,
-          model: STUDY_AI_MODEL,
+          provider: activeProvider,
+          model: activeModel,
         }));
       }, HEARTBEAT_MS);
 
-      const runSingleAttempt = async (promptText: string, attempt: number): Promise<string> => {
+      const runSingleAttempt = async (promptText: string, attempt: number): Promise<{ text: string; meta: AiRouteMeta }> => {
         accumulated = '';
-        const aiStream = await ai.interactions.create({
-          model: STUDY_AI_MODEL,
-          system_instruction: GENERATE_LESSON_SYSTEM_INSTRUCTION,
-          input: [{ type: 'text', text: promptText }],
-          generation_config: {
-            thinking_level: thinkingLevel,
-            max_output_tokens: maxOutputTokens,
+        const res = await streamTextWithRouter(
+          context.env,
+          pool,
+          {
+            systemInstruction: GENERATE_LESSON_SYSTEM_INSTRUCTION,
+            input: promptText,
+            jsonSchema: GENERATE_LESSON_SCHEMA as unknown as Record<string, unknown>,
+            expectJson: true,
+            thinkingLevel,
+            maxOutputTokens,
+            capabilities: ['text'],
+            ttfbTimeoutMs: 16_000,
           },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: GENERATE_LESSON_SCHEMA,
-          },
-          stream: true,
-          store: false,
-        });
-
-        for await (const event of aiStream) {
-          if (cancelled) break;
-          if (event.event_type === 'step.delta') {
-            if (event.delta.type === 'text' && event.delta.text) {
-              accumulated += event.delta.text;
+          (event) => {
+            if (cancelled) return;
+            if (event.type === 'failover' && event.failover) {
+              activeModel = event.failover.toModel;
+              activeProvider = event.failover.toProvider;
+              safeEnqueue(formatSse('status', {
+                stage: 'failover',
+                attempt,
+                lessonIndex,
+                totalLessons,
+                thinkingLevel,
+                elapsedMs: Date.now() - startedAt,
+                provider: activeProvider,
+                model: activeModel,
+                failover: event.failover,
+                message: `↻ Auto-Failover: ${event.failover.fromProvider} ${event.failover.fromKeyLabel} → ${event.failover.toProvider} ${event.failover.toKeyLabel}`,
+              }));
+              return;
+            }
+            if (event.type === 'thought') {
+              thoughtTicks += 1;
+              return;
+            }
+            if (event.type === 'text' && event.text) {
+              accumulated += event.text;
               const now = Date.now();
               if (now - lastDeltaEmit >= 250) {
                 lastDeltaEmit = now;
@@ -218,24 +239,25 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                   elapsedMs: now - startedAt,
                   bytes: accumulated.length,
                   approxTokens: Math.ceil(accumulated.length / 4),
+                  provider: activeProvider,
+                  model: activeModel,
                 }));
               }
-            } else if (event.delta.type === 'thought_summary') {
-              thoughtTicks += 1;
             }
-          }
-        }
-        return accumulated;
+          },
+        );
+        return { text: res.text, meta: res.meta };
       };
 
       try {
-        let rawText = await runSingleAttempt(basePrompt, 1);
+        const firstAttempt = await runSingleAttempt(basePrompt, 1);
+        let rawText = firstAttempt.text;
+        lastRouteMeta = firstAttempt.meta;
         if (cancelled) return;
 
         let parsed = repairAndParseJson(rawText);
         let quality = parsed.ok ? validateLessonQuality(parsed.value, depth) : null;
 
-        // Auto-retry once server-side if JSON failed or severe anti-laziness/Russian defects occurred
         const severeIssues = quality?.issues.filter((i) =>
           i.code === 'english_ratio'
           || i.code === 'slop_detected'
@@ -260,14 +282,16 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             message: !parsed.ok
               ? `Повтор урока ${lessonIndex}: восстановление JSON…`
               : `Анти-лень повтор урока ${lessonIndex}: исправляем ${severeIssues.map((s) => s.code).join(', ')}…`,
-            model: STUDY_AI_MODEL,
+            provider: activeProvider,
+            model: activeModel,
           }));
-          rawText = await runSingleAttempt(`${basePrompt}\n\n${feedback}`, 2);
+          const retryAttempt = await runSingleAttempt(`${basePrompt}\n\n${feedback}`, 2);
+          rawText = retryAttempt.text;
+          lastRouteMeta = retryAttempt.meta;
           if (cancelled) return;
           const retryParsed = repairAndParseJson(rawText);
           if (retryParsed.ok) {
             const retryQuality = validateLessonQuality(retryParsed.value, depth);
-            // Keep retry if first failed OR retry has fewer/equal issues
             if (!parsed.ok || !quality || retryQuality.issues.length <= quality.issues.length) {
               parsed = retryParsed;
               quality = retryQuality;
@@ -281,6 +305,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             code: 'JSON_PARSE_ERROR',
             message: `Ошибка структуры JSON урока ${lessonIndex}: ${parsed.error}`,
             retryable: true,
+            route: lastRouteMeta,
           }));
           closeStream();
           return;
@@ -293,18 +318,20 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           qualityIssues: quality?.issues ?? [],
           latinRatio: quality?.latinRatio ?? 0,
           thinkingLevel,
-          model: STUDY_AI_MODEL,
+          model: lastRouteMeta?.model ?? activeModel,
+          route: lastRouteMeta,
           durationMs: Date.now() - startedAt,
           bytes: rawText.length,
           approxTokens: Math.ceil(rawText.length / 4),
         }));
       } catch (err: unknown) {
-        const info = extractGeminiError(err);
+        const status = err instanceof AdapterHttpError && err.status ? err.status : 502;
+        const message = err instanceof Error ? err.message : 'Ошибка генерации урока.';
         safeEnqueue(formatSse('error', {
-          status: info.status,
-          code: info.code,
-          message: info.message,
-          retryable: info.retryable,
+          status,
+          code: status === 429 ? 'RATE_LIMIT' : status === 401 ? 'AUTH_ERROR' : 'UPSTREAM_ERROR',
+          message,
+          retryable: status === 429 || status >= 500,
         }));
       } finally {
         closeStream();

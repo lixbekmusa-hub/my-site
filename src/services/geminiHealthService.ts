@@ -1,4 +1,5 @@
 import type { FaceAngle } from '../components/health/healthPhotoDb';
+import { buildAiRouterHeaders, type AiRouteMeta } from './aiRouterClient';
 import { formatBiometrics3DSummary, type Biometrics3D } from './faceBiometrics3D';
 import {
   buildCalibrated3DSummary,
@@ -46,12 +47,13 @@ export interface PreflightReport {
 
 export interface SseProgressEvent {
   phase: 1 | 2;
-  stage: 'connecting' | 'thinking' | 'generating';
+  stage: 'connecting' | 'thinking' | 'generating' | 'failover';
   elapsedMs: number;
   bytes: number;
   approxTokens: number;
   thoughtTicks?: number;
   model?: string;
+  message?: string;
 }
 
 export class AuditPhaseError extends Error {
@@ -271,6 +273,7 @@ interface SseCompleteEvent<T> {
   bytes: number;
   approxTokens: number;
   analyzedAt: string;
+  route?: AiRouteMeta;
 }
 
 /**
@@ -315,6 +318,7 @@ async function streamAuditPhase<T>(
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'text/event-stream',
+        ...buildAiRouterHeaders(),
       },
       signal: controller.signal,
       body: JSON.stringify({ ...payload, phase }),
@@ -399,6 +403,7 @@ async function streamAuditPhase<T>(
           approxTokens: typeof parsed.approxTokens === 'number' ? parsed.approxTokens : 0,
           thoughtTicks: typeof parsed.thoughtTicks === 'number' ? parsed.thoughtTicks : undefined,
           model: typeof parsed.model === 'string' ? parsed.model : undefined,
+          message: typeof parsed.message === 'string' ? parsed.message : undefined,
         });
       } else if (eventName === 'complete') {
         completed = parsed as unknown as SseCompleteEvent<T>;
@@ -635,6 +640,7 @@ export async function runPhase1Audit(input: {
     angle: input.angle,
     analyzedAt: result.analyzedAt,
     model: result.model,
+    routeMeta: result.route,
     edemaScore: clampScore(10 - debloatScore),
     jawlineScore,
     postureScore,

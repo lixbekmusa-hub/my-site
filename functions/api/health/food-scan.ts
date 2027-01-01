@@ -1,11 +1,23 @@
 /**
- * Cloudflare Worker entry: POST /api/health/food-scan
- * Fast multimodal food decomposition & nutrition analyzer using gemini-helium.
- * Supports SSE streaming (with 4s keep-alive heartbeats) when Accept includes text/event-stream,
- * or standard JSON otherwise.
+ * Cloudflare Worker / Express entry: POST /api/health/food-scan
+ * Multimodal food decomposition powered by the Multi-Key & Multi-Provider AI Router.
+ * Automatically enforces `vision` capability filtering when an image is attached,
+ * and allows full text-provider fallback when scanning text-only descriptions.
  */
-import { GoogleGenAI } from '@google/genai';
-import { extractGeminiError, repairAndParseJson } from './auditSchemas.ts';
+import { repairAndParseJson } from './auditSchemas.ts';
+import {
+  buildRouteHeaders,
+  resolveKeyPool,
+  selectCandidates,
+  type AiRouterEnv,
+} from '../_shared/aiRouter.ts';
+import {
+  AdapterHttpError,
+  executeTextWithRouter,
+  streamTextWithRouter,
+  type UnifiedContentBlock,
+} from '../_shared/aiAdapters.ts';
+import type { AiCapability } from '../_shared/aiTypes.ts';
 import {
   FOOD_SCAN_MODEL,
   FOOD_SCAN_SCHEMA,
@@ -15,22 +27,22 @@ import {
   type FoodScanRequestPayload,
 } from './foodSchemas.ts';
 
-interface Env {
-  GEMINI_API_KEY?: string;
-}
-
 interface WorkerContext {
   request: Request;
-  env: Env;
+  env: AiRouterEnv;
 }
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const HEARTBEAT_MS = 4000;
 
-function jsonResponse(payload: unknown, status = 200): Response {
+function jsonResponse(payload: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(payload), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...(extraHeaders ?? {}),
+    },
   });
 }
 
@@ -39,14 +51,6 @@ function formatSse(event: string, data: unknown): string {
 }
 
 export async function onRequestPost(context: WorkerContext): Promise<Response> {
-  const apiKey = context.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    return jsonResponse(
-      { error: 'API-ключ Gemini не настроен на сервере. Добавьте GEMINI_API_KEY в настройки окружения.' },
-      503,
-    );
-  }
-
   let body: FoodScanRequestPayload;
   try {
     body = (await context.request.json()) as FoodScanRequestPayload;
@@ -60,10 +64,7 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
 
   const hasImage = imageBase64.length > 0;
   if (!hasImage && !ctx.description) {
-    return jsonResponse(
-      { error: 'Приложите фото блюда или опишите его текстом.' },
-      400,
-    );
+    return jsonResponse({ error: 'Приложите фото блюда или опишите его текстом.' }, 400);
   }
 
   if (hasImage) {
@@ -75,6 +76,20 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
     }
   }
 
+  const capabilities: AiCapability[] = hasImage ? ['vision'] : ['text'];
+  const pool = resolveKeyPool(context.env, context.request);
+  const candidates = selectCandidates(pool, { capabilities });
+  if (candidates.length === 0) {
+    return jsonResponse(
+      {
+        error: hasImage
+          ? 'Нет доступных vision-ключей (Gemini / OpenRouter / Tooken Club / OpenAI / Groq Vision) для анализа фото.'
+          : 'Нет доступных API-ключей ИИ для анализа блюда.',
+      },
+      503,
+    );
+  }
+
   const promptText = buildFoodScanPrompt({
     hasImage,
     description: ctx.description,
@@ -83,7 +98,7 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
     oilLevel: ctx.oilLevel,
   });
 
-  const inputBlocks: Array<{ type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }> = [];
+  const inputBlocks: UnifiedContentBlock[] = [];
   if (hasImage) {
     inputBlocks.push({ type: 'image', mime_type: mimeType, data: imageBase64 });
   }
@@ -91,48 +106,44 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
 
   const thinkingLevel: 'minimal' | 'medium' = body.deepMode === true ? 'medium' : 'minimal';
   const maxOutputTokens = 2200;
-
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  const schemaObj = FOOD_SCAN_SCHEMA as unknown as Record<string, unknown>;
 
   const wantsSse = (context.request.headers.get('accept') ?? '').includes('text/event-stream');
   if (!wantsSse) {
     const startedAt = Date.now();
     try {
-      const interaction = await ai.interactions.create({
-        model: FOOD_SCAN_MODEL,
-        system_instruction: FOOD_SCAN_SYSTEM_INSTRUCTION,
+      const result = await executeTextWithRouter(context.env, pool, {
+        systemInstruction: FOOD_SCAN_SYSTEM_INSTRUCTION,
         input: inputBlocks,
-        generation_config: {
-          thinking_level: thinkingLevel,
-          max_output_tokens: maxOutputTokens,
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: FOOD_SCAN_SCHEMA as unknown as Record<string, unknown>,
-        },
-        store: false,
+        jsonSchema: schemaObj,
+        expectJson: true,
+        thinkingLevel,
+        maxOutputTokens,
+        capabilities,
+        ttfbTimeoutMs: hasImage ? 15_000 : 8_500,
       });
 
-      const rawText = interaction.output_text ?? '';
-      const parsed = repairAndParseJson(rawText);
+      const parsed = repairAndParseJson(result.text);
       if (!parsed.ok) {
-        return jsonResponse({ error: `Ошибка структуры JSON: ${parsed.error}` }, 502);
+        return jsonResponse({ error: `Ошибка структуры JSON: ${parsed.error}`, route: result.meta }, 502, buildRouteHeaders(result.meta));
       }
 
-      return jsonResponse({
-        data: parsed.value,
-        repaired: parsed.repaired,
-        model: FOOD_SCAN_MODEL,
-        durationMs: Date.now() - startedAt,
-        analyzedAt: new Date().toISOString(),
-      });
+      return jsonResponse(
+        {
+          data: parsed.value,
+          repaired: parsed.repaired,
+          model: result.meta.model,
+          route: result.meta,
+          durationMs: Date.now() - startedAt,
+          analyzedAt: new Date().toISOString(),
+        },
+        200,
+        buildRouteHeaders(result.meta),
+      );
     } catch (err: unknown) {
-      const info = extractGeminiError(err);
-      return jsonResponse({ error: info.message, code: info.code }, info.status);
+      const status = err instanceof AdapterHttpError && err.status ? err.status : 502;
+      const message = err instanceof Error ? err.message : 'Ошибка анализа блюда.';
+      return jsonResponse({ error: message }, status);
     }
   }
 
@@ -145,6 +156,8 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
       const startedAt = Date.now();
       let accumulated = '';
       let lastDeltaEmit = 0;
+      let activeModel = candidates[0]?.model ?? FOOD_SCAN_MODEL;
+      let activeProvider = candidates[0]?.provider ?? 'gemini';
 
       const safeEnqueue = (chunk: string) => {
         if (cancelled) return;
@@ -174,7 +187,8 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
         elapsedMs: 0,
         bytes: 0,
         approxTokens: 0,
-        model: FOOD_SCAN_MODEL,
+        provider: activeProvider,
+        model: activeModel,
       }));
 
       heartbeat = setInterval(() => {
@@ -184,53 +198,67 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
           elapsedMs: Date.now() - startedAt,
           bytes: accumulated.length,
           approxTokens: Math.ceil(accumulated.length / 4),
-          model: FOOD_SCAN_MODEL,
+          provider: activeProvider,
+          model: activeModel,
         }));
       }, HEARTBEAT_MS);
 
       try {
-        const aiStream = await ai.interactions.create({
-          model: FOOD_SCAN_MODEL,
-          system_instruction: FOOD_SCAN_SYSTEM_INSTRUCTION,
-          input: inputBlocks,
-          generation_config: {
-            thinking_level: thinkingLevel,
-            max_output_tokens: maxOutputTokens,
+        const result = await streamTextWithRouter(
+          context.env,
+          pool,
+          {
+            systemInstruction: FOOD_SCAN_SYSTEM_INSTRUCTION,
+            input: inputBlocks,
+            jsonSchema: schemaObj,
+            expectJson: true,
+            thinkingLevel,
+            maxOutputTokens,
+            capabilities,
+            ttfbTimeoutMs: hasImage ? 15_000 : 8_500,
           },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: FOOD_SCAN_SCHEMA as unknown as Record<string, unknown>,
-          },
-          stream: true,
-          store: false,
-        });
-
-        for await (const event of aiStream) {
-          if (cancelled) break;
-          if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-            accumulated += event.delta.text;
-            const now = Date.now();
-            if (now - lastDeltaEmit >= 200) {
-              lastDeltaEmit = now;
-              safeEnqueue(formatSse('delta', {
-                stage: 'generating',
-                elapsedMs: now - startedAt,
-                bytes: accumulated.length,
-                approxTokens: Math.ceil(accumulated.length / 4),
+          (event) => {
+            if (cancelled) return;
+            if (event.type === 'failover' && event.failover) {
+              activeModel = event.failover.toModel;
+              activeProvider = event.failover.toProvider;
+              safeEnqueue(formatSse('status', {
+                stage: 'failover',
+                elapsedMs: Date.now() - startedAt,
+                provider: activeProvider,
+                model: activeModel,
+                failover: event.failover,
+                message: `↻ Auto-Failover: ${event.failover.fromProvider} ${event.failover.fromKeyLabel} → ${event.failover.toProvider} ${event.failover.toKeyLabel}`,
               }));
+              return;
             }
-          }
-        }
+            if (event.type === 'text' && event.text) {
+              accumulated += event.text;
+              const now = Date.now();
+              if (now - lastDeltaEmit >= 200) {
+                lastDeltaEmit = now;
+                safeEnqueue(formatSse('delta', {
+                  stage: 'generating',
+                  elapsedMs: now - startedAt,
+                  bytes: accumulated.length,
+                  approxTokens: Math.ceil(accumulated.length / 4),
+                  provider: activeProvider,
+                  model: activeModel,
+                }));
+              }
+            }
+          },
+        );
 
         if (cancelled) return;
-        const parsed = repairAndParseJson(accumulated);
+        const parsed = repairAndParseJson(result.text);
         if (!parsed.ok) {
           safeEnqueue(formatSse('error', {
             status: 502,
             code: 'JSON_PARSE_ERROR',
             message: `Ошибка разбора ответа ИИ: ${parsed.error}`,
             retryable: true,
+            route: result.meta,
           }));
           closeStream();
           return;
@@ -239,19 +267,21 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
         safeEnqueue(formatSse('complete', {
           data: parsed.value,
           repaired: parsed.repaired,
-          model: FOOD_SCAN_MODEL,
+          model: result.meta.model,
+          route: result.meta,
           durationMs: Date.now() - startedAt,
           bytes: accumulated.length,
           approxTokens: Math.ceil(accumulated.length / 4),
           analyzedAt: new Date().toISOString(),
         }));
       } catch (err: unknown) {
-        const info = extractGeminiError(err);
+        const status = err instanceof AdapterHttpError && err.status ? err.status : 502;
+        const msg = err instanceof Error ? err.message : 'Ошибка анализа блюда.';
         safeEnqueue(formatSse('error', {
-          status: info.status,
-          code: info.code,
-          message: info.message,
-          retryable: info.retryable,
+          status,
+          code: status === 429 ? 'RATE_LIMIT' : status === 401 ? 'AUTH_ERROR' : 'UPSTREAM_ERROR',
+          message: msg,
+          retryable: status === 429 || status >= 500,
         }));
       } finally {
         closeStream();

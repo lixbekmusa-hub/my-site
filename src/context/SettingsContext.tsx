@@ -12,7 +12,16 @@ export type DensityMode = 'comfortable' | 'compact';
 export type MonoFontId = 'JetBrains Mono' | 'Fira Code' | 'Geist Mono';
 export type AnimationLevel = 'max' | 'balanced' | 'performance';
 export type AiPersonaId = 'mentor' | 'sensei' | 'senior';
-export type AiProviderId = 'gemini' | 'openai' | 'deepseek' | 'groq';
+export type AiProviderId =
+  | 'gemini'
+  | 'groq'
+  | 'openrouter'
+  | 'tooken'
+  | 'cloudflare'
+  | 'nvidia'
+  | 'cohere'
+  | 'openai'
+  | 'deepseek';
 export type CanvasFpsLimit = 30 | 60;
 
 export interface NetGuardSettings {
@@ -54,7 +63,17 @@ const VALID_THEMES = new Set<ThemeId>(['cyber-milk', 'cyber-obsidian', 'crimson-
 const VALID_FONTS = new Set<MonoFontId>(['JetBrains Mono', 'Fira Code', 'Geist Mono']);
 const VALID_ANIM_LEVELS = new Set<AnimationLevel>(['max', 'balanced', 'performance']);
 const VALID_PERSONAS = new Set<AiPersonaId>(['mentor', 'sensei', 'senior']);
-const VALID_PROVIDERS = new Set<AiProviderId>(['gemini', 'openai', 'deepseek', 'groq']);
+const VALID_PROVIDERS = new Set<AiProviderId>([
+  'gemini',
+  'groq',
+  'openrouter',
+  'tooken',
+  'cloudflare',
+  'nvidia',
+  'cohere',
+  'openai',
+  'deepseek',
+]);
 
 function monoFontStack(font: MonoFontId): string {
   return `"${font}", ui-monospace, SFMono-Regular, Menlo, monospace`;

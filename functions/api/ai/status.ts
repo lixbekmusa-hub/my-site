@@ -1,32 +1,43 @@
 /**
  * Cloudflare Pages Function: GET /api/ai/status
+ * Powered by the unified Multi-Key & Multi-Provider AI Router (kept for backward compatibility).
  */
-
-interface Env {
-  GEMINI_API_KEY?: string;
-  OPENAI_API_KEY?: string;
-  DEEPSEEK_API_KEY?: string;
-  GROQ_API_KEY?: string;
-}
+import { buildProvidersSnapshot, resolveKeyPool, type AiRouterEnv } from '../_shared/aiRouter.ts';
 
 interface PagesContext {
-  env: Env;
+  request?: Request;
+  env: AiRouterEnv;
 }
 
 export async function onRequestGet(context: PagesContext): Promise<Response> {
+  const pool = resolveKeyPool(context.env, context.request);
+  const snap = buildProvidersSnapshot(pool);
+  const providers: Record<string, {
+    configured: boolean;
+    model: string;
+    pingModel?: string;
+    envVar: string;
+    keyCount: number;
+    healthyCount: number;
+  }> = {};
+
+  for (const p of snap.providers) {
+    providers[p.id] = {
+      configured: p.totalActiveKeyCount > 0,
+      model: p.selectedModel,
+      ...(p.id === 'gemini' ? { pingModel: 'gemini-3.5-flash-lite' } : {}),
+      envVar: p.envVars[1] ?? p.envVars[0],
+      keyCount: p.totalActiveKeyCount,
+      healthyCount: p.healthyKeyCount,
+    };
+  }
+
   return new Response(
     JSON.stringify({
-      providers: {
-        gemini: {
-          configured: Boolean(context.env.GEMINI_API_KEY?.trim()),
-          model: 'gemini-helium',
-          pingModel: 'gemini-3.5-flash-lite',
-          envVar: 'GEMINI_API_KEY',
-        },
-        openai: { configured: Boolean(context.env.OPENAI_API_KEY?.trim()), model: 'gpt-4o-mini', envVar: 'OPENAI_API_KEY' },
-        deepseek: { configured: Boolean(context.env.DEEPSEEK_API_KEY?.trim()), model: 'deepseek-flash', envVar: 'DEEPSEEK_API_KEY' },
-        groq: { configured: Boolean(context.env.GROQ_API_KEY?.trim()), model: 'openai/gpt-oss-20b', envVar: 'GROQ_API_KEY' },
-      },
+      providers,
+      autoFailover: snap.autoFailover,
+      strategy: snap.strategy,
+      providerOrder: snap.providerOrder,
     }),
     {
       status: 200,

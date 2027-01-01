@@ -18,6 +18,11 @@ import {
 } from '../functions/api/agent/tts.ts';
 import { onRequestGet as handleAiStatus } from '../functions/api/ai/status.ts';
 import { onRequestPost as handleAiPing } from '../functions/api/ai/ping.ts';
+import {
+  onRequestGet as handleProvidersGet,
+  onRequestPost as handleProvidersPost,
+} from '../functions/api/agent/providers.ts';
+import type { AiRouterEnv, CloudflareAiBinding, KvNamespaceLike } from '../functions/api/_shared/aiRouter.ts';
 import { onRequestGet as handleSyncStatus } from '../functions/api/sync/status.ts';
 import { checkOptionalAccessToken, checkRateLimit } from '../functions/api/_security.ts';
 
@@ -25,15 +30,32 @@ interface AssetsBinding {
   fetch(request: Request): Promise<Response>;
 }
 
-export interface WorkerEnv {
+export interface WorkerEnv extends AiRouterEnv {
   ASSETS: AssetsBinding;
   DB?: unknown;
   MEDIA?: unknown;
+  AI?: CloudflareAiBinding;
+  AI_HEALTH_KV?: KvNamespaceLike;
   API_ACCESS_TOKEN?: string;
   GEMINI_API_KEY?: string;
-  OPENAI_API_KEY?: string;
-  DEEPSEEK_API_KEY?: string;
+  GEMINI_API_KEYS?: string;
   GROQ_API_KEY?: string;
+  GROQ_API_KEYS?: string;
+  OPENROUTER_API_KEY?: string;
+  OPENROUTER_API_KEYS?: string;
+  TOOKEN_API_KEY?: string;
+  TOOKEN_API_KEYS?: string;
+  CF_AI_API_TOKEN?: string;
+  CF_AI_API_TOKENS?: string;
+  CF_ACCOUNT_ID?: string;
+  NVIDIA_API_KEY?: string;
+  NVIDIA_API_KEYS?: string;
+  COHERE_API_KEY?: string;
+  COHERE_API_KEYS?: string;
+  OPENAI_API_KEY?: string;
+  OPENAI_API_KEYS?: string;
+  DEEPSEEK_API_KEY?: string;
+  DEEPSEEK_API_KEYS?: string;
   FISH_AUDIO_API_KEY?: string;
   ELEVENLABS_API_KEY?: string;
 }
@@ -70,7 +92,11 @@ export default {
 
     if (pathname === '/api/ai/status') {
       if (method !== 'GET') return jsonError('Method Not Allowed', 405, 'GET');
-      return handleAiStatus({ env });
+      return handleAiStatus({ request, env });
+    }
+
+    if (pathname === '/api/agent/providers' && method === 'GET') {
+      return handleProvidersGet({ request, env });
     }
 
     if (pathname === '/api/agent/tts/status') {
@@ -140,9 +166,16 @@ export default {
       return handleAgentTts({ request, env });
     }
 
+    if (pathname === '/api/agent/providers') {
+      if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'GET, POST');
+      const rl = checkRateLimit(request, 'agent-providers', 30, 60_000);
+      if (!rl.ok) return rl.response;
+      return handleProvidersPost({ request, env });
+    }
+
     if (pathname === '/api/ai/ping') {
       if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
-      const rl = checkRateLimit(request, 'ai-ping', 15, 60_000);
+      const rl = checkRateLimit(request, 'ai-ping', 25, 60_000);
       if (!rl.ok) return rl.response;
       return handleAiPing({ request, env });
     }

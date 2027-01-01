@@ -177,6 +177,7 @@ export interface FaceAuditRecord {
   angle: 'front' | 'left' | 'right';
   analyzedAt: string;
   model: string;
+  routeMeta?: import('../../services/aiRouterClient').AiRouteMeta;
   edemaScore: number; // 0..10 (lower = better, derived as 10 - debloat for legacy achievements)
   jawlineScore: number; // 0..10
   postureScore: number; // 0..10

@@ -1,4 +1,5 @@
 import type { EdemaRisk, FoodTier } from '../data/foodCatalog';
+import { buildAiRouterHeaders, type AiRouteMeta } from './aiRouterClient';
 
 export type FoodCuisine = 'home' | 'cafe' | 'fastfood';
 export type FoodPlateSize = 'small' | 'medium' | 'large';
@@ -45,6 +46,7 @@ export interface FoodScanResult {
   model: string;
   analyzedAt: string;
   durationMs: number;
+  routeMeta?: AiRouteMeta;
 }
 
 export interface FoodScanHistoryItem {
@@ -55,11 +57,12 @@ export interface FoodScanHistoryItem {
 }
 
 export interface FoodScanProgressEvent {
-  stage: 'connecting' | 'analyzing' | 'generating';
+  stage: 'connecting' | 'analyzing' | 'generating' | 'failover';
   elapsedMs: number;
   bytes: number;
   approxTokens: number;
   model?: string;
+  message?: string;
 }
 
 export interface CompressedFoodImage {
@@ -215,7 +218,7 @@ interface RawFoodPayload {
 
 function normalizeFoodResult(
   raw: RawFoodPayload,
-  meta: { model: string; analyzedAt: string; durationMs: number },
+  meta: { model: string; analyzedAt: string; durationMs: number; routeMeta?: AiRouteMeta },
 ): FoodScanResult {
   const components: FoodScanComponent[] = Array.isArray(raw.components)
     ? raw.components
@@ -297,6 +300,7 @@ function normalizeFoodResult(
     model: meta.model,
     analyzedAt: meta.analyzedAt,
     durationMs: meta.durationMs,
+    routeMeta: meta.routeMeta,
   };
 }
 
@@ -344,6 +348,7 @@ export async function runFoodScan(input: {
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'text/event-stream',
+        ...buildAiRouterHeaders(),
       },
       signal: controller.signal,
       body: JSON.stringify({
@@ -374,6 +379,7 @@ export async function runFoodScan(input: {
         model?: string;
         analyzedAt?: string;
         durationMs?: number;
+        route?: AiRouteMeta;
         error?: string;
       };
       if (!plain.data) {
@@ -383,6 +389,7 @@ export async function runFoodScan(input: {
         model: plain.model ?? 'gemini-helium',
         analyzedAt: plain.analyzedAt ?? new Date().toISOString(),
         durationMs: plain.durationMs ?? 0,
+        routeMeta: plain.route,
       });
     }
 
@@ -394,6 +401,7 @@ export async function runFoodScan(input: {
       model?: string;
       analyzedAt?: string;
       durationMs?: number;
+      route?: AiRouteMeta;
     } | null = null;
     let streamError: string | null = null;
 
@@ -424,9 +432,10 @@ export async function runFoodScan(input: {
           bytes: typeof parsed.bytes === 'number' ? parsed.bytes : 0,
           approxTokens: typeof parsed.approxTokens === 'number' ? parsed.approxTokens : 0,
           model: typeof parsed.model === 'string' ? parsed.model : undefined,
+          message: typeof parsed.message === 'string' ? parsed.message : undefined,
         });
       } else if (eventName === 'complete') {
-        completed = parsed as { data: RawFoodPayload; model?: string; analyzedAt?: string; durationMs?: number };
+        completed = parsed as { data: RawFoodPayload; model?: string; analyzedAt?: string; durationMs?: number; route?: AiRouteMeta };
       } else if (eventName === 'error') {
         streamError = typeof parsed.message === 'string' ? parsed.message : 'Ошибка ИИ при анализе блюда.';
       }
@@ -449,10 +458,12 @@ export async function runFoodScan(input: {
     if (streamError) throw new Error(streamError);
     if (!completed) throw new Error('Поток ответа завершился преждевременно. Повторите попытку.');
 
-    return normalizeFoodResult((completed as { data: RawFoodPayload }).data, {
-      model: (completed as { model?: string }).model ?? 'gemini-helium',
-      analyzedAt: (completed as { analyzedAt?: string }).analyzedAt ?? new Date().toISOString(),
-      durationMs: (completed as { durationMs?: number }).durationMs ?? 0,
+    const done = completed as { data: RawFoodPayload; model?: string; analyzedAt?: string; durationMs?: number; route?: AiRouteMeta };
+    return normalizeFoodResult(done.data, {
+      model: done.model ?? 'gemini-helium',
+      analyzedAt: done.analyzedAt ?? new Date().toISOString(),
+      durationMs: done.durationMs ?? 0,
+      routeMeta: done.route,
     });
   } catch (err: unknown) {
     if (err instanceof DOMException && err.name === 'AbortError') {

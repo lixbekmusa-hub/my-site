@@ -14,6 +14,13 @@
 import { GoogleGenAI } from '@google/genai';
 import { extractGeminiError } from '../health/auditSchemas.ts';
 import {
+  recordKeyFailure,
+  recordKeySuccess,
+  resolveKeyPool,
+  selectCandidates,
+  type AiRouterEnv,
+} from '../_shared/aiRouter.ts';
+import {
   EDGE_HTTPS_UPGRADE_URL,
   EDGE_ORIGIN,
   EDGE_SEC_MS_GEC_VERSION,
@@ -34,7 +41,7 @@ export type EdgeNodeSynthesizeFn = (params: {
   timeoutMs: number;
 }) => Promise<{ ok: true; bytes: Uint8Array } | { ok: false; status: number; reason: string }>;
 
-export interface CloudTtsEnv {
+export interface CloudTtsEnv extends AiRouterEnv {
   GEMINI_API_KEY?: string;
   OPENAI_API_KEY?: string;
   FISH_AUDIO_API_KEY?: string;
@@ -1832,69 +1839,94 @@ async function synthesizeOpenAiTts(
   character: VoiceCharacterMode,
   gender: unknown,
   env: CloudTtsEnv,
+  request?: Request,
 ): Promise<StepResult> {
-  const apiKey = env.OPENAI_API_KEY?.trim();
-  if (!apiKey) {
+  const pool = resolveKeyPool(env, request);
+  const ttsSlots = [
+    ...selectCandidates(pool, { capabilities: ['tts'], preferredProvider: 'openai' }).filter((s) => s.provider === 'openai'),
+    ...selectCandidates(pool, { capabilities: ['tts'], preferredProvider: 'tooken' }).filter((s) => s.provider === 'tooken'),
+  ];
+  if (ttsSlots.length === 0) {
     return { ok: false, provider: 'openai_tts', status: 503, reason: 'NO_OPENAI_API_KEY', latencyMs: 0 };
   }
-  const startedAt = Date.now();
   const voice = pickOpenAiVoice(character, gender);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), OPENAI_TIMEOUT_MS);
+  let lastResult: StepResult = { ok: false, provider: 'openai_tts', status: 503, reason: 'ALL_TTS_KEYS_FAILED', latencyMs: 0 };
 
-  try {
-    const upstream = await fetch(OPENAI_TTS_ENDPOINT, {
-      method: 'POST',
-      redirect: 'manual',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'gpt-4o-mini-tts',
-        voice,
-        input: text,
-        response_format: 'mp3',
-        instructions:
-          character === 'wise_male'
-            ? 'Speak calmly, deeply, warmly and wisely in Russian, rich baritone mentor tone.'
-            : 'Speak warmly, softly, tenderly and naturally in Russian, caring friendly tone.',
-      }),
-      signal: controller.signal,
-    });
-    const latencyMs = Date.now() - startedAt;
-    if (isRedirectStatus(upstream.status)) {
-      return { ok: false, provider: 'openai_tts', status: 502, reason: `REDIRECT_${upstream.status}`, latencyMs };
+  for (const slot of ttsSlots) {
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), OPENAI_TIMEOUT_MS);
+    const endpoint = slot.provider === 'tooken'
+      ? `${slot.baseUrl.replace(/\/+$/, '')}/audio/speech`
+      : OPENAI_TTS_ENDPOINT;
+    const model = slot.provider === 'tooken' ? 'tts-1' : 'gpt-4o-mini-tts';
+
+    try {
+      const upstream = await fetch(endpoint, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          Authorization: `Bearer ${slot.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          voice,
+          input: text,
+          response_format: 'mp3',
+          ...(slot.provider === 'openai'
+            ? {
+                instructions:
+                  character === 'wise_male'
+                    ? 'Speak calmly, deeply, warmly and wisely in Russian, rich baritone mentor tone.'
+                    : 'Speak warmly, softly, tenderly and naturally in Russian, caring friendly tone.',
+              }
+            : {}),
+        }),
+        signal: controller.signal,
+      });
+      const latencyMs = Date.now() - startedAt;
+      if (isRedirectStatus(upstream.status)) {
+        lastResult = { ok: false, provider: 'openai_tts', status: 502, reason: `REDIRECT_${upstream.status}`, latencyMs };
+        continue;
+      }
+      if (!upstream.ok) {
+        recordKeyFailure(slot, upstream.status, `TTS HTTP ${upstream.status}`, latencyMs, upstream.headers, env);
+        lastResult = { ok: false, provider: 'openai_tts', status: upstream.status, reason: `HTTP_${upstream.status}`, latencyMs };
+        continue;
+      }
+      const buf = new Uint8Array(await upstream.arrayBuffer());
+      const normalized = normalizePlayableAudio(buf, upstream.headers.get('content-type') || 'audio/mpeg', false);
+      if (!normalized) {
+        lastResult = { ok: false, provider: 'openai_tts', status: 502, reason: 'INVALID_MP3', latencyMs };
+        continue;
+      }
+      recordKeySuccess(slot, latencyMs, latencyMs, upstream.headers);
+      return {
+        ok: true,
+        provider: 'openai_tts',
+        voiceName: `${slot.provider}:${voice}`,
+        bitrate: 'MP3-HD',
+        bytes: normalized.bytes,
+        mimeType: normalized.mimeType,
+        latencyMs,
+      };
+    } catch (err: unknown) {
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      const latencyMs = Date.now() - startedAt;
+      recordKeyFailure(slot, isAbort ? 504 : 502, isAbort ? 'TIMEOUT_5S' : 'NETWORK_ERR', latencyMs, null, env);
+      lastResult = {
+        ok: false,
+        provider: 'openai_tts',
+        status: isAbort ? 504 : 502,
+        reason: isAbort ? 'TIMEOUT_5S' : 'NETWORK_ERR',
+        latencyMs,
+      };
+    } finally {
+      clearTimeout(timer);
     }
-    if (!upstream.ok) {
-      return { ok: false, provider: 'openai_tts', status: upstream.status, reason: `HTTP_${upstream.status}`, latencyMs };
-    }
-    const buf = new Uint8Array(await upstream.arrayBuffer());
-    const normalized = normalizePlayableAudio(buf, upstream.headers.get('content-type') || 'audio/mpeg', false);
-    if (!normalized) {
-      return { ok: false, provider: 'openai_tts', status: 502, reason: 'INVALID_MP3', latencyMs };
-    }
-    return {
-      ok: true,
-      provider: 'openai_tts',
-      voiceName: voice,
-      bitrate: 'MP3-HD',
-      bytes: normalized.bytes,
-      mimeType: normalized.mimeType,
-      latencyMs,
-    };
-  } catch (err: unknown) {
-    const isAbort = err instanceof Error && err.name === 'AbortError';
-    return {
-      ok: false,
-      provider: 'openai_tts',
-      status: isAbort ? 504 : 502,
-      reason: isAbort ? 'TIMEOUT_5S' : 'NETWORK_ERR',
-      latencyMs: Date.now() - startedAt,
-    };
-  } finally {
-    clearTimeout(timer);
   }
+  return lastResult;
 }
 
 async function synthesizeExternal(
@@ -2098,7 +2130,16 @@ export async function handleCloudTtsStatusRequest(env: CloudTtsEnv): Promise<Res
 export async function handleCloudTtsSynthesize(
   rawBody: unknown,
   env: CloudTtsEnv,
+  request?: Request,
 ): Promise<Response> {
+  // Multi-key pool lookup for Gemini TTS rotation
+  const pool = resolveKeyPool(env, request);
+  const geminiPoolSlots = selectCandidates(pool, { capabilities: ['tts'], preferredProvider: 'gemini' })
+    .filter((s) => s.provider === 'gemini');
+  const firstHealthyGemini = geminiPoolSlots[0];
+  const effectiveEnv: CloudTtsEnv = firstHealthyGemini
+    ? { ...env, GEMINI_API_KEY: firstHealthyGemini.apiKey }
+    : env;
   const body = rawBody && typeof rawBody === 'object' ? (rawBody as Record<string, unknown>) : {};
   const providerRaw = body.provider ?? 'auto';
   const allowed = new Set<string>([
@@ -2177,12 +2218,12 @@ export async function handleCloudTtsSynthesize(
       );
     }
   } else if (requestedProvider === 'openai_tts') {
-    const { response, res } = await tryStep(() => synthesizeOpenAiTts(text, character, body.gender, env));
+    const { response, res } = await tryStep(() => synthesizeOpenAiTts(text, character, body.gender, effectiveEnv, request));
     if (response) return response;
     if (strictProvider) {
       return jsonResponse(
         {
-          error: `OpenAI TTS недоступен (${res.ok ? '' : res.reason}). Тихая подмена отключена.`,
+          error: `OpenAI/Tooken TTS недоступен (${res.ok ? '' : res.reason}). Тихая подмена отключена.`,
           code: res.ok ? 'ERROR' : res.reason,
           status: res.ok ? 200 : res.status,
           attempts,
@@ -2192,10 +2233,28 @@ export async function handleCloudTtsSynthesize(
       );
     }
   } else if (requestedProvider === 'gemini_tts') {
-    const { response, res } = await tryStep(() =>
-      synthesizeGeminiTts(text, character, body.gender, femaleGeminiVoice, requestedGeminiVoice, env),
-    );
-    if (response) return response;
+    let lastGeminiStep: StepResult | null = null;
+    const keysToTry = geminiPoolSlots.length > 0 ? geminiPoolSlots : [null];
+    for (const gSlot of keysToTry) {
+      const slotEnv = gSlot ? { ...effectiveEnv, GEMINI_API_KEY: gSlot.apiKey } : effectiveEnv;
+      const attemptStarted = Date.now();
+      const { response, res } = await tryStep(() =>
+        synthesizeGeminiTts(text, character, body.gender, femaleGeminiVoice, requestedGeminiVoice, slotEnv),
+      );
+      if (response) {
+        if (gSlot) recordKeySuccess(gSlot, Date.now() - attemptStarted, Date.now() - attemptStarted);
+        return response;
+      }
+      lastGeminiStep = res;
+      if (gSlot && !res.ok && (res.status === 429 || res.status === 401 || res.status === 402 || res.status === 503)) {
+        recordKeyFailure(gSlot, res.status, res.reason, Date.now() - attemptStarted, null, env);
+        // Reset module-level single-key cache so next key in pool is tried immediately
+        unavailableUntil.delete('gemini_tts');
+        continue;
+      }
+      break;
+    }
+    const res = lastGeminiStep ?? { ok: false as const, provider: 'gemini_tts' as const, status: 503, reason: 'NO_GEMINI_API_KEY', latencyMs: 0 };
     if (strictProvider) {
       const reasonCode = res.ok ? 'ERROR' : res.reason;
       const status = res.ok ? 502 : Math.max(400, Math.min(599, res.status));
@@ -2270,8 +2329,8 @@ export async function handleCloudTtsSynthesize(
     }
   }
 
-  if (requestedProvider !== 'openai_tts' && env.OPENAI_API_KEY?.trim()) {
-    const { response } = await tryStep(() => synthesizeOpenAiTts(text, character, body.gender, env));
+  if (requestedProvider !== 'openai_tts') {
+    const { response } = await tryStep(() => synthesizeOpenAiTts(text, character, body.gender, effectiveEnv, request));
     if (response) return response;
   }
 
@@ -2308,5 +2367,5 @@ export async function onRequestPost(context: {
   } catch {
     return jsonResponse({ error: 'Некорректное JSON-тело запроса.', code: 'INVALID_JSON' }, 400);
   }
-  return handleCloudTtsSynthesize(body, context.env);
+  return handleCloudTtsSynthesize(body, context.env, context.request);
 }

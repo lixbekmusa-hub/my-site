@@ -3,7 +3,16 @@
  * Actions: ocr_batch | transcribe_chunk | map_chunk | blueprint
  * Streams SSE with `: keepalive` heartbeats every 4s to prevent Cloudflare 524 timeouts.
  */
-import { GoogleGenAI } from '@google/genai';
+import {
+  resolveKeyPool,
+  selectCandidates,
+  type AiRouterEnv,
+} from '../_shared/aiRouter.ts';
+import {
+  AdapterHttpError,
+  streamTextWithRouter,
+} from '../_shared/aiAdapters.ts';
+import type { AiCapability } from '../_shared/aiTypes.ts';
 import {
   BLUEPRINT_SCHEMA,
   BLUEPRINT_SYSTEM_INSTRUCTION,
@@ -14,7 +23,6 @@ import {
   STUDY_AI_MODEL,
   TRANSCRIBE_SCHEMA,
   TRANSCRIBE_SYSTEM_INSTRUCTION,
-  extractGeminiError,
   formatMmSs,
   repairAndParseJson,
   resolveBlueprintThinkingLevel,
@@ -24,13 +32,9 @@ import {
   type StudyThinkingLevel,
 } from './studySchemas.ts';
 
-interface Env {
-  GEMINI_API_KEY?: string;
-}
-
 interface PagesContext {
   request: Request;
-  env: Env;
+  env: AiRouterEnv;
 }
 
 const HEARTBEAT_MS = 4000;
@@ -106,14 +110,6 @@ type InputBlock =
   | { type: 'audio'; mime_type: string; data: string };
 
 export async function onRequestPost(context: PagesContext): Promise<Response> {
-  const apiKey = context.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    return jsonResponse(
-      { error: 'API-ключ Gemini не настроен на сервере. Добавьте GEMINI_API_KEY в переменные окружения.' },
-      503,
-    );
-  }
-
   let body: AnalyzeBody;
   try {
     body = (await context.request.json()) as AnalyzeBody;
@@ -122,6 +118,19 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   }
 
   const action = safeAction(body.action);
+  const capabilities: AiCapability[] =
+    action === 'ocr_batch' ? ['vision']
+      : action === 'transcribe_chunk' ? ['audio']
+        : ['text'];
+
+  const pool = resolveKeyPool(context.env, context.request);
+  const candidates = selectCandidates(pool, { capabilities });
+  if (candidates.length === 0) {
+    return jsonResponse(
+      { error: `Нет доступных ключей ИИ для ${action} (${capabilities.join(', ')}). Настройте пул в «Настройки → Провайдеры ИИ».` },
+      503,
+    );
+  }
   const sourceKind = normalizeSourceKind(body.sourceKind);
   const depth = normalizeDepth(body.depth);
   const titleHint = typeof body.title === 'string' ? body.title.trim().slice(0, 160) : '';
@@ -267,11 +276,6 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     ];
   }
 
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-
   const encoder = new TextEncoder();
   let cancelled = false;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -282,6 +286,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       let accumulated = '';
       let thoughtTicks = 0;
       let lastDeltaEmit = 0;
+      let activeModel = candidates[0]?.model ?? STUDY_AI_MODEL;
+      let activeProvider = candidates[0]?.provider ?? 'gemini';
 
       const safeEnqueue = (chunk: string) => {
         if (cancelled) return;
@@ -313,7 +319,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         elapsedMs: 0,
         bytes: 0,
         approxTokens: 0,
-        model: STUDY_AI_MODEL,
+        provider: activeProvider,
+        model: activeModel,
       }));
 
       heartbeat = setInterval(() => {
@@ -326,33 +333,48 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           bytes: accumulated.length,
           approxTokens: Math.ceil(accumulated.length / 4),
           thoughtTicks,
-          model: STUDY_AI_MODEL,
+          provider: activeProvider,
+          model: activeModel,
         }));
       }, HEARTBEAT_MS);
 
       try {
-        const aiStream = await ai.interactions.create({
-          model: STUDY_AI_MODEL,
-          system_instruction: systemInstruction,
-          input: inputBlocks,
-          generation_config: {
-            thinking_level: thinkingLevel,
-            max_output_tokens: maxOutputTokens,
+        const result = await streamTextWithRouter(
+          context.env,
+          pool,
+          {
+            systemInstruction,
+            input: inputBlocks,
+            jsonSchema: schema,
+            expectJson: true,
+            thinkingLevel,
+            maxOutputTokens,
+            capabilities,
+            ttfbTimeoutMs: action === 'blueprint' ? 18_000 : 12_000,
           },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema,
-          },
-          stream: true,
-          store: false,
-        });
-
-        for await (const event of aiStream) {
-          if (cancelled) break;
-          if (event.event_type === 'step.delta') {
-            if (event.delta.type === 'text' && event.delta.text) {
-              accumulated += event.delta.text;
+          (event) => {
+            if (cancelled) return;
+            if (event.type === 'failover' && event.failover) {
+              activeModel = event.failover.toModel;
+              activeProvider = event.failover.toProvider;
+              safeEnqueue(formatSse('status', {
+                action,
+                stage: 'failover',
+                thinkingLevel,
+                elapsedMs: Date.now() - startedAt,
+                provider: activeProvider,
+                model: activeModel,
+                failover: event.failover,
+                message: `↻ Auto-Failover: ${event.failover.fromProvider} ${event.failover.fromKeyLabel} → ${event.failover.toProvider} ${event.failover.toKeyLabel}`,
+              }));
+              return;
+            }
+            if (event.type === 'thought') {
+              thoughtTicks += 1;
+              return;
+            }
+            if (event.type === 'text' && event.text) {
+              accumulated += event.text;
               const now = Date.now();
               if (now - lastDeltaEmit >= 250) {
                 lastDeltaEmit = now;
@@ -363,16 +385,16 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                   elapsedMs: now - startedAt,
                   bytes: accumulated.length,
                   approxTokens: Math.ceil(accumulated.length / 4),
+                  provider: activeProvider,
+                  model: activeModel,
                 }));
               }
-            } else if (event.delta.type === 'thought_summary') {
-              thoughtTicks += 1;
             }
-          }
-        }
+          },
+        );
 
         if (cancelled) return;
-        const parsed = repairAndParseJson(accumulated);
+        const parsed = repairAndParseJson(result.text);
         if (!parsed.ok) {
           safeEnqueue(formatSse('error', {
             action,
@@ -380,6 +402,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             code: 'JSON_PARSE_ERROR',
             message: `Ошибка структуры JSON (${action}): ${parsed.error}`,
             retryable: true,
+            route: result.meta,
           }));
           closeStream();
           return;
@@ -390,19 +413,21 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           data: parsed.value,
           repaired: parsed.repaired,
           thinkingLevel,
-          model: STUDY_AI_MODEL,
+          model: result.meta.model,
+          route: result.meta,
           durationMs: Date.now() - startedAt,
           bytes: accumulated.length,
           approxTokens: Math.ceil(accumulated.length / 4),
         }));
       } catch (err: unknown) {
-        const info = extractGeminiError(err);
+        const status = err instanceof AdapterHttpError && err.status ? err.status : 502;
+        const message = err instanceof Error ? err.message : 'Ошибка анализа учебного материала.';
         safeEnqueue(formatSse('error', {
           action,
-          status: info.status,
-          code: info.code,
-          message: info.message,
-          retryable: info.retryable,
+          status,
+          code: status === 429 ? 'RATE_LIMIT' : status === 401 ? 'AUTH_ERROR' : 'UPSTREAM_ERROR',
+          message,
+          retryable: status === 429 || status >= 500,
         }));
       } finally {
         closeStream();

@@ -9,6 +9,7 @@ import {
   type StudyDepthMode,
   type StudySourceKind,
 } from '../../functions/api/study/studySchemas';
+import { buildAiRouterHeaders } from './aiRouterClient';
 import {
   extractAudioChunksClient,
   extractPdfClient,
@@ -72,7 +73,7 @@ async function postSseJson<T>(
   try {
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...buildAiRouterHeaders() },
       body: JSON.stringify(payload),
       signal: controller.signal,
     });

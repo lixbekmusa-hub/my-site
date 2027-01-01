@@ -21,6 +21,11 @@ import { onRequestPost as handleWeeklyReview } from './functions/api/agent/weekl
 import { onRequestGet as handleAiStatus } from './functions/api/ai/status.ts';
 import { onRequestPost as handleAiPing } from './functions/api/ai/ping.ts';
 import { onRequestGet as handleSyncStatus } from './functions/api/sync/status.ts';
+import {
+  onRequestGet as handleProvidersGet,
+  onRequestPost as handleProvidersPost,
+} from './functions/api/agent/providers.ts';
+import type { AiRouterEnv } from './functions/api/_shared/aiRouter.ts';
 import { checkOptionalAccessToken, checkRateLimit } from './functions/api/_security.ts';
 import {
   EDGE_OUTPUT_FORMAT,
@@ -243,16 +248,49 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-function getEnv() {
-  return {
+function getEnv(): AiRouterEnv {
+  const out: AiRouterEnv = {
     GEMINI_API_KEY: process.env.GEMINI_API_KEY,
-    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
-    DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY,
+    GEMINI_API_KEYS: process.env.GEMINI_API_KEYS,
     GROQ_API_KEY: process.env.GROQ_API_KEY,
+    GROQ_API_KEYS: process.env.GROQ_API_KEYS,
+    OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+    OPENROUTER_API_KEYS: process.env.OPENROUTER_API_KEYS,
+    TOOKEN_API_KEY: process.env.TOOKEN_API_KEY,
+    TOOKEN_API_KEYS: process.env.TOOKEN_API_KEYS,
+    CF_AI_API_TOKEN: process.env.CF_AI_API_TOKEN,
+    CF_AI_API_TOKENS: process.env.CF_AI_API_TOKENS,
+    CF_ACCOUNT_ID: process.env.CF_ACCOUNT_ID,
+    NVIDIA_API_KEY: process.env.NVIDIA_API_KEY,
+    NVIDIA_API_KEYS: process.env.NVIDIA_API_KEYS,
+    COHERE_API_KEY: process.env.COHERE_API_KEY,
+    COHERE_API_KEYS: process.env.COHERE_API_KEYS,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+    OPENAI_API_KEYS: process.env.OPENAI_API_KEYS,
+    DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY,
+    DEEPSEEK_API_KEYS: process.env.DEEPSEEK_API_KEYS,
     FISH_AUDIO_API_KEY: process.env.FISH_AUDIO_API_KEY,
     ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY,
     API_ACCESS_TOKEN: process.env.API_ACCESS_TOKEN,
   };
+  const prefixes = [
+    'GEMINI_API_KEY',
+    'GROQ_API_KEY',
+    'OPENROUTER_API_KEY',
+    'TOOKEN_API_KEY',
+    'CF_AI_API_TOKEN',
+    'NVIDIA_API_KEY',
+    'COHERE_API_KEY',
+    'OPENAI_API_KEY',
+    'DEEPSEEK_API_KEY',
+  ];
+  for (const prefix of prefixes) {
+    for (let i = 1; i <= 20; i += 1) {
+      const name = `${prefix}_${i}`;
+      if (process.env[name]) out[name] = process.env[name];
+    }
+  }
+  return out;
 }
 
 function toWebRequest(req: ExpressReq): Request {
@@ -336,12 +374,25 @@ async function startServer() {
     void handleSyncStatus({ env: getEnv() }).then((out) => sendWebResponse(out, res));
   });
 
-  app.get('/api/ai/status', (_req, res) => {
-    void handleAiStatus({ env: getEnv() }).then((out) => sendWebResponse(out, res));
+  app.get('/api/ai/status', (req, res) => {
+    void handleAiStatus({ request: toWebRequest(req), env: getEnv() }).then((out) => sendWebResponse(out, res));
+  });
+
+  app.get('/api/agent/providers', (req, res) => {
+    void handleProvidersGet({ request: toWebRequest(req), env: getEnv() }).then((out) => sendWebResponse(out, res));
+  });
+
+  app.post('/api/agent/providers', (req, res) => {
+    const blocked = guardPost(req, 'agent-providers', 30);
+    if (blocked) {
+      void sendWebResponse(blocked, res);
+      return;
+    }
+    void handleProvidersPost({ request: toWebRequest(req), env: getEnv() }).then((out) => sendWebResponse(out, res));
   });
 
   app.post('/api/ai/ping', (req, res) => {
-    const blocked = guardPost(req, 'ai-ping', 15);
+    const blocked = guardPost(req, 'ai-ping', 25);
     if (blocked) {
       void sendWebResponse(blocked, res);
       return;
@@ -424,10 +475,14 @@ async function startServer() {
       await sendWebResponse(blocked, res);
       return;
     }
-    const out = await handleCloudTtsSynthesize(req.body, {
-      ...getEnv(),
-      edgeSynthesizeNode,
-    });
+    const out = await handleCloudTtsSynthesize(
+      req.body,
+      {
+        ...getEnv(),
+        edgeSynthesizeNode,
+      },
+      toWebRequest(req),
+    );
     await sendWebResponse(out, res);
   });
 

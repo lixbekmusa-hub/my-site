@@ -20,6 +20,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { formatRouteBadge } from '../../services/aiRouterClient';
 import {
   PERMISSION_LABELS,
   type AgentConfig,
@@ -95,6 +96,18 @@ function formatLatencyBadge(msg: AgentChatMessage): { label: string; cls: string
       label: `${msg.fromLearnedShortcut ? 'Правило · ' : 'Мгновенно · '}${formatted}`,
       cls: 'text-emerald-300 border-emerald-500/35 bg-emerald-500/10',
       icon: 'fast',
+    };
+  }
+  const routeLabel = formatRouteBadge(msg.routeMeta);
+  if (routeLabel) {
+    return {
+      label: routeLabel,
+      cls: msg.routeMeta?.fromFallback
+        ? 'text-amber-300 border-amber-500/40 bg-amber-500/15'
+        : msg.tier === 2
+          ? 'text-sky-300 border-sky-500/35 bg-sky-500/10'
+          : 'text-emerald-300 border-emerald-500/35 bg-emerald-500/10',
+      icon: msg.tier === 2 ? 'high' : 'low',
     };
   }
   if (msg.tier === 2) {
@@ -461,7 +474,11 @@ export function AgentOverlay({
           learnedRules,
           contextModules: decision.contextModules,
           signal: controller.signal,
-          onStatus: (stage, elapsedMs) => {
+          onStatus: (stage, elapsedMs, message) => {
+            if (stage === 'failover' && message) {
+              setStatusText(message);
+              return;
+            }
             const sec = (elapsedMs / 1000).toFixed(0);
             if (decision.tier === 2) {
               setStatusText(
@@ -496,6 +513,7 @@ export function AgentOverlay({
           tier: res.tier,
           thinkingLevel: res.thinkingLevel,
           durationMs: totalMs,
+          routeMeta: res.route,
           userPrompt: text,
           createdAt: Date.now(),
         };
