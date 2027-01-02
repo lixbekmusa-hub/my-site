@@ -61,7 +61,10 @@ export interface FoodScanProgressEvent {
   elapsedMs: number;
   bytes: number;
   approxTokens: number;
+  provider?: string;
   model?: string;
+  keyLabel?: string;
+  maskedKey?: string;
   message?: string;
 }
 
@@ -431,7 +434,10 @@ export async function runFoodScan(input: {
           elapsedMs: typeof parsed.elapsedMs === 'number' ? parsed.elapsedMs : 0,
           bytes: typeof parsed.bytes === 'number' ? parsed.bytes : 0,
           approxTokens: typeof parsed.approxTokens === 'number' ? parsed.approxTokens : 0,
+          provider: typeof parsed.provider === 'string' ? parsed.provider : undefined,
           model: typeof parsed.model === 'string' ? parsed.model : undefined,
+          keyLabel: typeof parsed.keyLabel === 'string' ? parsed.keyLabel : undefined,
+          maskedKey: typeof parsed.maskedKey === 'string' ? parsed.maskedKey : undefined,
           message: typeof parsed.message === 'string' ? parsed.message : undefined,
         });
       } else if (eventName === 'complete') {

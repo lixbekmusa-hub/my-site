@@ -52,7 +52,10 @@ export interface SseProgressEvent {
   bytes: number;
   approxTokens: number;
   thoughtTicks?: number;
+  provider?: string;
   model?: string;
+  keyLabel?: string;
+  maskedKey?: string;
   message?: string;
 }
 
@@ -402,7 +405,10 @@ async function streamAuditPhase<T>(
           bytes: typeof parsed.bytes === 'number' ? parsed.bytes : 0,
           approxTokens: typeof parsed.approxTokens === 'number' ? parsed.approxTokens : 0,
           thoughtTicks: typeof parsed.thoughtTicks === 'number' ? parsed.thoughtTicks : undefined,
+          provider: typeof parsed.provider === 'string' ? parsed.provider : undefined,
           model: typeof parsed.model === 'string' ? parsed.model : undefined,
+          keyLabel: typeof parsed.keyLabel === 'string' ? parsed.keyLabel : undefined,
+          maskedKey: typeof parsed.maskedKey === 'string' ? parsed.maskedKey : undefined,
           message: typeof parsed.message === 'string' ? parsed.message : undefined,
         });
       } else if (eventName === 'complete') {

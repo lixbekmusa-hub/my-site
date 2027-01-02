@@ -7,6 +7,7 @@ import {
   Film,
   Link2,
   Loader2,
+  Play,
   Plus,
   Sparkles,
   Upload,
@@ -32,6 +33,7 @@ import {
   formatBytes,
 } from '../../services/studySourceExtractor';
 import {
+  generateRemainingLessons,
   runStudyIngestPipeline,
   type StudyProgressUpdate,
 } from '../../services/studyAiService';
@@ -119,6 +121,7 @@ export function AddStudySourceWizard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [progress, setProgress] = useState<StudyProgressUpdate | null>(null);
+  const [partialSource, setPartialSource] = useState<StudySourceRecord | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -218,6 +221,7 @@ export function AddStudySourceWizard({
     const controller = new AbortController();
     abortRef.current = controller;
     setBusy(true);
+    setPartialSource(null);
     setProgress({ phase: 'extract', message: 'Подготовка источника…', percent: 3, logs: [] });
 
     try {
@@ -231,9 +235,23 @@ export function AddStudySourceWizard({
         depthMode,
         materialMode,
         signal: controller.signal,
-        onProgress: (upd) => setProgress(upd),
-        onSourceCreated,
-        onLessonSaved,
+        onProgress: (upd) => {
+          setProgress(upd);
+          if (upd.partialSource) setPartialSource(upd.partialSource);
+          else if (upd.phase === 'done') setPartialSource(null);
+        },
+        onSourceCreated: (created) => {
+          setPartialSource(created);
+          onSourceCreated(created);
+        },
+        onLessonSaved: (lesson, updated) => {
+          if (updated.completedOutlineOrders.length < updated.blueprint.lessonOutlines.length) {
+            setPartialSource(updated);
+          } else {
+            setPartialSource(null);
+          }
+          onLessonSaved(lesson, updated);
+        },
       });
       onIngestFinished(finalCategoryId, source);
     } catch (err) {
@@ -247,6 +265,9 @@ export function AddStudySourceWizard({
         phase: 'error',
         message: msg,
         percent: prev?.percent ?? 0,
+        plannedLessons: prev?.plannedLessons,
+        coverageLabel: prev?.coverageLabel,
+        partialSource: prev?.partialSource,
         logs: [...(prev?.logs ?? []), `[ERROR] ${msg}`],
       }));
     } finally {
@@ -254,6 +275,49 @@ export function AddStudySourceWizard({
       abortRef.current = null;
     }
   };
+
+  const handleResumePartial = async () => {
+    if (!partialSource || busy) return;
+    setError('');
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setBusy(true);
+    const catName = allCategoryOptions.find((c) => c.id === partialSource.categoryId)?.label ?? 'Учёба';
+    try {
+      await generateRemainingLessons(partialSource, {
+        categoryName: catName,
+        signal: controller.signal,
+        onProgress: (upd) => {
+          setProgress(upd);
+          if (upd.partialSource) setPartialSource(upd.partialSource);
+          else if (upd.phase === 'done') setPartialSource(null);
+        },
+        onLessonSaved: (lesson, updated) => {
+          if (updated.completedOutlineOrders.length < updated.blueprint.lessonOutlines.length) {
+            setPartialSource(updated);
+          } else {
+            setPartialSource(null);
+          }
+          onLessonSaved(lesson, updated);
+        },
+      });
+      onIngestFinished(partialSource.categoryId, partialSource);
+    } catch (err) {
+      const msg = err instanceof DOMException && err.name === 'AbortError'
+        ? 'Пауза. Все готовые уроки сохранены — можно продолжить позже.'
+        : err instanceof Error
+          ? err.message
+          : 'Ошибка догенерации уроков.';
+      setError(msg);
+    } finally {
+      setBusy(false);
+      abortRef.current = null;
+    }
+  };
+
+  const remainingLessonsCount = partialSource
+    ? Math.max(0, partialSource.blueprint.lessonOutlines.length - partialSource.completedOutlineOrders.length)
+    : 0;
 
   const handleSubmitUrl = (e: React.FormEvent) => {
     e.preventDefault();
@@ -618,9 +682,9 @@ export function AddStudySourceWizard({
             </label>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               {([
-                { id: 'auto', title: 'Авто (с умом)', desc: 'Пропорционально объёму (10–15 вопр./урок)' },
-                { id: 'express', title: 'Экспресс-шпаргалка', desc: '3–5 обзорных уроков по всему файлу' },
-                { id: 'deep', title: 'Полная зубрёжка', desc: '1 фрагмент / 8–10 вопросов = 1 урок' },
+                { id: 'auto', title: 'Авто (с умом)', desc: '18–25 вопр./урок · 0 запросов на план Q&A' },
+                { id: 'express', title: 'Экспресс-шпаргалка', desc: '4–5 обзорных уроков по всему файлу' },
+                { id: 'deep', title: 'Полная зубрёжка', desc: '10–15 вопросов / 1 фрагмент = 1 урок' },
               ] as const).map((opt) => {
                 const active = depthMode === opt.id;
                 return (
@@ -734,11 +798,25 @@ export function AddStudySourceWizard({
                 {progress?.phase === 'lessons' ? 'Пауза / Стоп' : 'Остановить'}
               </button>
             )}
+            {!busy && remainingLessonsCount > 0 && partialSource && (
+              <button
+                type="button"
+                onClick={() => void handleResumePartial()}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-500 dark:text-[color:var(--ng-console)] dark:hover:bg-cyan-400 rounded-xl shadow-[0_0_22px_-6px_rgba(6,182,212,0.55)] cursor-pointer"
+              >
+                <Play className="w-4 h-4" />
+                <span>Догенерировать оставшиеся ({remainingLessonsCount})</span>
+              </button>
+            )}
             <button
               type="button"
               disabled={busy}
               onClick={() => void handleStartAi()}
-              className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-flame-600 hover:bg-flame-500 dark:bg-flame-400 dark:text-[color:var(--ng-console)] dark:hover:bg-flame-300 rounded-xl shadow-[0_0_22px_-6px_color-mix(in_srgb,var(--ng-accent)_55%,transparent)] cursor-pointer disabled:opacity-60"
+              className={`inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-xl cursor-pointer disabled:opacity-60 ${
+                !busy && remainingLessonsCount > 0
+                  ? 'border border-warm-300 dark:border-white/[0.14] text-warm-800 dark:text-warm-100 hover:border-flame-500/50'
+                  : 'text-white bg-flame-600 hover:bg-flame-500 dark:bg-flame-400 dark:text-[color:var(--ng-console)] dark:hover:bg-flame-300 shadow-[0_0_22px_-6px_color-mix(in_srgb,var(--ng-accent)_55%,transparent)]'
+              }`}
             >
               {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
               <span>{busy ? 'Обработка AI…' : 'Запустить AI-разбор и создать уроки'}</span>

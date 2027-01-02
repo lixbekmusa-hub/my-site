@@ -20,6 +20,7 @@ import {
   QA_LESSON_SCHEMA,
   QA_LESSON_SYSTEM_INSTRUCTION,
   STUDY_AI_MODEL,
+  expandCompactQaLessonPayload,
   formatQualityRetryFeedback,
   repairAndParseJson,
   resolveLessonThinkingLevel,
@@ -130,9 +131,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
 
   const totalLessons = typeof body.totalLessons === 'number' ? Math.max(1, Math.round(body.totalLessons)) : 1;
   const lessonIndex = typeof body.lessonIndex === 'number' ? Math.max(1, Math.round(body.lessonIndex)) : 1;
-  const thinkingLevel = resolveLessonThinkingLevel(depth, sourceKind);
+  const thinkingLevel = resolveLessonThinkingLevel(depth, sourceKind, materialType);
   const maxOutputTokens = isQaMode
-    ? (qaItems.length >= 10 ? 12_288 : 8_192)
+    ? (qaItems.length >= 16 ? 8_192 : 6_144)
     : (depth === 'express' ? 4096 : 8192);
 
   const externalRetryFeedback = Array.isArray(body.retryFeedback)
@@ -143,16 +144,21 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
 
   const formattedQaBatch = isQaMode
     ? qaItems.map((q) => {
-        const num = q.sourceNumber || String(q.qIndex);
-        const parts = [`#${num} ВОПРОС: ${q.question}`];
-        if (q.options?.length) parts.push(`  ВАРИАНТЫ: ${q.options.join(' | ')}`);
-        parts.push(`  ПРАВИЛЬНЫЙ ОТВЕТ ИЗ ИСТОЧНИКА: ${q.answer || '(не указан явно — определи по контексту)'}`);
+        const num = String(q.qIndex);
+        const parts = [`#${num}: ${q.question}`];
+        if (q.options?.length) parts.push(`  Варианты: ${q.options.join(' | ')}`);
+        parts.push(`  Ответ: ${q.answer || '(определи по контексту)'}`);
         return parts.join('\n');
-      }).join('\n\n')
+      }).join('\n')
     : '';
 
+  const outlineObj = body.outline as Record<string, unknown>;
+  const qaRangeLabel = typeof outlineObj.qaRangeLabel === 'string' && outlineObj.qaRangeLabel.trim()
+    ? outlineObj.qaRangeLabel.trim()
+    : `Вопросы ${qaItems[0]?.qIndex ?? 1}–${qaItems[qaItems.length - 1]?.qIndex ?? qaItems.length}`;
+
   const depthGuidance = isQaMode
-    ? `СПЕЦ-РЕЖИМ БАНК ВОПРОСОВ (qa_bank): в этом уроке РОВНО ${qaItems.length} вопросов. ОБЯЗАТЕЛЬНО: qaBreakdown = ${qaItems.length} шт., flashcards = ${qaItems.length} шт., quizList = ${qaItems.length} шт. (4 варианта на каждый). НИ ОДИН вопрос не пропускать!`
+    ? `КОМПАКТНЫЙ РЕЖИМ Q&A (${qaRangeLabel}): ровно ${qaItems.length} вопросов. Верни ТОЛЬКО { lessonTitleRu, introRu, qaItems[] } (РОВНО ${qaItems.length} элементов в qaItems[], без дублирования в flashcards/quizList!).`
     : depth === 'express'
       ? 'Режим Экспресс-шпаргалка: плотно и БЕЗ ВОДЫ, но строго сохрани все квоты: 4 карточки зубрёжки, 4 вопроса квиза (с разбором неверных вариантов), 2 ловушки, 2–3 абзаца теории.'
       : depth === 'deep'
@@ -163,11 +169,11 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     `Курс: ${courseTitle}${categoryName ? ` (Раздел: ${categoryName})` : ''}.`,
     `Урок ${lessonIndex} из ${totalLessons}. Тип источника: ${sourceKind}. Режим: ${materialType}.`,
     depthGuidance,
-    `План этого урока (lessonOutline): ${JSON.stringify(body.outline)}`,
+    isQaMode ? `Диапазон: ${qaRangeLabel}` : `План этого урока (lessonOutline): ${JSON.stringify(body.outline)}`,
     externalRetryFeedback ? `\n${externalRetryFeedback}\n` : '',
     isQaMode
       ? [
-          `--- ПОЛНЫЙ БАТЧ ВОПРОСОВ И ОТВЕТОВ (${qaItems.length} ШТ., ПЕРЕВЕСТИ И РАЗОБРАТЬ ВСЕ ДО ЕДИНОГО!) ---`,
+          `--- БАТЧ (${qaItems.length} ВОПРОСОВ, ПЕРЕВЕСТИ И ВЕРНУТЬ ВСЕ В qaItems[]!) ---`,
           formattedQaBatch,
           '--- КОНЕЦ БАТЧА ---',
         ].join('\n')
@@ -197,6 +203,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       let lastDeltaEmit = 0;
       let activeModel = candidates[0]?.model ?? STUDY_AI_MODEL;
       let activeProvider = candidates[0]?.provider ?? 'gemini';
+      let activeKeyLabel = candidates[0]?.label ?? '';
+      let activeTier: 1 | 2 | 3 = candidates[0]?.tier ?? 1;
+      let activeEmergencyMode = activeTier === 3;
       let lastRouteMeta: AiRouteMeta | null = null;
 
       const safeEnqueue = (chunk: string) => {
@@ -265,14 +274,48 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             thinkingLevel,
             maxOutputTokens,
             capabilities: ['text'],
+            allowEmergencyFallback: pool.prefs.allowEmergencyFallback,
             strategyOverride: attempt > 1 ? 'round_robin' : undefined,
             ttfbTimeoutMs: isQaMode ? 20_000 : 16_000,
           },
           (event) => {
             if (cancelled) return;
+            if (event.type === 'status') {
+              if (event.attempt) {
+                activeProvider = event.attempt.provider;
+                activeModel = event.attempt.model;
+                activeKeyLabel = event.attempt.keyLabel;
+                activeTier = event.attempt.tier ?? activeTier;
+                activeEmergencyMode = Boolean(event.attempt.emergencyMode ?? event.emergencyMode);
+              } else if (typeof event.emergencyMode === 'boolean') {
+                activeEmergencyMode = event.emergencyMode;
+              }
+              if (event.message) {
+                safeEnqueue(formatSse('status', {
+                  stage: event.emergencyMode ? 'emergency' : 'connecting',
+                  attempt,
+                  lessonIndex,
+                  totalLessons,
+                  thinkingLevel,
+                  elapsedMs: Date.now() - startedAt,
+                  provider: activeProvider,
+                  model: activeModel,
+                  keyLabel: activeKeyLabel,
+                  tier: activeTier,
+                  emergencyMode: activeEmergencyMode,
+                  message: event.message,
+                }));
+              }
+              return;
+            }
             if (event.type === 'failover' && event.failover) {
               activeModel = event.failover.toModel;
               activeProvider = event.failover.toProvider;
+              activeKeyLabel = event.failover.toKeyLabel;
+              if (event.attempt) {
+                activeTier = event.attempt.tier ?? activeTier;
+                activeEmergencyMode = Boolean(event.attempt.emergencyMode);
+              }
               safeEnqueue(formatSse('status', {
                 stage: 'failover',
                 attempt,
@@ -282,6 +325,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                 elapsedMs: Date.now() - startedAt,
                 provider: activeProvider,
                 model: activeModel,
+                keyLabel: activeKeyLabel,
+                tier: activeTier,
+                emergencyMode: activeEmergencyMode,
                 failover: event.failover,
                 message: `↻ Auto-Failover: ${event.failover.fromProvider} ${event.failover.fromKeyLabel} → ${event.failover.toProvider} ${event.failover.toKeyLabel}`,
               }));
@@ -307,6 +353,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                   approxTokens: Math.ceil(accumulated.length / 4),
                   provider: activeProvider,
                   model: activeModel,
+                  keyLabel: activeKeyLabel,
+                  tier: activeTier,
+                  emergencyMode: activeEmergencyMode,
                 }));
               }
             }
@@ -378,8 +427,25 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           return;
         }
 
+        const finalPayload = isQaMode && parsed.value && typeof parsed.value === 'object'
+          ? expandCompactQaLessonPayload(
+              parsed.value as Record<string, unknown>,
+              qaItems,
+              {
+                order: typeof outlineObj.order === 'number' ? outlineObj.order : lessonIndex,
+                title: typeof outlineObj.title === 'string' ? outlineObj.title : `Урок ${lessonIndex}: ${qaRangeLabel}`,
+                summary: typeof outlineObj.summary === 'string' ? outlineObj.summary : '',
+                objective: typeof outlineObj.objective === 'string' ? outlineObj.objective : '',
+                sourceRef: qaRangeLabel,
+                qaRangeLabel,
+                estimatedMinutes: typeof outlineObj.estimatedMinutes === 'number' ? outlineObj.estimatedMinutes : undefined,
+              },
+            )
+          : parsed.value;
+
         safeEnqueue(formatSse('complete', {
-          data: parsed.value,
+          data: finalPayload,
+          compactQa: isQaMode,
           repaired: parsed.repaired,
           materialType,
           qualityOk: quality?.ok ?? false,
@@ -393,13 +459,18 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           approxTokens: Math.ceil(rawText.length / 4),
         }));
       } catch (err: unknown) {
-        const status = err instanceof AdapterHttpError && err.status ? err.status : 502;
+        const isAdapter = err instanceof AdapterHttpError;
+        const status = isAdapter && err.status ? err.status : 502;
+        const retryAfterSec = isAdapter ? err.retryAfterSec : null;
+        const allDailyExhausted = isAdapter ? err.allDailyExhausted : false;
         const message = err instanceof Error ? err.message : 'Ошибка генерации урока.';
         safeEnqueue(formatSse('error', {
           status,
-          code: status === 429 ? 'RATE_LIMIT' : status === 401 ? 'AUTH_ERROR' : 'UPSTREAM_ERROR',
+          code: status === 429 ? (allDailyExhausted ? 'QUOTA_EXHAUSTED_DAILY' : 'RATE_LIMIT') : status === 401 ? 'AUTH_ERROR' : 'UPSTREAM_ERROR',
           message,
-          retryable: status === 429 || status >= 500,
+          retryAfterSec,
+          allDailyExhausted,
+          retryable: !allDailyExhausted && (status === 429 || status >= 500),
         }));
       } finally {
         closeStream();

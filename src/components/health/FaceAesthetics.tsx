@@ -65,6 +65,9 @@ interface PipelineTelemetry {
   p0: { state: PipelineStepState; detail: string };
   p1: { state: PipelineStepState; detail: string };
   p2: { state: PipelineStepState; detail: string };
+  liveProvider: string;
+  liveModel: string;
+  liveKeyLabel: string;
   retryNote: string;
 }
 
@@ -72,6 +75,9 @@ const INITIAL_TELEMETRY: PipelineTelemetry = {
   p0: { state: 'idle', detail: 'Ожидание запуска' },
   p1: { state: 'idle', detail: 'Биометрия & 6 шкал' },
   p2: { state: 'idle', detail: 'Диагностика & протоколы' },
+  liveProvider: 'gemini',
+  liveModel: 'gemini-helium',
+  liveKeyLabel: '',
   retryNote: '',
 };
 
@@ -827,6 +833,9 @@ export function FaceAesthetics({
         onProgress: (ev) => {
           setTelemetry((prev) => ({
             ...prev,
+            liveProvider: ev.provider || prev.liveProvider,
+            liveModel: ev.model || prev.liveModel,
+            liveKeyLabel: ev.keyLabel || prev.liveKeyLabel,
             p2: { state: 'active', detail: formatStreamProgress(ev) },
           }));
         },
@@ -898,6 +907,9 @@ export function FaceAesthetics({
       p0: { state: 'active', detail: `Сжатие ${slotPhotos.length} ракурс(а/ов) (≤896px, JPEG 0.82) и 3D-анализ…` },
       p1: { state: 'idle', detail: 'Ожидание Фазы 0' },
       p2: { state: 'idle', detail: 'Ожидание Фазы 1' },
+      liveProvider: 'gemini',
+      liveModel: 'gemini-helium',
+      liveKeyLabel: '',
       retryNote: '',
     });
 
@@ -949,6 +961,9 @@ export function FaceAesthetics({
         onProgress: (ev) => {
           setTelemetry((prev) => ({
             ...prev,
+            liveProvider: ev.provider || prev.liveProvider,
+            liveModel: ev.model || prev.liveModel,
+            liveKeyLabel: ev.keyLabel || prev.liveKeyLabel,
             p1: { state: 'active', detail: formatStreamProgress(ev) },
           }));
         },
@@ -1582,8 +1597,11 @@ export function FaceAesthetics({
                   <span className="text-emerald-300 font-bold">
                     {analyzing ? `SSE PIPELINE ACTIVE · ${elapsedSec}s (Idle timeout 45s)` : 'PIPELINE TELEMETRY'}
                   </span>
-                  <span className="text-[10px] text-amber-300/75">
-                    gemini-helium · {oracleFilledAngles.length}/3 ракурса · ≤896px · keep-alive 4s
+                  <span className="text-[10px] text-amber-300/80">
+                    {(telemetry.liveProvider || 'gemini').toUpperCase()}
+                    {telemetry.liveKeyLabel ? ` · ${telemetry.liveKeyLabel}` : ''}
+                    {telemetry.liveModel ? ` · ${telemetry.liveModel}` : ''}
+                    {` · ${oracleFilledAngles.length}/3 ракурса · ≤896px · keep-alive 4s`}
                   </span>
                 </div>
 
@@ -1635,16 +1653,28 @@ export function FaceAesthetics({
           )}
 
           {latestAudit ? (
-            <BiometricHudVerdict
-              audit={latestAudit}
-              previousAudit={state.audits[1]}
-              photoUrl={urls[latestAudit.photoId]}
-              landmarks={photos.find((p) => p.id === latestAudit.photoId)?.landmarks}
-              onSaveToNotes={onSaveAuditNote ? saveAuditToNotes : undefined}
-              onToggleProtocolStep={togglePlanTask}
-              onRetryPhase2={(target) => void handleRetryPhase2(target)}
-              retryingPhase2={retryingPhase2}
-            />
+            <div className="space-y-2.5">
+              {error && (
+                <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-amber-900 dark:text-amber-200/90">
+                  <span className="font-bold uppercase tracking-wider">
+                    Последний сохранённый аудит (предыдущий успешный запуск)
+                  </span>
+                  <span className="opacity-80">
+                    {latestAudit.analyzedAt.slice(0, 10)} · {latestAudit.weekKey}
+                  </span>
+                </div>
+              )}
+              <BiometricHudVerdict
+                audit={latestAudit}
+                previousAudit={state.audits[1]}
+                photoUrl={urls[latestAudit.photoId]}
+                landmarks={photos.find((p) => p.id === latestAudit.photoId)?.landmarks}
+                onSaveToNotes={onSaveAuditNote ? saveAuditToNotes : undefined}
+                onToggleProtocolStep={togglePlanTask}
+                onRetryPhase2={(target) => void handleRetryPhase2(target)}
+                retryingPhase2={retryingPhase2}
+              />
+            </div>
           ) : (
             <p className="text-xs text-warm-600 dark:text-amber-200/70">
               Сделайте 3-ракурсный 3D-скан или загрузите 3 свежих фото выше и запустите глубокий аудит Cyber-Oracle. Прошлые аудиты сохраняются автоматически (история: {state.audits.length}).

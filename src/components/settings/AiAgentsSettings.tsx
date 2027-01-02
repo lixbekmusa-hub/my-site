@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Bot,
@@ -27,9 +28,11 @@ import {
 import type { AgentConfig } from '../../agent/agentConfig';
 import { AgentSettingsPanel } from '../agent/AgentSettingsPanel';
 import {
+  DEFAULT_PROVIDER_TIERS,
   PROVIDER_DESCRIPTORS,
   type MaskedKeySlot,
   type ProviderPoolSnapshot,
+  type ProviderTier,
   type ProvidersApiResponse,
   type RoutingStrategy,
 } from '../../../functions/api/_shared/aiTypes';
@@ -55,18 +58,25 @@ const STRATEGIES: Array<{ id: RoutingStrategy; title: string; desc: string }> = 
   {
     id: 'min_latency',
     title: 'Min-Latency Sticky',
-    desc: 'Самый быстрый здоровый ключ без лишних проверок.',
+    desc: 'Самый быстрый ключ внутри одного провайдера (эшелоны не смешиваются).',
   },
   {
     id: 'round_robin',
     title: 'Round-Robin',
-    desc: 'Равномерно чередует все здоровые ключи по кругу.',
+    desc: 'Равномерно чередует здоровые ключи внутри текущего эшелона.',
   },
   {
     id: 'free_first',
     title: 'Free-Tier First',
-    desc: 'Сначала бесплатные лимиты, затем платные ключи.',
+    desc: 'Сначала бесплатные лимиты в рамках эшелона, затем платные ключи.',
   },
+];
+
+const TIER_OPTIONS: Array<{ value: ProviderTier; label: string }> = [
+  { value: 1, label: 'Эшелон 1 · Основной' },
+  { value: 2, label: 'Эшелон 2 · Сильный резерв' },
+  { value: 3, label: 'Эшелон 3 · Аварийный' },
+  { value: 'disabled', label: 'Отключён' },
 ];
 
 const PERSONAS: Array<{
@@ -191,9 +201,18 @@ export function AiAgentsSettings({
     }
   }, []);
 
+  const providerTiersKey = JSON.stringify(routerState.providerTiers);
   useEffect(() => {
     void refreshSnapshot();
-  }, [refreshSnapshot, routerState.userKeys.length, routerState.disabledKeyIds.length, routerState.strategy, routerState.autoFailover]);
+  }, [
+    refreshSnapshot,
+    routerState.userKeys.length,
+    routerState.disabledKeyIds.length,
+    routerState.strategy,
+    routerState.autoFailover,
+    routerState.allowEmergencyFallback,
+    providerTiersKey,
+  ]);
 
   const handlePingAll = async () => {
     playSound('click');
@@ -504,7 +523,7 @@ export function AiAgentsSettings({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-4 gap-3 pt-2 border-t border-[color:var(--ng-border)]">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3 pt-2 border-t border-[color:var(--ng-border)]">
           <button
             type="button"
             aria-pressed={routerState.autoFailover}
@@ -525,6 +544,28 @@ export function AiAgentsSettings({
               </div>
             </div>
             <Power size={16} className={routerState.autoFailover ? 'text-emerald-500' : 'opacity-40'} />
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={routerState.allowEmergencyFallback}
+            onClick={() => {
+              playSound('click');
+              persistRouter((prev) => ({ ...prev, allowEmergencyFallback: !prev.allowEmergencyFallback }));
+            }}
+            className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
+              routerState.allowEmergencyFallback
+                ? 'border-amber-500/50 bg-amber-500/12 text-warm-900 dark:text-amber-100'
+                : 'border-[color:var(--ng-border)] text-warm-700 dark:text-amber-200/70'
+            }`}
+          >
+            <div>
+              <div className="text-xs font-bold">Аварийный резерв (Эшелон 3)</div>
+              <div className="text-[11px] opacity-80 mt-0.5">
+                {routerState.allowEmergencyFallback ? 'Только если легли 1–2' : 'Заблокирован'}
+              </div>
+            </div>
+            <AlertTriangle size={16} className={routerState.allowEmergencyFallback ? 'text-amber-500' : 'opacity-40'} />
           </button>
 
           {STRATEGIES.map((st) => {
@@ -603,14 +644,22 @@ export function AiAgentsSettings({
             const isPrimary = activeAiProvider === providerId;
             const providerUserKeys = routerState.userKeys.filter((k) => k.provider === providerId);
             const keys = snap?.keys ?? [];
+            const configuredTier: ProviderTier = routerState.providerTiers[providerId] ?? DEFAULT_PROVIDER_TIERS[providerId];
+            const effectiveTier: ProviderTier = snap?.tier ?? configuredTier;
+            const autoDemoted = Boolean(snap?.autoDemoted);
+            const errorCountTotal = snap?.errorCountTotal ?? 0;
 
             return (
               <div
                 key={providerId}
                 className={`rounded-xl border p-4 transition-all space-y-3 ${
-                  isPrimary
-                    ? 'border-[color:var(--ng-flame-hot)] bg-[color:var(--ng-display-shadow)]'
-                    : 'border-[color:var(--ng-border)]'
+                  configuredTier === 'disabled'
+                    ? 'border-[color:var(--ng-border)] opacity-60'
+                    : isPrimary
+                      ? 'border-[color:var(--ng-flame-hot)] bg-[color:var(--ng-display-shadow)]'
+                      : effectiveTier === 3
+                        ? 'border-amber-500/35 bg-amber-500/[0.03]'
+                        : 'border-[color:var(--ng-border)]'
                 }`}
               >
                 {/* Row Header */}
@@ -648,14 +697,49 @@ export function AiAgentsSettings({
                           env.AI
                         </span>
                       )}
+                      {autoDemoted ? (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200">
+                          Ошибок: {errorCountTotal} · Понижен в Аварийный
+                        </span>
+                      ) : errorCountTotal > 0 ? (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-200">
+                          Ошибок: {errorCountTotal}
+                        </span>
+                      ) : healthyCount > 0 ? (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200">
+                          OK
+                        </span>
+                      ) : null}
                     </div>
                     <p className="text-xs text-warm-600 dark:text-amber-200/75 leading-snug">{desc.role}</p>
-                    <div className="text-[11px] font-mono text-warm-600 dark:text-amber-200/70">
-                      Сервер: {serverCount} · Пользователь: {userCount} · Здоровых:{' '}
-                      <span className={healthyCount > 0 ? 'text-emerald-700 dark:text-emerald-300 font-bold' : ''}>
-                        {healthyCount}/{activeCount}
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-warm-600 dark:text-amber-200/70">
+                      <span>
+                        Сервер: {serverCount} · Пользователь: {userCount} · Здоровых:{' '}
+                        <span className={healthyCount > 0 ? 'text-emerald-700 dark:text-emerald-300 font-bold' : ''}>
+                          {healthyCount}/{activeCount}
+                        </span>
+                        {snap?.bestLatencyMs !== null && snap?.bestLatencyMs !== undefined && ` · best ${snap.bestLatencyMs}ms`}
                       </span>
-                      {snap?.bestLatencyMs !== null && snap?.bestLatencyMs !== undefined && ` · best ${snap.bestLatencyMs}ms`}
+                      <select
+                        aria-label={`Эшелон приоритета для ${desc.name}`}
+                        value={String(configuredTier)}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          const nextTier: ProviderTier = raw === 'disabled' ? 'disabled' : (Number(raw) as 1 | 2 | 3);
+                          playSound('click');
+                          persistRouter((prev) => ({
+                            ...prev,
+                            providerTiers: { ...prev.providerTiers, [providerId]: nextTier },
+                          }));
+                        }}
+                        className="rounded border border-[color:var(--ng-border)] bg-warm-50 dark:bg-black/40 px-2 py-0.5 text-[11px] font-sans font-semibold text-warm-900 dark:text-amber-100 cursor-pointer"
+                      >
+                        {TIER_OPTIONS.map((opt) => (
+                          <option key={String(opt.value)} value={String(opt.value)}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                   </div>
 

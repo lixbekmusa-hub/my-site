@@ -4,6 +4,8 @@
  * to prevent Cloudflare 524 / idle timeouts during deep model reasoning.
  */
 import {
+  getPoolNextCooldownInfo,
+  maskApiKey,
   resolveKeyPool,
   selectCandidates,
   type AiRouterEnv,
@@ -12,6 +14,7 @@ import {
   AdapterHttpError,
   streamTextWithRouter,
 } from '../_shared/aiAdapters.ts';
+import type { AiProviderId } from '../_shared/aiTypes.ts';
 import {
   COMPARE_SCHEMA,
   COMPARE_SYSTEM_INSTRUCTION,
@@ -82,10 +85,12 @@ interface AuditBody {
   phase1Context?: unknown;
 }
 
+const HEALTH_ALLOWED_PROVIDERS: AiProviderId[] = ['gemini'];
+
 const ANGLE_RU: Record<'front' | 'left' | 'right', string> = {
-  front: 'фас',
-  left: 'угол/профиль слева',
-  right: 'угол/профиль справа',
+  front: 'Front / фас',
+  left: 'Left 3/4 / угол слева',
+  right: 'Right 3/4 / угол справа',
 };
 
 const MAX_SINGLE_IMAGE_B64 = 5_500_000;
@@ -299,12 +304,37 @@ function buildComparePrompt(
 
 export async function onRequestPost(context: PagesContext): Promise<Response> {
   const pool = resolveKeyPool(context.env, context.request);
-  const candidates = selectCandidates(pool, { capabilities: ['vision'] });
+  const candidates = selectCandidates(pool, {
+    capabilities: ['vision'],
+    allowedProviders: HEALTH_ALLOWED_PROVIDERS,
+    strictProvider: true,
+  });
   if (candidates.length === 0) {
-    return jsonResponse(
-      { error: 'Нет доступных vision-ключей (Gemini / OpenRouter / Tooken Club / OpenAI / Groq Vision). Настройте пул в «Настройки → Провайдеры ИИ».' },
-      503,
-    );
+    const cd = getPoolNextCooldownInfo(pool, ['vision'], HEALTH_ALLOWED_PROVIDERS);
+    if (cd.coolingCount > 0 && cd.retryAfterSec !== null && !cd.allDailyExhausted) {
+      // Allow short Gemini RPM cooldown wait inside the SSE stream below (up to 40s) with 4s keepalive.
+      if (cd.retryAfterSec > 40) {
+        return jsonResponse(
+          {
+            error: `Все ключи Google Gemini временно в RPM-паузе. Повторите через ${cd.retryAfterSec} сек (подмена сторонним провайдером для сканера лица отключена).`,
+            retryAfterSec: cd.retryAfterSec,
+          },
+          429,
+        );
+      }
+    } else if (cd.allDailyExhausted) {
+      return jsonResponse(
+        {
+          error: 'Дневная квота исчерпана на всех активных ключах Google Gemini. Добавьте резервный AIza-ключ в «Настройки → Провайдеры ИИ» (подмена сторонним провайдером для сканера лица запрещена).',
+        },
+        429,
+      );
+    } else {
+      return jsonResponse(
+        { error: 'Нет доступных ключей Google Gemini (GEMINI_API_KEYS / AIza...). Для 3D-сканера и аудита лица разрешён строго Google Gemini.' },
+        503,
+      );
+    }
   }
 
   let body: AuditBody;
@@ -475,7 +505,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       let thoughtTicks = 0;
       let lastDeltaEmit = 0;
       let activeModel = candidates[0]?.model ?? DEEP_AUDIT_MODEL;
-      let activeProvider = candidates[0]?.provider ?? 'gemini';
+      let activeProvider: AiProviderId = candidates[0]?.provider ?? 'gemini';
+      let activeKeyLabel = candidates[0]?.label ?? '';
+      let activeMaskedKey = candidates[0] ? maskApiKey(candidates[0].apiKey) : '';
 
       const safeEnqueue = (chunk: string) => {
         if (cancelled) return;
@@ -509,6 +541,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         approxTokens: 0,
         provider: activeProvider,
         model: activeModel,
+        keyLabel: activeKeyLabel || undefined,
+        maskedKey: activeMaskedKey || undefined,
       }));
 
       heartbeat = setInterval(() => {
@@ -522,6 +556,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           thoughtTicks,
           provider: activeProvider,
           model: activeModel,
+          keyLabel: activeKeyLabel || undefined,
+          maskedKey: activeMaskedKey || undefined,
         }));
       }, HEARTBEAT_MS);
 
@@ -537,21 +573,49 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             thinkingLevel,
             maxOutputTokens,
             capabilities: ['vision'],
+            allowedProviders: HEALTH_ALLOWED_PROVIDERS,
+            strictProvider: true,
+            maxCooldownWaitSec: 40,
             ttfbTimeoutMs: 18_000,
           },
           (event) => {
             if (cancelled) return;
+            if (event.type === 'status') {
+              if (event.attempt) {
+                activeProvider = event.attempt.provider;
+                activeModel = event.attempt.model;
+                activeKeyLabel = event.attempt.keyLabel;
+                activeMaskedKey = event.attempt.maskedKey;
+              }
+              safeEnqueue(formatSse('status', {
+                phase,
+                stage: accumulated.length > 0 ? 'generating' : 'connecting',
+                elapsedMs: Date.now() - startedAt,
+                bytes: accumulated.length,
+                approxTokens: Math.ceil(accumulated.length / 4),
+                provider: activeProvider,
+                model: activeModel,
+                keyLabel: activeKeyLabel || undefined,
+                maskedKey: activeMaskedKey || undefined,
+                message: event.message,
+              }));
+              return;
+            }
             if (event.type === 'failover' && event.failover) {
               activeModel = event.failover.toModel;
               activeProvider = event.failover.toProvider;
+              activeKeyLabel = event.failover.toKeyLabel;
+              if (event.attempt?.maskedKey) activeMaskedKey = event.attempt.maskedKey;
               safeEnqueue(formatSse('status', {
                 phase,
                 stage: 'failover',
                 elapsedMs: Date.now() - startedAt,
                 provider: activeProvider,
                 model: activeModel,
+                keyLabel: activeKeyLabel || undefined,
+                maskedKey: activeMaskedKey || undefined,
                 failover: event.failover,
-                message: `↻ Auto-Failover: ${event.failover.fromProvider} ${event.failover.fromKeyLabel} → ${event.failover.toProvider} ${event.failover.toKeyLabel}`,
+                message: `↻ Gemini Key Failover: ${event.failover.fromKeyLabel} → ${event.failover.toKeyLabel} (${event.failover.reason})`,
               }));
               return;
             }
@@ -572,6 +636,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                   approxTokens: Math.ceil(accumulated.length / 4),
                   provider: activeProvider,
                   model: activeModel,
+                  keyLabel: activeKeyLabel || undefined,
+                  maskedKey: activeMaskedKey || undefined,
                 }));
               }
             }
@@ -605,6 +671,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           data: calibratedData,
           repaired: parsed.repaired,
           model: result.meta.model,
+          provider: result.meta.provider,
           route: result.meta,
           durationMs: Date.now() - startedAt,
           bytes: accumulated.length,
@@ -613,12 +680,17 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         }));
       } catch (err: unknown) {
         const status = err instanceof AdapterHttpError && err.status ? err.status : 502;
+        const retryAfterSec = err instanceof AdapterHttpError ? err.retryAfterSec : null;
         const message = err instanceof Error ? err.message : 'Ошибка анализа лица.';
         safeEnqueue(formatSse('error', {
           phase,
           status,
           code: status === 429 ? 'RATE_LIMIT' : status === 401 ? 'AUTH_ERROR' : 'UPSTREAM_ERROR',
           message,
+          provider: activeProvider,
+          model: activeModel,
+          keyLabel: activeKeyLabel || undefined,
+          retryAfterSec,
           retryable: status === 429 || status >= 500,
         }));
       } finally {

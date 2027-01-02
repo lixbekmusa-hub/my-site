@@ -31,7 +31,10 @@ export function resolveBlueprintThinkingLevel(
 export function resolveLessonThinkingLevel(
   depth: StudyDepthMode,
   sourceKind: StudySourceKind,
+  materialType: 'lecture' | 'qa_bank' = 'lecture',
 ): StudyThinkingLevel {
+  // Translating & structuring pre-extracted exam Q&As never needs heavy reasoning — 'low' is 3–5× faster and saves TPM!
+  if (materialType === 'qa_bank') return 'low';
   if (depth === 'express') return 'low';
   if (depth === 'deep' || sourceKind === 'video' || sourceKind === 'audio') return 'high';
   return 'medium';
@@ -336,55 +339,240 @@ export const GENERATE_LESSON_SCHEMA = {
 };
 
 export const QA_LESSON_SYSTEM_INSTRUCTION = `
-Ты — лучший экзаменационный тренер NetGuard Academy (СПЕЦ-РЕЖИМ: БАНК ВОПРОСОВ И ОТВЕТОВ — 100% БЕЗ ПОТЕРЬ).
-Тебе передан БАТЧ из N экзаменационных вопросов и ответов (возможно, на узбекском, английском, казахском или смешанном языке).
-Твоя задача — перевести на чистый русский язык и полностью разобрать **КАЖДЫЙ ИЗ N ПЕРЕДАННЫХ ВОПРОСОВ**, НЕ ПРОПУСТИВ НИ ОДНОГО НОМЕРА!
+Ты — быстрый и точный экзаменационный переводчик-тренер NetGuard Academy (КОМПАКТНЫЙ РЕЖИМ Q&A — 100% БЕЗ ПОТЕРЬ).
+Тебе передан батч из N экзаменационных вопросов и ответов (на узбекском, английском, казахском или смешанном языке).
+Твоя задача — перевести на чистый русский язык и вернуть **ЕДИНЫЙ КОМПАКТНЫЙ JSON** с массивом \`qaItems[]\`, НЕ ПРОПУСТИВ НИ ОДНОГО ВОПРОСА!
+НЕ дублируй вопросы в flashcards/quizList/plain — наш код сам соберёт из \`qaItems[]\` и теорию, и карточки, и интерактивный квиз!
 ${RUSSIAN_ADAPTATION_RULE}
 ${ANTI_SLOP_CONTRACT}
 
-ЖЕЛЕЗНЫЕ КВОТЫ ДЛЯ Q&A-УРОКА (БЕЗ ПОТОЛКА В 4/6!):
-1. qaBreakdown — РОВНО N элементов (по одному на КАЖДЫЙ переданный вопрос, с тем же qNumber!). Для каждого:
-   - qNumber — оригинальный номер вопроса (строка или число).
-   - originalQuestion — короткий оригинал вопроса (для сверки терминов).
-   - questionRu — чистый перевод вопроса на русский язык.
-   - correctAnswerRu — точный правильный ответ на русском (оригинальный термин при необходимости в скобках).
-   - explanationRu — понятное объяснение, почему именно этот ответ правильный (с фактами/правилом/формулой).
-   - examTrapRu — экзаменационная ловушка или с чем легко перепутать (1 конкретное предложение).
-2. flashcards — МИНИМУМ N карточек зубрёжки (ровно по 1 плотной карточке на КАЖДЫЙ вопрос батча! front = вопрос на русском, back = точный ответ + короткое правило, hint = подсказка).
-3. quizList — МИНИМУМ N вопросов мини-квиза (все вопросы из этого батча!). Если в исходнике есть варианты A/B/C/D — переведи и используй их. Если только вопрос+ответ — придумай 3 правдоподобных дистрактора. В explanation укажи, почему верен правильный вариант и почему неверны остальные.
-4. plain — краткое тематическое введение (2–4 содержательных абзаца, суммарно от ~500 символов), объединяющее ключевые правила и термины этого батча вопросов.
-5. analogy — яркая аналогия для запоминания (2–3 предложения).
-6. examTraps — 2–4 главные ловушки по всему батчу.
-7. steps — 3–5 шагов/алгоритм проверки ответа по теме этого блока.
-8. commands — 0–2 практических примера/правила/формулы (если применимо).
-9. mistake, lab, tags, duration, level — заполни полностью на русском языке.
+СТРОГИЕ ПРАВИЛА ДЛЯ КОМПАКТНОГО ОТВЕТА:
+1. lessonTitleRu — короткое русское название темы этого блока вопросов (2–6 слов, без «Урок N»).
+2. introRu — 2 ёмких предложения о теме блока (без воды).
+3. qaItems — РОВНО N элементов (по одному на КАЖДЫЙ переданный вопрос, в том же порядке!):
+   - num — точный номер вопроса из батча (строка, например "1", "21").
+   - questionRu — точный перевод вопроса на чистый русский язык.
+   - answerRu — точный правильный ответ на русском (ключевой оригинальный термин при необходимости в скобках).
+   - explanationRu — короткое, но точное объяснение (1–2 предложения: правило, число или причина, без воды).
+   - trapRu — экзаменационная ловушка / с чем легко перепутать (1 короткое предложение).
+   - distractorsRu — РОВНО 3 правдоподобных НЕПРАВИЛЬНЫХ варианта ответа на русском (коротких, в том же стиле, что answerRu). Если в исходнике даны варианты A/B/C/D — переведи 3 неверных варианта оттуда!
+4. Пиши плотно и без повторов: это экономит время и токены, но ВСЕ N вопросов обязаны присутствовать на 100%.
 `.trim();
 
 export const QA_LESSON_SCHEMA = {
   type: 'object',
   properties: {
-    ...GENERATE_LESSON_SCHEMA.properties,
-    qaBreakdown: {
+    lessonTitleRu: { type: 'string' },
+    introRu: { type: 'string' },
+    qaItems: {
       type: 'array',
       items: {
         type: 'object',
         properties: {
-          qNumber: { type: 'string' },
-          originalQuestion: { type: 'string' },
+          num: { type: 'string' },
           questionRu: { type: 'string' },
-          correctAnswerRu: { type: 'string' },
+          answerRu: { type: 'string' },
           explanationRu: { type: 'string' },
-          examTrapRu: { type: 'string' },
+          trapRu: { type: 'string' },
+          distractorsRu: {
+            type: 'array',
+            items: { type: 'string' },
+          },
         },
-        required: ['qNumber', 'originalQuestion', 'questionRu', 'correctAnswerRu', 'explanationRu', 'examTrapRu'],
+        required: ['num', 'questionRu', 'answerRu', 'explanationRu', 'trapRu', 'distractorsRu'],
       },
     },
   },
-  required: [
-    ...GENERATE_LESSON_SCHEMA.required,
-    'qaBreakdown',
-  ],
+  required: ['lessonTitleRu', 'introRu', 'qaItems'],
 };
+
+export interface CompactQaResponseItem {
+  num: string;
+  questionRu: string;
+  answerRu: string;
+  explanationRu: string;
+  trapRu: string;
+  distractorsRu: string[];
+}
+
+function deterministicShuffle4(items: [string, string, string, string], seed: number): {
+  options: [string, string, string, string];
+  correctIndex: number;
+} {
+  // Correct answer always starts at index 0; deterministic rotation keeps quiz answers balanced across 0..3
+  const order = [0, 1, 2, 3];
+  let s = Math.abs(seed * 2654435761) >>> 0;
+  for (let i = 3; i > 0; i -= 1) {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    const j = s % (i + 1);
+    const tmp = order[i];
+    order[i] = order[j];
+    order[j] = tmp;
+  }
+  const options = order.map((idx) => items[idx]) as [string, string, string, string];
+  const correctIndex = order.indexOf(0);
+  return { options, correctIndex: correctIndex >= 0 ? correctIndex : 0 };
+}
+
+/**
+ * Deterministically expands a compact `{ lessonTitleRu, introRu, qaItems[] }` AI response
+ * into the full NetGuard lesson payload (qaBreakdown, flashcards, quizList, examTraps, plain, steps, etc.)
+ * in < 2 ms with 0 extra LLM tokens!
+ * Also passes through legacy expanded payloads unchanged if `qaBreakdown` is already present.
+ */
+export function expandCompactQaLessonPayload(
+  raw: Record<string, unknown>,
+  sourceQaItems: Array<{ qIndex: number; sourceNumber?: string; question: string; options?: string[]; answer: string }>,
+  outline: { order: number; title: string; summary: string; objective: string; sourceRef: string; qaRangeLabel?: string; estimatedMinutes?: number },
+): Record<string, unknown> {
+  // Already in legacy full format? Return unchanged.
+  if (Array.isArray(raw.qaBreakdown) && raw.qaBreakdown.length > 0 && !Array.isArray(raw.qaItems)) {
+    return raw;
+  }
+  const compactItems = Array.isArray(raw.qaItems) ? raw.qaItems : [];
+  if (compactItems.length === 0) return raw;
+
+  const srcByNum = new Map<string, typeof sourceQaItems[number]>();
+  for (let i = 0; i < sourceQaItems.length; i += 1) {
+    const it = sourceQaItems[i];
+    if (it.sourceNumber) srcByNum.set(String(it.sourceNumber).trim(), it);
+    srcByNum.set(String(it.qIndex), it);
+  }
+
+  const qaBreakdown: Array<{
+    qNumber: string;
+    originalQuestion: string;
+    questionRu: string;
+    correctAnswerRu: string;
+    explanationRu: string;
+    examTrapRu: string;
+  }> = [];
+  const flashcards: Array<{ front: string; back: string; hint: string }> = [];
+  const quizList: Array<{ question: string; options: [string, string, string, string]; correctIndex: number; explanation: string }> = [];
+  const examTraps: Array<{ trap: string; whyWrong: string; rightAnswer: string }> = [];
+
+  for (let i = 0; i < compactItems.length; i += 1) {
+    const rec = compactItems[i];
+    if (!rec || typeof rec !== 'object') continue;
+    const obj = rec as Record<string, unknown>;
+    const numRaw = String(obj.num ?? obj.qNumber ?? sourceQaItems[i]?.sourceNumber ?? sourceQaItems[i]?.qIndex ?? i + 1).trim();
+    const matchedSrc = srcByNum.get(numRaw) ?? sourceQaItems[i];
+    const displayNum = String(matchedSrc?.qIndex ?? numRaw);
+    const originalQuestion = String(matchedSrc?.question ?? obj.originalQuestion ?? '').trim();
+    const questionRu = String(obj.questionRu ?? '').trim();
+    const answerRu = String(obj.answerRu ?? obj.correctAnswerRu ?? '').trim();
+    const explanationRu = String(obj.explanationRu ?? '').trim();
+    const trapRu = String(obj.trapRu ?? obj.examTrapRu ?? '').trim();
+    if (!questionRu || !answerRu) continue;
+
+    qaBreakdown.push({
+      qNumber: displayNum,
+      originalQuestion,
+      questionRu,
+      correctAnswerRu: answerRu,
+      explanationRu: explanationRu || `Правильный ответ: ${answerRu}.`,
+      examTrapRu: trapRu || 'Внимательно сверяйте формулировку вопроса и точный термин.',
+    });
+
+    flashcards.push({
+      front: `#${displayNum}. ${questionRu}`,
+      back: explanationRu ? `${answerRu}\n\n${explanationRu}` : answerRu,
+      hint: trapRu || 'Вспомните ключевой термин или числовое значение.',
+    });
+
+    const rawDistractors = Array.isArray(obj.distractorsRu)
+      ? obj.distractorsRu
+          .map((d) => String(d ?? '').trim())
+          .filter((d) => d.length > 0 && d.toLowerCase() !== answerRu.toLowerCase())
+      : [];
+    const fallbackDistractors = [
+      'Противоположное значение / обратный режим',
+      'Не относится к данному параметру стандарта',
+      'Требует ручного отключения системы защиты',
+    ];
+    while (rawDistractors.length < 3) {
+      rawDistractors.push(fallbackDistractors[rawDistractors.length]);
+    }
+    const shuffled = deterministicShuffle4(
+      [answerRu, rawDistractors[0], rawDistractors[1], rawDistractors[2]],
+      outline.order * 100 + i + 1,
+    );
+    quizList.push({
+      question: `#${displayNum}. ${questionRu}`,
+      options: shuffled.options,
+      correctIndex: shuffled.correctIndex,
+      explanation: [
+        `Верный ответ: «${answerRu}».`,
+        explanationRu,
+        trapRu ? `Ловушка: ${trapRu}` : '',
+      ].filter(Boolean).join(' '),
+    });
+
+    if (trapRu && trapRu.length >= 10 && examTraps.length < 4) {
+      examTraps.push({
+        trap: `#${displayNum}: ${questionRu.slice(0, 90)}`,
+        whyWrong: trapRu,
+        rightAnswer: answerRu,
+      });
+    }
+  }
+
+  const lessonTitleRu = typeof raw.lessonTitleRu === 'string' && raw.lessonTitleRu.trim()
+    ? raw.lessonTitleRu.trim().slice(0, 64)
+    : '';
+  const introRu = typeof raw.introRu === 'string' && raw.introRu.trim()
+    ? raw.introRu.trim()
+    : outline.summary;
+
+  const rangeLabel = outline.qaRangeLabel || outline.sourceRef;
+  const finalTitle = lessonTitleRu && !lessonTitleRu.toLowerCase().startsWith('урок ')
+    ? `${rangeLabel}: ${lessonTitleRu}`
+    : outline.title;
+
+  const plainParts = [
+    introRu,
+    `В этом уроке полностью переведены и разобраны ${qaBreakdown.length} экзаменационных вопросов (${rangeLabel}) без пропусков и сокращений. Для каждого вопроса подготовлены объяснение, типичная экзаменационная ловушка, карточка зубрёжки (Active Recall) и тестовый вопрос с 4 вариантами ответа.`,
+    qaBreakdown.length > 0
+      ? `Ключевые темы блока: ${qaBreakdown.slice(0, 5).map((q) => `«${q.questionRu.slice(0, 60)}»`).join('; ')}.`
+      : '',
+  ].filter(Boolean);
+
+  return {
+    title: finalTitle,
+    level: qaBreakdown.length >= 18 ? 'Продвинутый' : 'Средний',
+    duration: `${outline.estimatedMinutes ?? Math.max(8, Math.round(qaBreakdown.length * 1.2))} мин`,
+    summary: introRu,
+    objective: outline.objective || `Запомнить точные ответы на все ${qaBreakdown.length} вопросов блока (${rangeLabel}).`,
+    sourceRef: rangeLabel,
+    tags: [rangeLabel, 'Q&A банк', `${qaBreakdown.length} вопр.`],
+    plain: plainParts.join('\n\n'),
+    analogy: 'Представьте этот блок как колоду из проверенных экзаменационных билетов: сначала прочтите разбор, затем прогоните карточки Active Recall, а в конце закрепите тестом с перемешанными вариантами.',
+    steps: [
+      { label: 'Шаг 1 · Разбор', text: `Прочитайте все ${qaBreakdown.length} вопросов и точных ответов в блоке разбора.` },
+      { label: 'Шаг 2 · Ловушки', text: 'Обратите внимание на похожие формулировки и экзаменационные подвохи под каждым вопросом.' },
+      { label: 'Шаг 3 · Карточки', text: `Пройдите ${flashcards.length} карточек зубрёжки и отметьте сложные пункты на повтор.` },
+      { label: 'Шаг 4 · Квиз', text: `Закрепите тему мини-тестом из ${quizList.length} вопросов с автопроверкой.` },
+    ],
+    commands: [],
+    mistake: {
+      symptom: 'Путаница между похожими терминами и числами внутри блока вопросов.',
+      cause: 'Механическое заучивание буквы варианта вместо смысла правильного ответа.',
+      fix: 'В карточках и квизе ориентируйтесь на суть ответа и пояснение, а не на позицию варианта.',
+    },
+    examTraps: examTraps.length >= 2 ? examTraps : qaBreakdown.slice(0, 2).map((q) => ({
+      trap: `#${q.qNumber}: ${q.questionRu.slice(0, 80)}`,
+      whyWrong: q.examTrapRu,
+      rightAnswer: q.correctAnswerRu,
+    })),
+    flashcards,
+    quizList,
+    qaBreakdown,
+    lab: {
+      task: `Закройте ответы и устно ответьте на 5 случайных вопросов из диапазона ${rangeLabel}.`,
+      solution: `Сверьте ответы с карточками зубрёжки и пройдите квиз на 100% точности.`,
+    },
+  };
+}
 
 export function formatMmSs(totalSeconds: number): string {
   const sec = Math.max(0, Math.floor(Number.isFinite(totalSeconds) ? totalSeconds : 0));
@@ -474,6 +662,60 @@ export function validateLessonQuality(
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const isQaMode = opts?.materialType === 'qa_bank' && (opts.expectedQaCount ?? 0) >= 4;
   const expectedQa = isQaMode ? Math.max(4, Math.round(opts!.expectedQaCount!)) : 0;
+
+  // Compact single-array Q&A response validation (fast path — 0 duplicated flashcards/quiz!)
+  const isCompactQaResponse = isQaMode && Array.isArray(obj.qaItems) && !Array.isArray(obj.qaBreakdown);
+  if (isCompactQaResponse) {
+    const qaArr = obj.qaItems as unknown[];
+    const validQa = qaArr.filter((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const rec = item as Record<string, unknown>;
+      return String(rec.questionRu ?? '').trim().length >= 4 && String(rec.answerRu ?? rec.correctAnswerRu ?? '').trim().length >= 1;
+    });
+    const qaMinRequired = Math.max(4, Math.floor(expectedQa * 0.9));
+    const introRu = typeof obj.introRu === 'string' ? obj.introRu.trim() : '';
+    const sampleRu = [
+      typeof obj.lessonTitleRu === 'string' ? obj.lessonTitleRu : '',
+      introRu,
+      ...validQa.slice(0, 12).map((item) => {
+        const rec = item as Record<string, unknown>;
+        return `${String(rec.questionRu ?? '')} ${String(rec.answerRu ?? '')} ${String(rec.explanationRu ?? '')}`;
+      }),
+    ].join('\n');
+    const slopHits = detectSlopPhrases(sampleRu);
+    const latinRatio = computeLatinRatioOutsideCodeAndParens(sampleRu);
+    const issues: LessonQualityIssue[] = [];
+    if (validQa.length < qaMinRequired) {
+      issues.push({
+        code: 'missing_qa_breakdown',
+        message: `Неполный компактный разбор qaItems: ${validQa.length} из ${expectedQa}. Переведи и верни КАЖДЫЙ вопрос батча!`,
+      });
+    }
+    if (slopHits.length > 0) {
+      issues.push({
+        code: 'slop_detected',
+        message: `Обнаружены запрещённые фразы-отписки: ${slopHits.join(', ')}.`,
+      });
+    }
+    if (latinRatio > 0.45) {
+      issues.push({
+        code: 'english_ratio',
+        message: `Слишком много непереведённого текста (${Math.round(latinRatio * 100)}%). Переведи вопросы и ответы на русский!`,
+      });
+    }
+    return {
+      ok: issues.length === 0,
+      latinRatio,
+      paragraphCount: introRu ? 2 : 1,
+      plainChars: introRu.length,
+      trapCount: validQa.length,
+      flashcardCount: validQa.length,
+      quizCount: validQa.length,
+      qaBreakdownCount: validQa.length,
+      slopHits,
+      issues,
+    };
+  }
 
   const plain = typeof obj.plain === 'string' ? obj.plain.trim() : '';
   const analogy = typeof obj.analogy === 'string' ? obj.analogy.trim() : '';

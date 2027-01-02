@@ -136,15 +136,23 @@ function parseQuestionBlocksFromLines(lines: string[]): Array<{
     } else if (startMatch) {
       const numVal = Number(startMatch[1]);
       const rest = startMatch[2].trim();
-      // Ignore tiny section headers like "1. Introduction" with no "?" and followed by short prose when not sequential
       const prevNum = current?.sourceNumber ? Number(current.sourceNumber) : 0;
       const isOptionNumber = /^[1-4]$/.test(startMatch[1]) && current && prevNum > 0 && numVal <= 4 && prevNum > numVal;
       const looksLikeSubNumber = prevNum > 0 && numVal === prevNum + 1;
       const isAnswerLine = ANSWER_LINE_RE.test(trimmed);
-      if (!isOptionNumber && !isAnswerLine && (looksLikeSubNumber || numVal >= 1) && rest.length >= 4) {
-        // Avoid accidentally treating numbered list inside an answer line right after "Javob:" as a new question
-        const lastLine = current?.bodyLines[current.bodyLines.length - 1] ?? '';
-        const insideOptions = Boolean(current && /^\s*[A-Da-d]\)/.test(lastLine));
+      const lastLine = current?.bodyLines[current.bodyLines.length - 1] ?? '';
+      const insideOptions = Boolean(current && /^\s*[A-Da-d]\)/.test(lastLine));
+      // Prevent numbered sub-items inside an answer ("Javob:\n1. ...\n2. ...\n3. ...") from splitting into fake questions
+      const insideAnswer = Boolean(current && current.bodyLines.some((l) => ANSWER_LINE_RE.test(l.trim())));
+      const looksLikeResetSubList = insideAnswer && !looksLikeSubNumber && numVal <= 6 && !rest.includes('?') && !ANSWER_LINE_RE.test(rest);
+      const startsWithExplicitKeyword = /^\s*(?:savol|вопрос|question|№)\s*\d/i.test(trimmed);
+      if (
+        !isOptionNumber
+        && !isAnswerLine
+        && (startsWithExplicitKeyword || !looksLikeResetSubList)
+        && (looksLikeSubNumber || numVal >= 1)
+        && rest.length >= 4
+      ) {
         if (!insideOptions || looksLikeSubNumber || numVal > 4) {
           isNew = true;
           srcNum = startMatch[1];
@@ -406,15 +414,15 @@ export function computeLessonQuota(params: {
 
   if (params.materialType === 'qa_bank' && qaCount >= 8) {
     if (params.depth === 'deep') {
-      // 8–10 questions per lesson (200 questions -> 20–25 lessons)
-      const itemsPerLesson = qaCount >= 100 ? 10 : Math.min(10, Math.max(6, Math.ceil(qaCount / 12)));
+      // Full cramming: 10–15 questions per lesson (298 Q&As -> 25 lessons at 12/lesson)
+      const itemsPerLesson = qaCount >= 100 ? 12 : Math.min(12, Math.max(8, Math.ceil(qaCount / 10)));
       const target = Math.max(1, Math.ceil(qaCount / itemsPerLesson));
       return { minLessons: target, targetLessons: target, itemsPerLesson };
     }
-    // auto: 10–15 questions per lesson (200 questions -> 14–16 lessons)
-    const itemsPerLesson = qaCount >= 120 ? 14 : qaCount >= 40 ? 12 : 10;
+    // Auto (smart): 18–25 questions per lesson (298 Q&As -> 15 lessons at 20/lesson, saves ~32% calls!)
+    const itemsPerLesson = qaCount >= 200 ? 20 : qaCount >= 90 ? 18 : qaCount >= 36 ? 15 : Math.min(12, qaCount);
     const target = Math.max(1, Math.ceil(qaCount / itemsPerLesson));
-    const min = Math.max(1, Math.ceil(qaCount / 15));
+    const min = Math.max(1, Math.ceil(qaCount / 25));
     return { minLessons: Math.min(min, target), targetLessons: target, itemsPerLesson };
   }
 
@@ -499,7 +507,7 @@ export function buildDeterministicQaOutlines(
   itemsPerLesson: number,
   languageHint: string,
 ): DeterministicOutlineDraft[] {
-  const step = Math.max(4, Math.min(18, Math.round(itemsPerLesson)));
+  const step = Math.max(4, Math.min(60, Math.round(itemsPerLesson)));
   const outlines: DeterministicOutlineDraft[] = [];
 
   for (let start = 0; start < qaItems.length; start += step) {
@@ -507,9 +515,19 @@ export function buildDeterministicQaOutlines(
     if (batch.length === 0) continue;
     const first = batch[0];
     const last = batch[batch.length - 1];
-    const firstLabel = first.sourceNumber || String(first.qIndex);
-    const lastLabel = last.sourceNumber || String(last.qIndex);
-    const rangeLabel = first.qIndex === last.qIndex
+    // Use strict sequential 1-based range (qIndex) unless sourceNumber is cleanly monotonic matching batch length.
+    // This guarantees we NEVER emit corrupted headers like "Вопросы 1-3" or "Вопросы 15-3".
+    const firstSrcNum = first.sourceNumber && /^\d+$/.test(first.sourceNumber.trim()) ? Number(first.sourceNumber.trim()) : NaN;
+    const lastSrcNum = last.sourceNumber && /^\d+$/.test(last.sourceNumber.trim()) ? Number(last.sourceNumber.trim()) : NaN;
+    const sourceRangeIsConsistent =
+      Number.isFinite(firstSrcNum)
+      && Number.isFinite(lastSrcNum)
+      && firstSrcNum >= 1
+      && lastSrcNum >= firstSrcNum
+      && (lastSrcNum - firstSrcNum + 1) === batch.length;
+    const firstLabel = sourceRangeIsConsistent ? String(firstSrcNum) : String(start + 1);
+    const lastLabel = sourceRangeIsConsistent ? String(lastSrcNum) : String(start + batch.length);
+    const rangeLabel = firstLabel === lastLabel
       ? `Вопрос ${firstLabel}`
       : `Вопросы ${firstLabel}–${lastLabel}`;
     const chunkSet = new Set(batch.map((q) => Math.max(1, q.chunkIndex)));
@@ -521,9 +539,9 @@ export function buildDeterministicQaOutlines(
       summary: `Полный разбор, перевод (${languageHint}) и закрепление ${batch.length} экзаменационных вопросов (${rangeLabel}).`,
       objective: `Освоить точные правильные ответы, ловушки и карточки зубрёжки для всех ${batch.length} вопросов блока.`,
       sourceRef: rangeLabel,
-      estimatedMinutes: Math.max(10, batch.length * 2),
+      estimatedMinutes: Math.max(8, Math.round(batch.length * 1.2)),
       keyTopics: batch.slice(0, 6).map((q) => q.question.slice(0, 72)),
-      requiredFacts: batch.map((q) => `#${q.sourceNumber || q.qIndex}: ${q.question.slice(0, 120)}`),
+      requiredFacts: [],
       chunkIndices: Array.from(chunkSet).sort((a, b) => a - b),
       qaIndices: batch.map((q) => q.qIndex),
       qaRangeLabel: rangeLabel,
@@ -619,3 +637,72 @@ export function buildCompactQaCheatSheet(
   ];
   return lines.join('\n');
 }
+
+/**
+ * Pure zero-LLM blueprint builder for `qa_bank` sources (< 5 ms, 0 API tokens spent!).
+ * Skips both map_chunk AND blueprint LLM calls completely.
+ */
+export function buildCompactQaBlueprint(params: {
+  title: string;
+  qaItems: ExtractedQaItem[];
+  totalChars: number;
+  chunksCount: number;
+  depth: StudyDepthModeShared;
+  languageHint: string;
+}): {
+  courseTitle: string;
+  detectedLanguage: string;
+  difficulty: 'С нуля' | 'Средний' | 'Продвинутый';
+  totalEstimatedMinutes: number;
+  overview: string;
+  examCheatSheet: string;
+  lessonOutlines: DeterministicOutlineDraft[];
+  materialType: 'qa_bank';
+  coverage: {
+    materialType: 'qa_bank';
+    chunksCount: number;
+    coveredChunksCount: number;
+    detectedQACount: number;
+    lessonCount: number;
+    minLessons: number;
+    targetLessons: number;
+    repairedDeterministically: boolean;
+    languageHint: string;
+  };
+} {
+  const quota = computeLessonQuota({
+    totalChars: params.totalChars,
+    chunksCount: params.chunksCount,
+    detectedQACount: params.qaItems.length,
+    depth: params.depth,
+    materialType: 'qa_bank',
+  });
+  const outlines = buildDeterministicQaOutlines(
+    params.qaItems,
+    quota.itemsPerLesson || 20,
+    params.languageHint,
+  );
+  const courseTitle = params.title.trim() || 'Экзаменационный банк вопросов';
+  return {
+    courseTitle,
+    detectedLanguage: params.languageHint,
+    difficulty: params.qaItems.length >= 120 ? 'Продвинутый' : 'Средний',
+    totalEstimatedMinutes: outlines.reduce((acc, o) => acc + o.estimatedMinutes, 0),
+    overview: `Мгновенно нарезанный экзаменационный курс: ${params.qaItems.length} вопросов в ${outlines.length} уроках без потерь (${params.languageHint}). План построен локально за 0 LLM-запросов.`,
+    examCheatSheet: buildCompactQaCheatSheet(courseTitle, params.qaItems, params.languageHint),
+    lessonOutlines: outlines,
+    materialType: 'qa_bank',
+    coverage: {
+      materialType: 'qa_bank',
+      chunksCount: params.chunksCount,
+      coveredChunksCount: params.chunksCount,
+      detectedQACount: params.qaItems.length,
+      lessonCount: outlines.length,
+      minLessons: quota.minLessons,
+      targetLessons: quota.targetLessons,
+      repairedDeterministically: false,
+      languageHint: params.languageHint,
+    },
+  };
+}
+

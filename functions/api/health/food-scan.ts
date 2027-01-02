@@ -7,6 +7,8 @@
 import { repairAndParseJson } from './auditSchemas.ts';
 import {
   buildRouteHeaders,
+  getPoolNextCooldownInfo,
+  maskApiKey,
   resolveKeyPool,
   selectCandidates,
   type AiRouterEnv,
@@ -17,7 +19,9 @@ import {
   streamTextWithRouter,
   type UnifiedContentBlock,
 } from '../_shared/aiAdapters.ts';
-import type { AiCapability } from '../_shared/aiTypes.ts';
+import type { AiCapability, AiProviderId } from '../_shared/aiTypes.ts';
+
+const HEALTH_ALLOWED_PROVIDERS: AiProviderId[] = ['gemini'];
 import {
   FOOD_SCAN_MODEL,
   FOOD_SCAN_SCHEMA,
@@ -78,16 +82,39 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
 
   const capabilities: AiCapability[] = hasImage ? ['vision'] : ['text'];
   const pool = resolveKeyPool(context.env, context.request);
-  const candidates = selectCandidates(pool, { capabilities });
+  const candidates = selectCandidates(pool, {
+    capabilities,
+    allowedProviders: HEALTH_ALLOWED_PROVIDERS,
+    strictProvider: true,
+  });
+  const wantsSseEarly = (context.request.headers.get('accept') ?? '').includes('text/event-stream');
   if (candidates.length === 0) {
-    return jsonResponse(
-      {
-        error: hasImage
-          ? 'Нет доступных vision-ключей (Gemini / OpenRouter / Tooken Club / OpenAI / Groq Vision) для анализа фото.'
-          : 'Нет доступных API-ключей ИИ для анализа блюда.',
-      },
-      503,
-    );
+    const cd = getPoolNextCooldownInfo(pool, capabilities, HEALTH_ALLOWED_PROVIDERS);
+    if (cd.coolingCount > 0 && cd.retryAfterSec !== null && !cd.allDailyExhausted) {
+      if (!wantsSseEarly || cd.retryAfterSec > 40) {
+        return jsonResponse(
+          {
+            error: `Все ключи Google Gemini временно в RPM-паузе. Повторите через ${cd.retryAfterSec} сек (подмена провайдером отключена).`,
+            retryAfterSec: cd.retryAfterSec,
+          },
+          429,
+        );
+      }
+    } else if (cd.allDailyExhausted) {
+      return jsonResponse(
+        {
+          error: 'Дневная квота исчерпана на всех активных ключах Google Gemini. Добавьте резервный AIza-ключ в «Настройки → Провайдеры ИИ» (подмена провайдером для сканера еды запрещена).',
+        },
+        429,
+      );
+    } else {
+      return jsonResponse(
+        {
+          error: 'Нет доступных ключей Google Gemini (GEMINI_API_KEYS / AIza...). Для сканера еды и КБЖУ разрешён строго Google Gemini.',
+        },
+        503,
+      );
+    }
   }
 
   const promptText = buildFoodScanPrompt({
@@ -120,6 +147,8 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
         thinkingLevel,
         maxOutputTokens,
         capabilities,
+        allowedProviders: HEALTH_ALLOWED_PROVIDERS,
+        strictProvider: true,
         ttfbTimeoutMs: hasImage ? 15_000 : 8_500,
       });
 
@@ -157,7 +186,9 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
       let accumulated = '';
       let lastDeltaEmit = 0;
       let activeModel = candidates[0]?.model ?? FOOD_SCAN_MODEL;
-      let activeProvider = candidates[0]?.provider ?? 'gemini';
+      let activeProvider: AiProviderId = candidates[0]?.provider ?? 'gemini';
+      let activeKeyLabel = candidates[0]?.label ?? '';
+      let activeMaskedKey = candidates[0] ? maskApiKey(candidates[0].apiKey) : '';
 
       const safeEnqueue = (chunk: string) => {
         if (cancelled) return;
@@ -189,6 +220,8 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
         approxTokens: 0,
         provider: activeProvider,
         model: activeModel,
+        keyLabel: activeKeyLabel || undefined,
+        maskedKey: activeMaskedKey || undefined,
       }));
 
       heartbeat = setInterval(() => {
@@ -200,6 +233,8 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
           approxTokens: Math.ceil(accumulated.length / 4),
           provider: activeProvider,
           model: activeModel,
+          keyLabel: activeKeyLabel || undefined,
+          maskedKey: activeMaskedKey || undefined,
         }));
       }, HEARTBEAT_MS);
 
@@ -215,20 +250,47 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
             thinkingLevel,
             maxOutputTokens,
             capabilities,
+            allowedProviders: HEALTH_ALLOWED_PROVIDERS,
+            strictProvider: true,
+            maxCooldownWaitSec: 40,
             ttfbTimeoutMs: hasImage ? 15_000 : 8_500,
           },
           (event) => {
             if (cancelled) return;
+            if (event.type === 'status') {
+              if (event.attempt) {
+                activeProvider = event.attempt.provider;
+                activeModel = event.attempt.model;
+                activeKeyLabel = event.attempt.keyLabel;
+                activeMaskedKey = event.attempt.maskedKey;
+              }
+              safeEnqueue(formatSse('status', {
+                stage: accumulated.length > 0 ? 'generating' : 'connecting',
+                elapsedMs: Date.now() - startedAt,
+                bytes: accumulated.length,
+                approxTokens: Math.ceil(accumulated.length / 4),
+                provider: activeProvider,
+                model: activeModel,
+                keyLabel: activeKeyLabel || undefined,
+                maskedKey: activeMaskedKey || undefined,
+                message: event.message,
+              }));
+              return;
+            }
             if (event.type === 'failover' && event.failover) {
               activeModel = event.failover.toModel;
               activeProvider = event.failover.toProvider;
+              activeKeyLabel = event.failover.toKeyLabel;
+              if (event.attempt?.maskedKey) activeMaskedKey = event.attempt.maskedKey;
               safeEnqueue(formatSse('status', {
                 stage: 'failover',
                 elapsedMs: Date.now() - startedAt,
                 provider: activeProvider,
                 model: activeModel,
+                keyLabel: activeKeyLabel || undefined,
+                maskedKey: activeMaskedKey || undefined,
                 failover: event.failover,
-                message: `↻ Auto-Failover: ${event.failover.fromProvider} ${event.failover.fromKeyLabel} → ${event.failover.toProvider} ${event.failover.toKeyLabel}`,
+                message: `↻ Gemini Key Failover: ${event.failover.fromKeyLabel} → ${event.failover.toKeyLabel} (${event.failover.reason})`,
               }));
               return;
             }
@@ -244,6 +306,8 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
                   approxTokens: Math.ceil(accumulated.length / 4),
                   provider: activeProvider,
                   model: activeModel,
+                  keyLabel: activeKeyLabel || undefined,
+                  maskedKey: activeMaskedKey || undefined,
                 }));
               }
             }
@@ -268,6 +332,7 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
           data: parsed.value,
           repaired: parsed.repaired,
           model: result.meta.model,
+          provider: result.meta.provider,
           route: result.meta,
           durationMs: Date.now() - startedAt,
           bytes: accumulated.length,
@@ -281,6 +346,9 @@ export async function onRequestPost(context: WorkerContext): Promise<Response> {
           status,
           code: status === 429 ? 'RATE_LIMIT' : status === 401 ? 'AUTH_ERROR' : 'UPSTREAM_ERROR',
           message: msg,
+          provider: activeProvider,
+          model: activeModel,
+          keyLabel: activeKeyLabel || undefined,
           retryable: status === 429 || status >= 500,
         }));
       } finally {

@@ -9,10 +9,12 @@
 import {
   DEFAULT_PROVIDER_ORDER,
   isAiProviderId,
+  isProviderTier,
   isRoutingStrategy,
   type AiOverridesHeaderPayload,
   type AiProviderId,
   type AiRouteMeta,
+  type ProviderTier,
   type ProvidersApiResponse,
   type RoutingStrategy,
   type UserKeyOverrideEntry,
@@ -21,6 +23,7 @@ import {
 export type {
   AiProviderId,
   AiRouteMeta,
+  ProviderTier,
   ProvidersApiResponse,
   RoutingStrategy,
   UserKeyOverrideEntry,
@@ -28,8 +31,10 @@ export type {
 
 export interface ClientAiRouterState {
   autoFailover: boolean;
+  allowEmergencyFallback: boolean;
   strategy: RoutingStrategy;
   providerOrder: AiProviderId[];
+  providerTiers: Partial<Record<AiProviderId, ProviderTier>>;
   selectedModels: Partial<Record<AiProviderId, string>>;
   disabledKeyIds: string[];
   customBaseUrls: Partial<Record<AiProviderId, string>>;
@@ -41,8 +46,10 @@ const AI_ROUTER_CHANGED_EVENT = 'netguard:ai-router-changed';
 
 export const DEFAULT_CLIENT_AI_ROUTER_STATE: ClientAiRouterState = {
   autoFailover: true,
+  allowEmergencyFallback: true,
   strategy: 'min_latency',
   providerOrder: [...DEFAULT_PROVIDER_ORDER],
+  providerTiers: {},
   selectedModels: {},
   disabledKeyIds: [],
   customBaseUrls: {},
@@ -81,10 +88,20 @@ export function loadClientAiRouterState(): ClientAiRouterState {
             Boolean(k && typeof k === 'object' && isAiProviderId(k.provider) && typeof k.apiKey === 'string' && k.apiKey.trim().length >= 6),
         )
       : [];
+    const providerTiers: Partial<Record<AiProviderId, ProviderTier>> = {};
+    if (parsed.providerTiers && typeof parsed.providerTiers === 'object') {
+      for (const [k, v] of Object.entries(parsed.providerTiers as Record<string, unknown>)) {
+        if (isAiProviderId(k) && isProviderTier(v)) {
+          providerTiers[k] = v;
+        }
+      }
+    }
     return {
       autoFailover: typeof parsed.autoFailover === 'boolean' ? parsed.autoFailover : true,
+      allowEmergencyFallback: typeof parsed.allowEmergencyFallback === 'boolean' ? parsed.allowEmergencyFallback : true,
       strategy: isRoutingStrategy(parsed.strategy) ? parsed.strategy : 'min_latency',
       providerOrder: normalizeOrder(parsed.providerOrder),
+      providerTiers,
       selectedModels: parsed.selectedModels && typeof parsed.selectedModels === 'object' ? parsed.selectedModels : {},
       disabledKeyIds: Array.isArray(parsed.disabledKeyIds)
         ? parsed.disabledKeyIds.filter((x): x is string => typeof x === 'string')
@@ -142,8 +159,10 @@ export function buildAiRouterHeaders(preferredProvider?: AiProviderId): Record<s
     })),
     prefs: {
       autoFailover: state.autoFailover,
+      allowEmergencyFallback: state.allowEmergencyFallback,
       strategy: state.strategy,
       providerOrder: state.providerOrder,
+      providerTiers: state.providerTiers,
       selectedModels: state.selectedModels,
       disabledKeyIds: state.disabledKeyIds,
       preferredProvider,
@@ -199,6 +218,9 @@ export function detectClientKeyProvider(rawKey: string): AiProviderId | null {
 export function formatRouteBadge(meta?: AiRouteMeta | null): string | null {
   if (!meta) return null;
   const ms = `${Math.max(1, Math.round(meta.latencyMs))}ms`;
+  if (meta.emergencyMode) {
+    return `⚠ Аварийный режим (использован резервный API: ${meta.providerName}) · ${meta.keyLabel} (${meta.model}) · ${ms}`;
+  }
   if (meta.fromFallback && meta.failoverChain.length > 0) {
     const lastFail = meta.failoverChain[meta.failoverChain.length - 1];
     const reasonTag = lastFail.status ? `${lastFail.status}` : lastFail.reason;

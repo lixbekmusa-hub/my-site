@@ -4,12 +4,14 @@
  * Map-Reduce chunking, and checkpointed lesson generation (resume anytime).
  */
 import {
+  expandCompactQaLessonPayload,
   formatQualityRetryFeedback,
   validateLessonQuality,
   type StudyDepthMode,
   type StudySourceKind,
 } from '../../functions/api/study/studySchemas';
 import {
+  buildCompactQaBlueprint,
   detectMaterialMode,
   detectSourceLanguageHint,
   extractQaItemsDeterministic,
@@ -18,7 +20,7 @@ import {
   type ExtractedQaItem,
   type StudyMaterialMode,
 } from '../../functions/api/study/qaExtractor';
-import { buildAiRouterHeaders } from './aiRouterClient';
+import { buildAiRouterHeaders, loadClientAiRouterState } from './aiRouterClient';
 import {
   extractAudioChunksClient,
   extractPdfClient,
@@ -63,6 +65,64 @@ export interface StudyProgressUpdate {
   logs?: string[];
   plannedLessons?: PlannedLessonProgressItem[];
   coverageLabel?: string;
+  partialSource?: StudySourceRecord;
+}
+
+export class StudyStreamError extends Error {
+  status?: number;
+  code?: string;
+  retryAfterSec: number | null;
+  allDailyExhausted: boolean;
+  retryable: boolean;
+
+  constructor(
+    message: string,
+    opts?: {
+      status?: number;
+      code?: string;
+      retryAfterSec?: number | null;
+      allDailyExhausted?: boolean;
+      retryable?: boolean;
+    },
+  ) {
+    super(message);
+    this.name = 'StudyStreamError';
+    this.status = opts?.status;
+    this.code = opts?.code;
+    this.retryAfterSec = typeof opts?.retryAfterSec === 'number' && opts.retryAfterSec > 0 ? opts.retryAfterSec : null;
+    this.allDailyExhausted = Boolean(opts?.allDailyExhausted);
+    this.retryable = opts?.retryable ?? true;
+  }
+}
+
+function parseRetryAfterSecFromError(err: unknown, fallbackSec = 25): number {
+  if (err instanceof StudyStreamError && err.retryAfterSec !== null && err.retryAfterSec > 0) {
+    return Math.min(65, Math.max(3, Math.ceil(err.retryAfterSec)));
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const jsonDelay = /retryDelay["'\s:=]+(\d+(?:\.\d+)?)\s*(ms|s|m)?/i.exec(msg);
+  if (jsonDelay) {
+    const val = Number(jsonDelay[1]);
+    const unit = (jsonDelay[2] || 's').toLowerCase();
+    const sec = unit === 'ms' ? val / 1000 : unit === 'm' ? val * 60 : val;
+    if (Number.isFinite(sec) && sec > 0) return Math.min(65, Math.max(3, Math.ceil(sec)));
+  }
+  const phrase = /(?:retry|try again|wait|через)\s+(?:in\s+|after\s+)?(\d+(?:\.\d+)?)\s*(ms|s|sec(?:onds?)?|сек\.?|m|min(?:utes?)?|мин)/i.exec(msg);
+  if (phrase) {
+    const val = Number(phrase[1]);
+    const unit = phrase[2].toLowerCase();
+    const sec = unit === 'ms' ? val / 1000 : (unit === 'm' || unit.startsWith('min') || unit.startsWith('мин')) ? val * 60 : val;
+    if (Number.isFinite(sec) && sec > 0) return Math.min(65, Math.max(3, Math.ceil(sec)));
+  }
+  return fallbackSec;
+}
+
+function isRateLimitError(err: unknown): boolean {
+  if (err instanceof StudyStreamError && (err.status === 429 || err.code === 'RATE_LIMIT' || err.code === 'QUOTA_EXHAUSTED_DAILY')) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /\b429\b|RATE_LIMIT|QUOTA_EXHAUSTED|too many requests|слишком много запросов|resource_exhausted/i.test(msg);
 }
 
 const IDLE_TIMEOUT_MS = 45_000;
@@ -71,7 +131,7 @@ const MAX_TOTAL_TIMEOUT_MS = 300_000;
 async function postSseJson<T>(
   url: string,
   payload: Record<string, unknown>,
-  onTick?: (info: { stage?: string; approxTokens?: number; elapsedMs?: number; message?: string }) => void,
+  onTick?: (info: { stage?: string; approxTokens?: number; elapsedMs?: number; message?: string; emergencyMode?: boolean; provider?: string; tier?: number }) => void,
   signal?: AbortSignal,
 ): Promise<T> {
   const controller = new AbortController();
@@ -105,15 +165,24 @@ async function postSseJson<T>(
 
     if (!res.ok) {
       let errMsg = `HTTP ${res.status}: ошибка сервера`;
+      let code: string | undefined;
       try {
         const errBody = (await res.json()) as { error?: string; code?: string };
+        code = errBody?.code;
         if (errBody?.error) {
-          errMsg = `HTTP ${res.status}${errBody.code ? ` (${errBody.code})` : ''}: ${errBody.error}`;
+          errMsg = `HTTP ${res.status}${code ? ` (${code})` : ''}: ${errBody.error}`;
         }
       } catch {
         // Ignore parse error
       }
-      throw new Error(errMsg);
+      const raRaw = res.headers.get('retry-after');
+      const raNum = raRaw && /^\d+(\.\d+)?$/.test(raRaw.trim()) ? Number(raRaw.trim()) : null;
+      throw new StudyStreamError(errMsg, {
+        status: res.status,
+        code,
+        retryAfterSec: raNum,
+        retryable: res.status === 429 || res.status >= 500,
+      });
     }
 
     if (!res.body) {
@@ -124,7 +193,7 @@ async function postSseJson<T>(
     const decoder = new TextDecoder();
     let buffer = '';
     let finalData: T | undefined;
-    let streamError = '';
+    let streamErrorObj: StudyStreamError | null = null;
 
     while (true) {
       const { value, done } = await reader.read();
@@ -157,11 +226,27 @@ async function postSseJson<T>(
             approxTokens: typeof parsed.approxTokens === 'number' ? parsed.approxTokens : undefined,
             elapsedMs: typeof parsed.elapsedMs === 'number' ? parsed.elapsedMs : Date.now() - startedAt,
             message: typeof parsed.message === 'string' ? parsed.message : undefined,
-          } as { stage?: string; approxTokens?: number; elapsedMs?: number; message?: string });
+            emergencyMode: typeof parsed.emergencyMode === 'boolean' ? parsed.emergencyMode : undefined,
+            provider: typeof parsed.provider === 'string' ? parsed.provider : undefined,
+            tier: typeof parsed.tier === 'number' ? parsed.tier : undefined,
+          });
         } else if (eventName === 'complete') {
           finalData = parsed.data as T;
-          const route = parsed.route as { provider?: string; model?: string; maskedKey?: string; endpointUrl?: string; latencyMs?: number } | undefined;
+          const route = parsed.route as {
+            provider?: string;
+            providerName?: string;
+            model?: string;
+            maskedKey?: string;
+            endpointUrl?: string;
+            latencyMs?: number;
+            emergencyMode?: boolean;
+          } | undefined;
           if (route?.provider) {
+            if (route.emergencyMode) {
+              const emsg = `⚠ Аварийный режим (использован резервный API: ${route.providerName || route.provider}) · model=${route.model || ''}`;
+              console.warn(`[study] ${emsg}`);
+              onTick?.({ stage: 'emergency', emergencyMode: true, provider: route.provider, message: emsg });
+            }
             console.info(
               `[study] [provider=${route.provider}] ${route.endpointUrl || ''} · model=${route.model || ''} · key=${route.maskedKey || ''} · HTTP 200 (${route.latencyMs ?? 0}ms)`,
             );
@@ -170,16 +255,22 @@ async function postSseJson<T>(
           const status = typeof parsed.status === 'number' ? parsed.status : undefined;
           const code = typeof parsed.code === 'string' ? parsed.code : undefined;
           const rawMessage = typeof parsed.message === 'string' ? parsed.message : 'Ошибка потоковой генерации.';
-          streamError = `${status ? `HTTP ${status}` : 'STREAM'}${code ? ` (${code})` : ''}: ${rawMessage}`;
+          const retryAfterSec = typeof parsed.retryAfterSec === 'number' && parsed.retryAfterSec > 0 ? parsed.retryAfterSec : null;
+          const allDailyExhausted = Boolean(parsed.allDailyExhausted);
+          const retryable = typeof parsed.retryable === 'boolean' ? parsed.retryable : true;
+          streamErrorObj = new StudyStreamError(
+            `${status ? `HTTP ${status}` : 'STREAM'}${code ? ` (${code})` : ''}: ${rawMessage}`,
+            { status, code, retryAfterSec, allDailyExhausted, retryable },
+          );
         }
       }
     }
 
-    if (streamError) throw new Error(streamError);
+    if (streamErrorObj) throw streamErrorObj;
     if (finalData === undefined) throw new Error('JSON_ERROR: поток завершился без итоговых данных.');
     return finalData;
   } catch (err) {
-    if (timedOutReason) throw new Error(`HTTP 504 (TIMEOUT): ${timedOutReason}`);
+    if (timedOutReason) throw new StudyStreamError(`HTTP 504 (TIMEOUT): ${timedOutReason}`, { status: 504, code: 'TIMEOUT', retryable: true });
     throw err;
   } finally {
     if (idleTimer) clearTimeout(idleTimer);
@@ -188,32 +279,48 @@ async function postSseJson<T>(
   }
 }
 
+interface OcrBatchSummary {
+  items: Array<{ marker: string; text: string; visualNotes: string }>;
+  failedMarkers: string[];
+  warnings: string[];
+}
+
 async function runOcrBatches(
   frames: ExtractedImageFrame[],
   title: string,
   onProgress: (msg: string, ratio: number) => void,
   signal?: AbortSignal,
-): Promise<Array<{ marker: string; text: string; visualNotes: string }>> {
-  const results: Array<{ marker: string; text: string; visualNotes: string }> = [];
+): Promise<OcrBatchSummary> {
+  const items: Array<{ marker: string; text: string; visualNotes: string }> = [];
+  const failedMarkers: string[] = [];
+  const warnings: string[] = [];
   const batchSize = 3;
   for (let i = 0; i < frames.length; i += batchSize) {
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
     const slice = frames.slice(i, i + batchSize);
     const end = Math.min(frames.length, i + batchSize);
-    onProgress(`OCR слайдов/страниц: ${i + 1}–${end} из ${frames.length}`, i / Math.max(1, frames.length));
-    const resp = await postSseJson<{ items?: Array<{ marker: string; text: string; visualNotes: string }> }>(
-      '/api/study/analyze',
-      {
-        action: 'ocr_batch',
-        title,
-        images: slice.map((f) => ({ marker: f.marker, base64: f.base64, mimeType: f.mimeType })),
-      },
-      undefined,
-      signal,
-    );
-    if (Array.isArray(resp.items)) results.push(...resp.items);
+    onProgress(`OCR слайдов/страниц (Gemini): ${i + 1}–${end} из ${frames.length}`, i / Math.max(1, frames.length));
+    try {
+      const resp = await postSseJson<{ items?: Array<{ marker: string; text: string; visualNotes: string }> }>(
+        '/api/study/analyze',
+        {
+          action: 'ocr_batch',
+          title,
+          images: slice.map((f) => ({ marker: f.marker, base64: f.base64, mimeType: f.mimeType })),
+        },
+        undefined,
+        signal,
+      );
+      if (Array.isArray(resp.items)) items.push(...resp.items);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      const reason = err instanceof Error ? err.message : 'Vision OCR недоступен';
+      const labels = slice.map((f) => f.marker);
+      failedMarkers.push(...labels);
+      warnings.push(`[WARN] Vision OCR пропущен (${labels.join(', ')}): ${reason}`);
+    }
   }
-  return results;
+  return { items, failedMarkers, warnings };
 }
 
 function normalizeDifficulty(raw: unknown): 'С нуля' | 'Средний' | 'Продвинутый' {
@@ -262,10 +369,14 @@ function normalizeBlueprint(raw: Partial<StudyBlueprint> & { materialType?: Dete
 }
 
 function normalizeLesson(
-  raw: Record<string, unknown>,
+  rawInput: Record<string, unknown>,
   source: StudySourceRecord,
   outline: LessonOutlineItem,
+  batchQaItems: ExtractedQaItem[] = [],
 ): GeneratedStudyLesson {
+  const raw = batchQaItems.length > 0 && Array.isArray(rawInput.qaItems) && !Array.isArray(rawInput.qaBreakdown)
+    ? expandCompactQaLessonPayload(rawInput, batchQaItems, outline)
+    : rawInput;
   const safeId = `ai-${source.id.replace(/^src-/, '')}-${String(outline.order).padStart(2, '0')}`;
   const rawTraps = Array.isArray(raw.examTraps) ? raw.examTraps : [];
   const examTraps: StudyExamTrap[] = rawTraps
@@ -460,13 +571,14 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
       );
 
       if (pdfRes.ocrPages.length > 0) {
-        const ocrItems = await runOcrBatches(
+        const plainTextWithoutMarkers = extractedText.replace(/\{\{OCR_PENDING_\d+\}\}/g, '').trim();
+        const ocrSummary = await runOcrBatches(
           pdfRes.ocrPages,
           rawTitle,
           (msg, ratio) => opts.onProgress({ phase: 'ocr', message: msg, percent: Math.round(26 + ratio * 18), logs: [...logs] }),
           opts.signal,
         );
-        for (const item of ocrItems) {
+        for (const item of ocrSummary.items) {
           const pageMatch = item.marker.match(/\d+/);
           const merged = item.visualNotes ? `${item.text}\n[Схема: ${item.visualNotes}]` : item.text;
           if (pageMatch) {
@@ -475,8 +587,34 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
             extractedText += `\n\n${item.marker}\n${merged}`;
           }
         }
+        if (ocrSummary.failedMarkers.length > 0) {
+          if (plainTextWithoutMarkers.length < 200 && ocrSummary.items.length === 0) {
+            throw new Error(
+              `Не удалось распознать сканированные страницы PDF (нужен рабочий ключ Google Gemini для Vision OCR). ${ocrSummary.warnings[0] ?? ''}`.trim(),
+            );
+          }
+          for (const marker of ocrSummary.failedMarkers) {
+            const pageMatch = marker.match(/\d+/);
+            if (pageMatch) {
+              extractedText = extractedText.replace(
+                `{{OCR_PENDING_${pageMatch[0]}}}`,
+                `[Стр. ${pageMatch[0]}: скан пропущен — Vision API недоступен]`,
+              );
+            }
+          }
+          for (const w of ocrSummary.warnings) {
+            pushLog(w, 'ocr', 42);
+          }
+          pushLog(
+            `[WARN] Пропущено скан-страниц: ${ocrSummary.failedMarkers.length} из ${pdfRes.ocrPages.length}. Продолжаем разбор ${plainTextWithoutMarkers.length.toLocaleString('ru-RU')} симв. основного текста.`,
+            'ocr',
+            44,
+          );
+        }
         extractedText = extractedText.replace(/\{\{OCR_PENDING_\d+\}\}/g, '[Пустая страница / изображение не распознано]');
-        pushLog(`Vision OCR завершён: ${ocrItems.length} стр. распознано (${extractedText.length.toLocaleString('ru-RU')} симв.)`, 'ocr', 44);
+        if (ocrSummary.items.length > 0) {
+          pushLog(`Vision OCR завершён: ${ocrSummary.items.length} стр. распознано (${extractedText.length.toLocaleString('ru-RU')} симв.)`, 'ocr', 44);
+        }
       }
     } else if (opts.sourceKind === 'video') {
       const vidRes = await extractVideoClient(
@@ -487,14 +625,16 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
       durationSeconds = vidRes.durationSeconds;
       if (vidRes.audioFallbackNote) pushLog(`⚠ ${vidRes.audioFallbackNote}`, 'extract', 28);
 
-      const slideItems = vidRes.keyframes.length > 0
+      const slideOcr = vidRes.keyframes.length > 0
         ? await runOcrBatches(
             vidRes.keyframes,
             rawTitle,
             (msg, ratio) => opts.onProgress({ phase: 'ocr', message: msg, percent: Math.round(30 + ratio * 15), logs: [...logs] }),
             opts.signal,
           )
-        : [];
+        : { items: [], failedMarkers: [], warnings: [] };
+      const slideItems = slideOcr.items;
+      for (const w of slideOcr.warnings) pushLog(w, 'ocr', 44);
       if (slideItems.length > 0) {
         pushLog(`Распознано слайдов/кадров: ${slideItems.length}`, 'ocr', 45);
       }
@@ -639,170 +779,176 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
 
   let mapFingerprint = '';
   const skipSlowMapForExactQa = detectedMaterialType === 'qa_bank' && extractedQaItems.length >= 8;
+  let rawBlueprint: Partial<StudyBlueprint> & { materialType?: DetectedMaterialType; coverage?: StudyBlueprintCoverage };
 
   if (skipSlowMapForExactQa) {
-    // Build instant local chunk index from extracted questions so blueprint never drops a question or hits 524
-    const byChunk = new Map<number, ExtractedQaItem[]>();
-    for (const q of extractedQaItems) {
-      const ci = Math.min(chunksCount, Math.max(1, q.chunkIndex));
-      const arr = byChunk.get(ci) ?? [];
-      arr.push(q);
-      byChunk.set(ci, arr);
-    }
-    chunkIndexItems = chunks.map((ch) => {
-      const qs = byChunk.get(ch.index) ?? [];
-      return {
-        chunkIndex: ch.index,
-        markerRange: ch.markerRange,
-        detectedQAItemsCount: qs.length,
-        topics: qs.slice(0, 5).map((q) => q.question.slice(0, 64)),
-        keyFacts: qs.slice(0, 6).map((q) => `#${q.sourceNumber || q.qIndex}: ${q.question.slice(0, 90)}`),
-        summary: `${qs.length} вопросов в фрагменте ${ch.index}`,
-      };
-    });
-    mapSummary = chunkIndexItems.map((c) => `[${c.chunkIndex}] ${c.markerRange}: ${c.detectedQAItemsCount} вопр.`).join('\n');
-    blueprintInputText = '';
-    pushLog(`Индексация Q&A банка мгновенно завершена: ${extractedQaItems.length} вопросов в ${chunksCount} фрагментах → строим план без потерь…`, 'blueprint', 78);
-  } else if (extractedText.length > MAP_REDUCE_THRESHOLD) {
-    if (allChunks.length > MAX_MAP_CHUNKS) {
-      pushLog(`⚠ Документ очень большой (${allChunks.length} фрагментов): разобраны первые ${MAX_MAP_CHUNKS}.`, 'map', 64);
-    }
-    mapFingerprint = buildDocFingerprint(rawTitle, extractedText);
-    chunkIndexItems = loadMapCheckpoint(mapFingerprint).slice(0, chunks.length);
-    if (chunkIndexItems.length > 0 && chunkIndexItems.length < chunks.length) {
-      pushLog(`↻ Восстановлен чекпоинт Map-Reduce: продолжение с ${chunkIndexItems.length + 1}/${chunks.length} фрагмента`, 'map', Math.round(64 + (chunkIndexItems.length / chunks.length) * 14));
-    } else if (chunkIndexItems.length >= chunks.length) {
-      pushLog(`↻ Все ${chunks.length}/${chunks.length} фрагментов найдены в чекпоинте — переходим к плану курса`, 'map', 78);
-    } else {
-      pushLog(`Компактный Map-Reduce индекс (${chunks.length} перекрывающихся фрагментов, ротация ключей)…`, 'map', 64);
-    }
-
-    const MAX_CHUNK_RETRIES = 2;
-    for (let i = chunkIndexItems.length; i < chunks.length; i += 1) {
-      if (opts.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
-      const chunk = chunks[i];
-      opts.onProgress({
-        phase: 'map',
-        message: `Индексация фактов: фрагмент ${i + 1}/${chunks.length} (${chunk.markerRange})…`,
-        percent: Math.round(64 + ((i + 1) / chunks.length) * 14),
-        logs: [...logs],
-      });
-
-      let mapped: {
-        chunkIndex?: number;
-        markerRange?: string;
-        detectedQAItemsCount?: number;
-        topics?: string[];
-        keyFacts?: string[];
-        summary?: string;
-        keyConcepts?: string[];
-        factsAndExamples?: string[];
-      } | null = null;
-      let lastChunkErr = '';
-
-      for (let attempt = 0; attempt <= MAX_CHUNK_RETRIES; attempt += 1) {
-        if (opts.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
-        if (attempt > 0) {
-          const isRateLimit = /429|RATE_LIMIT|quota/i.test(lastChunkErr);
-          const backoffMs = isRateLimit ? Math.min(8000, 3500 * attempt) : 1500 * attempt;
-          pushLog(`↻ Пауза ${Math.round(backoffMs / 1000)}с и повтор ${attempt}/${MAX_CHUNK_RETRIES} для фрагмента ${i + 1}/${chunks.length}…`, 'map', Math.round(64 + (i / chunks.length) * 14));
-          await waitMs(backoffMs, opts.signal);
-        }
-        try {
-          mapped = await postSseJson(
-            '/api/study/analyze',
-            {
-              action: 'map_chunk',
-              sourceKind: opts.sourceKind,
-              title: rawTitle,
-              chunkIndex: chunk.index,
-              markerRange: chunk.markerRange,
-              chunkText: chunk.text,
-            },
-            (tick) => {
-              if ((tick.stage === 'failover' || tick.stage === 'retrying') && tick.message) {
-                pushLog(tick.message, 'map', Math.round(64 + ((i + 0.5) / chunks.length) * 14));
-              }
-            },
-            opts.signal,
-          );
-          break;
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') throw err;
-          lastChunkErr = err instanceof Error ? err.message : 'ошибка фрагмента';
-          pushLog(`[WARN] Фрагмент ${i + 1}/${chunks.length}, попытка ${attempt + 1}: ${lastChunkErr}`, 'map', Math.round(64 + (i / chunks.length) * 14));
-        }
-      }
-
-      if (!mapped) {
-        saveMapCheckpoint(mapFingerprint, chunkIndexItems);
-        throw new Error(
-          `Прогресс сохранён (${chunkIndexItems.length}/${chunks.length} фрагментов). Повторите запуск, чтобы продолжить с ${chunkIndexItems.length + 1}/${chunks.length}. Причина: ${lastChunkErr}`,
-        );
-      }
-
-      const topics = Array.isArray(mapped.topics) && mapped.topics.length > 0
-        ? mapped.topics.slice(0, 8)
-        : (mapped.keyConcepts ?? []).slice(0, 6);
-      const keyFacts = Array.isArray(mapped.keyFacts) && mapped.keyFacts.length > 0
-        ? mapped.keyFacts.slice(0, 12)
-        : (mapped.factsAndExamples ?? []).slice(0, 10);
-
-      chunkIndexItems.push({
-        chunkIndex: chunk.index,
-        markerRange: mapped.markerRange || chunk.markerRange,
-        detectedQAItemsCount: typeof mapped.detectedQAItemsCount === 'number' ? mapped.detectedQAItemsCount : 0,
-        topics,
-        keyFacts,
-        summary: mapped.summary?.slice(0, 280),
-      });
-      saveMapCheckpoint(mapFingerprint, chunkIndexItems);
-    }
-
-    mapSummary = chunkIndexItems.map((c) => [
-      `### [${c.chunkIndex}] ${c.markerRange}`,
-      c.summary || '',
-      c.topics.length ? `Темы: ${c.topics.join(', ')}` : '',
-      c.keyFacts.length ? `Факты:\n- ${c.keyFacts.join('\n- ')}` : '',
-    ].filter(Boolean).join('\n')).join('\n\n');
-    blueprintInputText = '';
-    pushLog(`Компактный индекс всех ${chunks.length} фрагментов готов (${mapSummary.length.toLocaleString('ru-RU')} симв.), строим иерархический план…`, 'blueprint', 78);
-  } else {
-    pushLog('Перевод на русский, построение плана курса и шпаргалки…', 'blueprint', 68);
-  }
-
-  const rawBlueprint = await postSseJson<Partial<StudyBlueprint> & { materialType?: DetectedMaterialType; coverage?: StudyBlueprintCoverage }>(
-    '/api/study/analyze',
-    {
-      action: 'blueprint',
-      sourceKind: opts.sourceKind,
-      depth: opts.depthMode,
-      materialMode: userMaterialMode,
+    // ZERO-LLM FAST PATH: skip ALL 21 map_chunk calls AND the blueprint call completely!
+    const t0 = performance.now();
+    const zeroLlmBp = buildCompactQaBlueprint({
       title: rawTitle,
-      categoryName: opts.categoryName,
-      totalPages,
-      durationSeconds,
+      qaItems: extractedQaItems,
       totalChars: extractedText.length,
       chunksCount,
-      chunkIndexItems: chunkIndexItems.length > 0 ? chunkIndexItems : undefined,
-      qaItems: detectedMaterialType === 'qa_bank' ? extractedQaItems : undefined,
-      detectedQACount: extractedQaItems.length,
+      depth: opts.depthMode,
       languageHint,
-      text: blueprintInputText || undefined,
-    },
-    (tick) => opts.onProgress({
-      phase: 'blueprint',
-      message: tick.message || 'AI строит структуру уроков, охват фрагментов и шпаргалку…',
-      detail: tick.approxTokens ? `~${tick.approxTokens} ток.` : undefined,
-      percent: 78,
-      logs: [...logs],
-    }),
-    opts.signal,
-  );
+    });
+    const parseMs = Math.max(1, Math.round(performance.now() - t0));
+    rawBlueprint = zeroLlmBp;
+    mapSummary = zeroLlmBp.lessonOutlines.map((o) => `${o.title} (${o.qaIndices?.length ?? 0} вопр.)`).join('\n');
+    blueprintInputText = '';
+    pushLog(
+      `⚡ Zero-LLM нарезка Q&A банка за ${parseMs} мс (0 запросов на план, сэкономлено ${chunksCount + 1} вызовов): ${extractedQaItems.length} вопросов → ${zeroLlmBp.lessonOutlines.length} уроков.`,
+      'blueprint',
+      0,
+    );
+  } else {
+    if (extractedText.length > MAP_REDUCE_THRESHOLD) {
+      if (allChunks.length > MAX_MAP_CHUNKS) {
+        pushLog(`⚠ Документ очень большой (${allChunks.length} фрагментов): разобраны первые ${MAX_MAP_CHUNKS}.`, 'map', 64);
+      }
+      mapFingerprint = buildDocFingerprint(rawTitle, extractedText);
+      chunkIndexItems = loadMapCheckpoint(mapFingerprint).slice(0, chunks.length);
+      if (chunkIndexItems.length > 0 && chunkIndexItems.length < chunks.length) {
+        pushLog(`↻ Восстановлен чекпоинт Map-Reduce: продолжение с ${chunkIndexItems.length + 1}/${chunks.length} фрагмента`, 'map', Math.round(64 + (chunkIndexItems.length / chunks.length) * 14));
+      } else if (chunkIndexItems.length >= chunks.length) {
+        pushLog(`↻ Все ${chunks.length}/${chunks.length} фрагментов найдены в чекпоинте — переходим к плану курса`, 'map', 78);
+      } else {
+        pushLog(`Компактный Map-Reduce индекс (${chunks.length} перекрывающихся фрагментов, ротация ключей)…`, 'map', 64);
+      }
+
+      const MAX_CHUNK_RETRIES = 2;
+      for (let i = chunkIndexItems.length; i < chunks.length; i += 1) {
+        if (opts.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+        const chunk = chunks[i];
+        opts.onProgress({
+          phase: 'map',
+          message: `Индексация фактов: фрагмент ${i + 1}/${chunks.length} (${chunk.markerRange})…`,
+          percent: Math.round(64 + ((i + 1) / chunks.length) * 14),
+          logs: [...logs],
+        });
+
+        let mapped: {
+          chunkIndex?: number;
+          markerRange?: string;
+          detectedQAItemsCount?: number;
+          topics?: string[];
+          keyFacts?: string[];
+          summary?: string;
+          keyConcepts?: string[];
+          factsAndExamples?: string[];
+        } | null = null;
+        let lastChunkErr = '';
+
+        for (let attempt = 0; attempt <= MAX_CHUNK_RETRIES; attempt += 1) {
+          if (opts.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+          if (attempt > 0) {
+            const isRateLimit = /429|RATE_LIMIT|quota/i.test(lastChunkErr);
+            const backoffMs = isRateLimit ? Math.min(25_000, 10_000 * attempt) : 1500 * attempt;
+            pushLog(`↻ Пауза ${Math.round(backoffMs / 1000)}с и повтор ${attempt}/${MAX_CHUNK_RETRIES} для фрагмента ${i + 1}/${chunks.length}…`, 'map', Math.round(64 + (i / chunks.length) * 14));
+            await waitMs(backoffMs, opts.signal);
+          }
+          try {
+            mapped = await postSseJson(
+              '/api/study/analyze',
+              {
+                action: 'map_chunk',
+                sourceKind: opts.sourceKind,
+                title: rawTitle,
+                chunkIndex: chunk.index,
+                markerRange: chunk.markerRange,
+                chunkText: chunk.text,
+              },
+              (tick) => {
+                if ((tick.stage === 'failover' || tick.stage === 'retrying' || tick.stage === 'emergency') && tick.message) {
+                  pushLog(tick.message, 'map', Math.round(64 + ((i + 0.5) / chunks.length) * 14));
+                }
+              },
+              opts.signal,
+            );
+            break;
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') throw err;
+            lastChunkErr = err instanceof Error ? err.message : 'ошибка фрагмента';
+            pushLog(`[WARN] Фрагмент ${i + 1}/${chunks.length}, попытка ${attempt + 1}: ${lastChunkErr}`, 'map', Math.round(64 + (i / chunks.length) * 14));
+          }
+        }
+
+        if (!mapped) {
+          saveMapCheckpoint(mapFingerprint, chunkIndexItems);
+          throw new Error(
+            `Прогресс сохранён (${chunkIndexItems.length}/${chunks.length} фрагментов). Повторите запуск, чтобы продолжить с ${chunkIndexItems.length + 1}/${chunks.length}. Причина: ${lastChunkErr}`,
+          );
+        }
+
+        const topics = Array.isArray(mapped.topics) && mapped.topics.length > 0
+          ? mapped.topics.slice(0, 8)
+          : (mapped.keyConcepts ?? []).slice(0, 6);
+        const keyFacts = Array.isArray(mapped.keyFacts) && mapped.keyFacts.length > 0
+          ? mapped.keyFacts.slice(0, 12)
+          : (mapped.factsAndExamples ?? []).slice(0, 10);
+
+        chunkIndexItems.push({
+          chunkIndex: chunk.index,
+          markerRange: mapped.markerRange || chunk.markerRange,
+          detectedQAItemsCount: typeof mapped.detectedQAItemsCount === 'number' ? mapped.detectedQAItemsCount : 0,
+          topics,
+          keyFacts,
+          summary: mapped.summary?.slice(0, 280),
+        });
+        saveMapCheckpoint(mapFingerprint, chunkIndexItems);
+      }
+
+      mapSummary = chunkIndexItems.map((c) => [
+        `### [${c.chunkIndex}] ${c.markerRange}`,
+        c.summary || '',
+        c.topics.length ? `Темы: ${c.topics.join(', ')}` : '',
+        c.keyFacts.length ? `Факты:\n- ${c.keyFacts.join('\n- ')}` : '',
+      ].filter(Boolean).join('\n')).join('\n\n');
+      blueprintInputText = '';
+      pushLog(`Компактный индекс всех ${chunks.length} фрагментов готов (${mapSummary.length.toLocaleString('ru-RU')} симв.), строим иерархический план…`, 'blueprint', 78);
+    } else {
+      pushLog('Перевод на русский, построение плана курса и шпаргалки…', 'blueprint', 68);
+    }
+
+    rawBlueprint = await postSseJson<Partial<StudyBlueprint> & { materialType?: DetectedMaterialType; coverage?: StudyBlueprintCoverage }>(
+      '/api/study/analyze',
+      {
+        action: 'blueprint',
+        sourceKind: opts.sourceKind,
+        depth: opts.depthMode,
+        materialMode: userMaterialMode,
+        title: rawTitle,
+        categoryName: opts.categoryName,
+        totalPages,
+        durationSeconds,
+        totalChars: extractedText.length,
+        chunksCount,
+        chunkIndexItems: chunkIndexItems.length > 0 ? chunkIndexItems : undefined,
+        qaItems: detectedMaterialType === 'qa_bank' ? extractedQaItems : undefined,
+        detectedQACount: extractedQaItems.length,
+        languageHint,
+        text: blueprintInputText || undefined,
+      },
+      (tick) => {
+        if (tick.stage === 'emergency' && tick.message) {
+          pushLog(tick.message, 'blueprint', 78);
+          return;
+        }
+        opts.onProgress({
+          phase: 'blueprint',
+          message: tick.message || 'AI строит структуру уроков, охват фрагментов и шпаргалку…',
+          detail: tick.approxTokens ? `~${tick.approxTokens} ток.` : undefined,
+          percent: 78,
+          logs: [...logs],
+        });
+      },
+      opts.signal,
+    );
+  }
 
   const MAX_STORED_TEXT = 300_000;
   if (extractedText.length > MAX_STORED_TEXT) {
-    pushLog(`⚠ Исходник длиннее ${MAX_STORED_TEXT.toLocaleString('ru-RU')} симв. — в базе сохранены первые ${MAX_STORED_TEXT.toLocaleString('ru-RU')} симв.`, 'blueprint', 80);
+    pushLog(`⚠ Исходник длиннее ${MAX_STORED_TEXT.toLocaleString('ru-RU')} симв. — в базе сохранены первые ${MAX_STORED_TEXT.toLocaleString('ru-RU')} симв.`, 'blueprint', 0);
   }
 
   const blueprint = normalizeBlueprint(rawBlueprint, rawTitle);
@@ -853,9 +999,9 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
     `Перевод: ${blueprint.detectedLanguage}`,
   ].filter(Boolean).join(' · ');
 
-  pushLog(coverageBanner, 'lessons', 82);
+  pushLog(coverageBanner, 'lessons', 0);
   if (cov?.repairedDeterministically) {
-    pushLog(`🛡 Включён серверный anti-collapse: план расширен до ${blueprint.lessonOutlines.length} уроков для 100% охвата.`, 'lessons', 82);
+    pushLog(`🛡 Включён серверный anti-collapse: план расширен до ${blueprint.lessonOutlines.length} уроков для 100% охвата.`, 'lessons', 0);
   }
 
   const lessons = await generateRemainingLessons(source, {
@@ -869,6 +1015,19 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
 }
 
 const MAX_CLIENT_LESSON_RETRIES = 2;
+const MAX_RATE_LIMIT_WAITS = 3;
+
+async function waitWithCountdown(
+  totalSec: number,
+  onTick: (remainingSec: number) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const safeSec = Math.max(1, Math.min(65, Math.ceil(totalSec)));
+  for (let rem = safeSec; rem > 0; rem -= 1) {
+    onTick(rem);
+    await waitMs(1000, signal);
+  }
+}
 
 export async function generateRemainingLessons(
   source: StudySourceRecord,
@@ -881,7 +1040,7 @@ export async function generateRemainingLessons(
 ): Promise<GeneratedStudyLesson[]> {
   const outlines = source.blueprint.lessonOutlines;
   const doneSet = new Set(source.completedOutlineOrders);
-  const failedSet = new Set<number>();
+  const failedSet = new Set<number>(source.failedOutlineOrders ?? []);
   const savedLessons: GeneratedStudyLesson[] = [];
   const stepLogs: string[] = [];
 
@@ -905,9 +1064,17 @@ export async function generateRemainingLessons(
     source.detectedLanguage,
   ].filter(Boolean).join(' · ');
 
+  const honestPercent = () => Math.round((doneSet.size / Math.max(1, outlines.length)) * 100);
+
   let totalCardsSaved = 0;
   let totalQuizSaved = 0;
   let totalQaSaved = 0;
+  let pausedDueToRateLimit = false;
+
+  const userEnabledKeyCount = loadClientAiRouterState().userKeys.filter((k) => k.enabled !== false).length;
+  const pacerBaseMs = userEnabledKeyCount >= 2 ? 350 : 1200;
+
+  let ranAtLeastOneLesson = false;
 
   for (let i = 0; i < outlines.length; i += 1) {
     const outline = outlines[i];
@@ -917,15 +1084,26 @@ export async function generateRemainingLessons(
       break;
     }
 
+    // Adaptive pacer between consecutive lessons so single free-tier keys don't instantly hit 429
+    if (ranAtLeastOneLesson) {
+      const jitter = Math.floor(Math.random() * 250);
+      await waitMs(pacerBaseMs + jitter, opts.signal).catch(() => {});
+      if (opts.signal?.aborted) {
+        stepLogs.push(`⚠ Остановлено пользователем перед уроком ${i + 1}. Прогресс сохранён.`);
+        break;
+      }
+    }
+    ranAtLeastOneLesson = true;
+
     plannedLessons[i].status = 'generating';
-    const basePct = 82 + (i / Math.max(1, outlines.length)) * 17;
     opts.onProgress({
       phase: 'lessons',
-      message: `Генерация урока ${i + 1} из ${outlines.length}: «${outline.title}»`,
-      percent: Math.round(basePct),
+      message: `Генерация урока ${i + 1} из ${outlines.length}: «${outline.title}» (${doneSet.size}/${outlines.length})`,
+      percent: honestPercent(),
       logs: [...stepLogs],
       plannedLessons: plannedLessons.map((p) => ({ ...p })),
       coverageLabel,
+      partialSource: source,
     });
 
     const batchQaItems = isQaSource && outline.qaIndices?.length
@@ -933,7 +1111,7 @@ export async function generateRemainingLessons(
       : [];
 
     const context = batchQaItems.length > 0
-      ? batchQaItems.map((q) => `#${q.sourceNumber || q.qIndex} ${q.question} → ${q.answer}`).join('\n')
+      ? batchQaItems.map((q) => `#${q.qIndex} ${q.question} → ${q.answer}`).join('\n')
       : selectRelevantContextForOutline(
           source.extractedText,
           outline,
@@ -951,25 +1129,12 @@ export async function generateRemainingLessons(
     let retryFeedback = '';
     let lastError = '';
     let aborted = false;
+    let rateLimitWaitsUsed = 0;
 
-    for (let attempt = 0; attempt <= MAX_CLIENT_LESSON_RETRIES; attempt += 1) {
+    for (let attempt = 0; attempt <= MAX_CLIENT_LESSON_RETRIES + MAX_RATE_LIMIT_WAITS; attempt += 1) {
       if (opts.signal?.aborted) {
         aborted = true;
         break;
-      }
-
-      if (attempt > 0) {
-        stepLogs.push(`↻ Повтор ${attempt}/${MAX_CLIENT_LESSON_RETRIES} для урока ${i + 1}…`);
-        opts.onProgress({
-          phase: 'lessons',
-          message: `Повторная попытка ${attempt}/${MAX_CLIENT_LESSON_RETRIES} урока ${i + 1}: «${outline.title}»`,
-          percent: Math.round(basePct + 1),
-          logs: [...stepLogs],
-          plannedLessons: plannedLessons.map((p) => ({ ...p })),
-          coverageLabel,
-        });
-        await waitMs(800 * attempt, opts.signal).catch(() => { aborted = true; });
-        if (aborted) break;
       }
 
       try {
@@ -992,10 +1157,11 @@ export async function generateRemainingLessons(
             phase: 'lessons',
             message: tick.message || `Генерация урока ${i + 1} из ${outlines.length}: «${outline.title}»`,
             detail: tick.approxTokens ? `~${tick.approxTokens} ток.` : undefined,
-            percent: Math.round(basePct + 2),
+            percent: honestPercent(),
             logs: [...stepLogs],
             plannedLessons: plannedLessons.map((p) => ({ ...p })),
             coverageLabel,
+            partialSource: source,
           }),
           opts.signal,
         );
@@ -1011,9 +1177,12 @@ export async function generateRemainingLessons(
         retryFeedback = formatQualityRetryFeedback(quality.issues);
         const summary = quality.issues.map((q) => q.code).join(', ');
         if (attempt < MAX_CLIENT_LESSON_RETRIES) {
-          stepLogs.push(`[ERROR] Урок ${i + 1} не прошёл контроль качества (${summary}) — перегенерируем…`);
+          stepLogs.push(`[WARN] Урок ${i + 1} не прошёл контроль качества (${summary}) — перегенерируем…`);
+          await waitMs(900, opts.signal).catch(() => { aborted = true; });
+          if (aborted) break;
         } else {
           stepLogs.push(`⚠ Урок ${i + 1} сохранён с замечаниями (${summary}).`);
+          break;
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
@@ -1021,7 +1190,49 @@ export async function generateRemainingLessons(
           break;
         }
         lastError = err instanceof Error ? err.message : 'неизвестный сбой генерации';
+        const is429 = isRateLimitError(err);
+        const isDailyExhausted = err instanceof StudyStreamError && err.allDailyExhausted;
+
+        if (is429) {
+          if (isDailyExhausted) {
+            stepLogs.push(`[ERROR] Дневная квота исчерпана на всех ключах — останавливаем на уроке ${i + 1}/${outlines.length}, чтобы не терять запросы.`);
+            pausedDueToRateLimit = true;
+            break;
+          }
+          if (rateLimitWaitsUsed < MAX_RATE_LIMIT_WAITS) {
+            rateLimitWaitsUsed += 1;
+            const waitSec = parseRetryAfterSecFromError(err, 25);
+            stepLogs.push(`⏳ Все ключи в RPM-паузе (${lastError.slice(0, 90)}) — ждём ${waitSec}с и повторяем урок ${i + 1} (${rateLimitWaitsUsed}/${MAX_RATE_LIMIT_WAITS})…`);
+            try {
+              await waitWithCountdown(
+                waitSec,
+                (rem) => opts.onProgress({
+                  phase: 'lessons',
+                  message: `Все ключи в RPM-паузе, ждём ${rem}с… (урок ${i + 1}/${outlines.length})`,
+                  percent: honestPercent(),
+                  logs: [...stepLogs],
+                  plannedLessons: plannedLessons.map((p) => ({ ...p })),
+                  coverageLabel,
+                  partialSource: source,
+                }),
+                opts.signal,
+              );
+            } catch {
+              aborted = true;
+              break;
+            }
+            continue;
+          }
+          // Exhausted RPM waits on THIS lesson -> PAUSE entire course instead of failing lessons 4..22!
+          stepLogs.push(`[ERROR] Урок ${i + 1} не прошёл после ${MAX_RATE_LIMIT_WAITS} ожиданий RPM-сброса. Пауза курса: уроки ${i + 1}–${outlines.length} можно догенерировать кнопкой ниже.`);
+          pausedDueToRateLimit = true;
+          break;
+        }
+
         stepLogs.push(`[ERROR] Урок ${i + 1}, попытка ${attempt + 1}: ${lastError}`);
+        if (attempt >= MAX_CLIENT_LESSON_RETRIES) break;
+        await waitMs(1200 * (attempt + 1), opts.signal).catch(() => { aborted = true; });
+        if (aborted) break;
       }
     }
 
@@ -1032,9 +1243,10 @@ export async function generateRemainingLessons(
     }
 
     if (bestRaw) {
-      const lesson = normalizeLesson(bestRaw, source, outline);
+      const lesson = normalizeLesson(bestRaw, source, outline, batchQaItems);
       await saveGeneratedLesson(lesson);
       doneSet.add(outline.order);
+      failedSet.delete(outline.order);
       plannedLessons[i].status = 'done';
       plannedLessons[i].cardsCount = lesson.flashcards.length;
       plannedLessons[i].quizCount = lesson.quizList.length;
@@ -1058,7 +1270,7 @@ export async function generateRemainingLessons(
     } else {
       failedSet.add(outline.order);
       plannedLessons[i].status = 'error';
-      stepLogs.push(`[ERROR] Урок ${i + 1} отложен после ${MAX_CLIENT_LESSON_RETRIES + 1} попыток: ${lastError || 'пустой ответ'}`);
+      stepLogs.push(`[ERROR] Урок ${i + 1} отложен: ${lastError || 'пустой ответ'}`);
       source = {
         ...source,
         completedOutlineOrders: Array.from(doneSet).sort((a, b) => a - b),
@@ -1067,15 +1279,25 @@ export async function generateRemainingLessons(
         updatedAt: Date.now(),
       };
       await saveStudySource(source);
+      if (pausedDueToRateLimit) {
+        break;
+      }
     }
   }
 
   const allDone = doneSet.size >= outlines.length;
   if (!allDone && source.status !== 'partial') {
-    source = { ...source, status: 'partial', updatedAt: Date.now() };
+    source = {
+      ...source,
+      completedOutlineOrders: Array.from(doneSet).sort((a, b) => a - b),
+      failedOutlineOrders: Array.from(failedSet).sort((a, b) => a - b),
+      status: 'partial',
+      updatedAt: Date.now(),
+    };
     await saveStudySource(source);
   }
 
+  const remaining = Math.max(0, outlines.length - doneSet.size);
   const doneStats = [
     `${doneSet.size}/${outlines.length} уроков`,
     totalQaSaved > 0 ? `разбор Q&A: ${totalQaSaved}${source.detectedQACount ? `/${source.detectedQACount}` : ''}` : '',
@@ -1087,11 +1309,12 @@ export async function generateRemainingLessons(
     phase: allDone ? 'done' : 'error',
     message: allDone
       ? `Готово! ${doneStats}.`
-      : `Сохранено ${doneSet.size} из ${outlines.length} уроков. Остальные можно догенерировать.`,
-    percent: allDone ? 100 : Math.round(82 + (doneSet.size / Math.max(1, outlines.length)) * 17),
+      : `Сохранено ${doneSet.size} из ${outlines.length} уроков (${honestPercent()}%). Осталось догенерировать: ${remaining}.`,
+    percent: allDone ? 100 : honestPercent(),
     logs: [...stepLogs],
     plannedLessons: plannedLessons.map((p) => ({ ...p })),
     coverageLabel,
+    partialSource: allDone ? undefined : source,
   });
 
   return savedLessons;

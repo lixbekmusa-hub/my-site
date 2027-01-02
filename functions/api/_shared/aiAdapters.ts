@@ -22,7 +22,10 @@ import {
   buildRouteMeta,
   enforceKeyPrefixRouting,
   getOrCreateHealth,
+  getPoolNextCooldownInfo,
   maskApiKey,
+  parseResetHeaderMs,
+  parseRetryDelayFromMessage,
   recordKeyFailure,
   recordKeySuccess,
   resolveSafeModelForSlot,
@@ -48,15 +51,29 @@ export interface UnifiedAiRequest {
   maxOutputTokens?: number;
   capabilities?: AiCapability[];
   preferredProvider?: AiProviderId;
+  allowedProviders?: AiProviderId[];
+  strictProvider?: boolean;
   strategyOverride?: RoutingStrategy;
   ttfbTimeoutMs?: number;
   allowFailover?: boolean;
+  allowEmergencyFallback?: boolean;
+  maxCooldownWaitSec?: number;
   signal?: AbortSignal;
 }
 
 export interface UnifiedStreamEvent {
-  type: 'text' | 'thought' | 'failover';
+  type: 'text' | 'thought' | 'failover' | 'status';
   text?: string;
+  message?: string;
+  emergencyMode?: boolean;
+  attempt?: {
+    provider: AiProviderId;
+    keyLabel: string;
+    maskedKey: string;
+    model: string;
+    tier?: 1 | 2 | 3;
+    emergencyMode?: boolean;
+  };
   failover?: {
     fromProvider: AiProviderId;
     fromKeyLabel: string;
@@ -109,12 +126,35 @@ function getFetch(): FetchLike {
 export class AdapterHttpError extends Error {
   status: number | null;
   headers: Headers | null;
-  constructor(message: string, status: number | null, headers: Headers | null = null) {
+  retryAfterSec: number | null;
+  allDailyExhausted: boolean;
+  constructor(
+    message: string,
+    status: number | null,
+    headers: Headers | null = null,
+    retryAfterSec: number | null = null,
+    allDailyExhausted = false,
+  ) {
     super(message);
     this.name = 'AdapterHttpError';
     this.status = status;
     this.headers = headers;
+    this.retryAfterSec = retryAfterSec;
+    this.allDailyExhausted = allDailyExhausted;
   }
+}
+
+function extractRetryAfterSec(headers: Headers | null | undefined, message: string): number | null {
+  const now = Date.now();
+  const fromHeader = parseResetHeaderMs(
+    headers?.get('retry-after') ?? headers?.get('x-ratelimit-reset-requests') ?? headers?.get('x-ratelimit-reset-tokens'),
+    now,
+  );
+  const ts = fromHeader ?? parseRetryDelayFromMessage(message, now);
+  if (ts && ts > now) {
+    return Math.max(1, Math.ceil((ts - now) / 1000));
+  }
+  return null;
 }
 
 function normalizeInputBlocks(input: string | UnifiedContentBlock[]): UnifiedContentBlock[] {
@@ -151,6 +191,7 @@ function extractErrorDetails(err: unknown): { status: number | null; message: st
     else if (/\b401\b|API_KEY_INVALID|invalid api key/i.test(rawMsg)) inferredStatus = 401;
     else if (/\b402\b|insufficient balance|insufficient credits/i.test(rawMsg)) inferredStatus = 402;
     else if (/\b403\b|PERMISSION_DENIED/i.test(rawMsg)) inferredStatus = 403;
+    else if (/\b404\b|NOT_FOUND|unavailable for free|model.*not found/i.test(rawMsg)) inferredStatus = 404;
     else if (/\b503\b|overloaded|UNAVAILABLE/i.test(rawMsg)) inferredStatus = 503;
     else if (/\b504\b|timeout|timed out|abort/i.test(rawMsg)) inferredStatus = 504;
   }
@@ -254,6 +295,9 @@ async function runGeminiSingle(
     };
   }
 
+  console.info(
+    `[provider=gemini] POST /v1beta/interactions · model=${slot.model} · key=${slot.label} (${maskApiKey(slot.apiKey)}) · stream=${stream}`,
+  );
   if (!stream) {
     const res = await ai.interactions.create(baseParams as Parameters<typeof ai.interactions.create>[0]);
     const text = (res as { output_text?: string }).output_text ?? '';
@@ -626,6 +670,33 @@ function getSlotEndpointUrl(slot: ResolvedKeySlot): string {
   return `${base}/chat/completions`;
 }
 
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function formatAllowedPoolLabel(allowedProviders?: AiProviderId[]): string {
+  if (!allowedProviders || allowedProviders.length === 0) return 'пула ИИ';
+  return allowedProviders.map((p) => PROVIDER_DESCRIPTORS[p]?.name ?? p).join(', ');
+}
+
+function formatFailoverSummary(chain: FailoverAttemptLog[]): string {
+  if (chain.length === 0) return '';
+  return chain
+    .map((c) => `${c.keyLabel} (${c.maskedKey ?? '***'}): ${c.reason}`)
+    .join('; ');
+}
+
 /** Non-streaming execution with sticky winner, EWMA latency tracking, and instant multi-key / multi-provider failover. */
 export async function executeTextWithRouter(
   env: AiRouterEnv,
@@ -633,16 +704,59 @@ export async function executeTextWithRouter(
   req: UnifiedAiRequest,
 ): Promise<UnifiedTextResult> {
   await syncHealthFromKv(env);
+  const allowedProviders = req.allowedProviders && req.allowedProviders.length > 0
+    ? req.allowedProviders
+    : undefined;
+  const isStrictGemini = Boolean(allowedProviders?.length === 1 && allowedProviders[0] === 'gemini');
+  const poolLabel = formatAllowedPoolLabel(allowedProviders);
+  const canUseEmergency = !allowedProviders && (req.allowEmergencyFallback ?? pool.prefs.allowEmergencyFallback);
+
   const candidates = selectCandidates(pool, {
     capabilities: req.capabilities ?? ['text'],
-    preferredProvider: req.preferredProvider,
+    preferredProvider: allowedProviders ? undefined : req.preferredProvider,
+    allowedProviders,
+    strictProvider: req.strictProvider ?? Boolean(allowedProviders),
     allowFailover: req.allowFailover,
+    allowEmergencyFallback: false,
     strategyOverride: req.strategyOverride,
   });
+  const emergencyCandidates = canUseEmergency
+    ? selectCandidates(pool, {
+        capabilities: req.capabilities ?? ['text'],
+        preferredProvider: req.preferredProvider,
+        allowFailover: true,
+        allowEmergencyFallback: true,
+        onlyTier: 3,
+        strategyOverride: req.strategyOverride,
+      })
+    : [];
 
-  if (candidates.length === 0) {
+  if (candidates.length === 0 && emergencyCandidates.length === 0) {
+    const cd = getPoolNextCooldownInfo(pool, req.capabilities ?? ['text'], allowedProviders, allowedProviders ? undefined : 2);
+    if (cd.coolingCount > 0 && cd.retryAfterSec !== null) {
+      throw new AdapterHttpError(
+        `Все ключи ${poolLabel} в RPM-паузе. Повторите через ${cd.retryAfterSec} сек.`,
+        429,
+        new Headers({ 'retry-after': String(cd.retryAfterSec) }),
+        cd.retryAfterSec,
+        false,
+      );
+    }
+    if (cd.allDailyExhausted) {
+      throw new AdapterHttpError(
+        isStrictGemini
+          ? 'Дневная квота исчерпана на всех активных ключах Google Gemini. Добавьте резервный AIza-ключ в «Настройки → Провайдеры ИИ» (подмена другим провайдером для сканеров запрещена).'
+          : 'Дневная квота исчерпана на всех активных ключах. Добавьте резервный ключ/провайдер в «Настройки → Провайдеры ИИ».',
+        429,
+        null,
+        null,
+        true,
+      );
+    }
     throw new AdapterHttpError(
-      'Нет доступных здоровых API-ключей для запрошенной задачи (проверьте «Настройки → Провайдеры ИИ-агентов и Ping»).',
+      isStrictGemini
+        ? 'Нет доступных здоровых ключей Google Gemini (GEMINI_API_KEYS / AIza...). Для сканеров здоровья разрешён строго Google Gemini.'
+        : 'Нет доступных здоровых API-ключей в Эшелонах 1–2 (проверьте «Настройки → Провайдеры ИИ-агентов и Ping»).',
       503,
     );
   }
@@ -650,38 +764,77 @@ export async function executeTextWithRouter(
   const failoverChain: FailoverAttemptLog[] = [];
   let lastError: AdapterHttpError | null = null;
 
-  for (const slot of candidates) {
-    const attemptStart = Date.now();
-    const expectedUrl = getSlotEndpointUrl(slot);
-    try {
-      const out = await dispatchSingle(slot, req);
-      const totalMs = Date.now() - attemptStart;
-      recordKeySuccess(slot, totalMs, out.ttfbMs, out.headers);
-      return {
-        text: out.text,
-        meta: buildRouteMeta(slot, totalMs, out.ttfbMs, failoverChain, req.strategyOverride ?? pool.prefs.strategy, out.endpointUrl ?? expectedUrl),
-      };
-    } catch (err) {
-      const details = extractErrorDetails(err);
-      const attemptMs = Date.now() - attemptStart;
-      const recorded = recordKeyFailure(slot, details.status, details.message, attemptMs, details.headers, env);
-      failoverChain.push({
-        provider: slot.provider,
-        keyId: slot.keyId,
-        keyLabel: slot.label,
-        maskedKey: maskApiKey(slot.apiKey),
-        model: slot.model,
-        endpointUrl: expectedUrl,
-        status: details.status,
-        reason: recorded.reason,
-        latencyMs: attemptMs,
-      });
-      lastError = new AdapterHttpError(details.message, details.status, details.headers);
-      if (!recorded.retryable || req.signal?.aborted) break;
+  const tryList = async (
+    list: ResolvedKeySlot[],
+  ): Promise<{ result: UnifiedTextResult | null; lastError: AdapterHttpError | null }> => {
+    let passError: AdapterHttpError | null = null;
+    for (const slot of list) {
+      if (allowedProviders && !allowedProviders.includes(slot.provider)) continue;
+      const attemptStart = Date.now();
+      const expectedUrl = getSlotEndpointUrl(slot);
+      try {
+        const out = await dispatchSingle(slot, req);
+        const totalMs = Date.now() - attemptStart;
+        recordKeySuccess(slot, totalMs, out.ttfbMs, out.headers);
+        return {
+          result: {
+            text: out.text,
+            meta: buildRouteMeta(slot, totalMs, out.ttfbMs, failoverChain, req.strategyOverride ?? pool.prefs.strategy, out.endpointUrl ?? expectedUrl),
+          },
+          lastError: null,
+        };
+      } catch (err) {
+        const details = extractErrorDetails(err);
+        const attemptMs = Date.now() - attemptStart;
+        const recorded = recordKeyFailure(slot, details.status, details.message, attemptMs, details.headers, env);
+        const waitSec = extractRetryAfterSec(details.headers, details.message);
+        failoverChain.push({
+          provider: slot.provider,
+          keyId: slot.keyId,
+          keyLabel: slot.label,
+          maskedKey: maskApiKey(slot.apiKey),
+          model: slot.model,
+          endpointUrl: expectedUrl,
+          status: details.status,
+          reason: recorded.reason,
+          latencyMs: attemptMs,
+        });
+        passError = new AdapterHttpError(details.message, details.status, details.headers, waitSec);
+        if (!recorded.retryable || req.signal?.aborted) break;
+      }
     }
+    return { result: null, lastError: passError };
+  };
+
+  if (candidates.length > 0) {
+    const primaryPass = await tryList(candidates);
+    if (primaryPass.result) return primaryPass.result;
+    lastError = primaryPass.lastError;
   }
 
-  throw lastError ?? new AdapterHttpError('Все ключи в пуле завершились ошибкой.', 503);
+  // Tier 3 (Emergency-Only): activate ONLY if ALL Tier 1 & Tier 2 keys failed/unavailable.
+  if (emergencyCandidates.length > 0 && !req.signal?.aborted) {
+    console.warn('[aiRouter] ⚠ Аварийный режим: все ключи Эшелона 1 и 2 недоступны, переключаемся на Эшелон 3.');
+    const emergencyPass = await tryList(emergencyCandidates);
+    if (emergencyPass.result) return emergencyPass.result;
+    if (emergencyPass.lastError) lastError = emergencyPass.lastError;
+  }
+
+  if (lastError?.status === 429) {
+    const cd = getPoolNextCooldownInfo(pool, req.capabilities ?? ['text'], allowedProviders);
+    const effectiveWait = cd.retryAfterSec ?? lastError.retryAfterSec;
+    const summary = formatFailoverSummary(failoverChain);
+    throw new AdapterHttpError(
+      isStrictGemini && summary ? `Пул Google Gemini временно ограничен (429): ${summary}` : lastError.message,
+      429,
+      effectiveWait ? new Headers({ 'retry-after': String(effectiveWait) }) : lastError.headers,
+      effectiveWait,
+      cd.allDailyExhausted,
+    );
+  }
+  const summary = isStrictGemini ? formatFailoverSummary(failoverChain) : '';
+  throw (summary ? new AdapterHttpError(`Ошибка пула Google Gemini: ${summary}`, lastError?.status ?? 503, lastError?.headers ?? null) : lastError)
+    ?? new AdapterHttpError(`Все ключи ${poolLabel} завершились ошибкой.`, 503);
 }
 
 /**
@@ -696,85 +849,255 @@ export async function streamTextWithRouter(
   onEvent: (event: UnifiedStreamEvent) => void,
 ): Promise<UnifiedTextResult> {
   await syncHealthFromKv(env);
-  const candidates = selectCandidates(pool, {
+  const allowedProviders = req.allowedProviders && req.allowedProviders.length > 0
+    ? req.allowedProviders
+    : undefined;
+  const isStrictGemini = Boolean(allowedProviders?.length === 1 && allowedProviders[0] === 'gemini');
+  const poolLabel = formatAllowedPoolLabel(allowedProviders);
+  const maxCooldownWaitSec = req.maxCooldownWaitSec ?? (req.strictProvider && isStrictGemini ? 40 : 0);
+  const canUseEmergency = !allowedProviders && (req.allowEmergencyFallback ?? pool.prefs.allowEmergencyFallback);
+
+  let candidates = selectCandidates(pool, {
     capabilities: req.capabilities ?? ['text'],
-    preferredProvider: req.preferredProvider,
+    preferredProvider: allowedProviders ? undefined : req.preferredProvider,
+    allowedProviders,
+    strictProvider: req.strictProvider ?? Boolean(allowedProviders),
     allowFailover: req.allowFailover,
+    allowEmergencyFallback: false,
     strategyOverride: req.strategyOverride,
   });
 
   if (candidates.length === 0) {
+    const cd = getPoolNextCooldownInfo(pool, req.capabilities ?? ['text'], allowedProviders, allowedProviders ? undefined : 1);
+    if (cd.coolingCount > 0 && cd.retryAfterSec !== null && maxCooldownWaitSec > 0 && cd.retryAfterSec <= maxCooldownWaitSec && !req.signal?.aborted) {
+      onEvent({
+        type: 'status',
+        message: `Все ключи ${isStrictGemini ? poolLabel : 'Эшелона 1 (Gemini)'} в короткой RPM-паузе — ждём ${cd.retryAfterSec} сек…`,
+      });
+      await sleepAbortable(cd.retryAfterSec * 1000 + 250, req.signal);
+      candidates = selectCandidates(pool, {
+        capabilities: req.capabilities ?? ['text'],
+        preferredProvider: allowedProviders ? undefined : req.preferredProvider,
+        allowedProviders,
+        strictProvider: req.strictProvider ?? Boolean(allowedProviders),
+        allowFailover: req.allowFailover,
+        allowEmergencyFallback: false,
+        strategyOverride: req.strategyOverride,
+      });
+    }
+  }
+
+  const getEmergencyCandidates = () =>
+    canUseEmergency
+      ? selectCandidates(pool, {
+          capabilities: req.capabilities ?? ['text'],
+          preferredProvider: req.preferredProvider,
+          allowFailover: true,
+          allowEmergencyFallback: true,
+          onlyTier: 3,
+          strategyOverride: req.strategyOverride,
+        })
+      : [];
+
+  let emergencyCandidates = candidates.length === 0 ? getEmergencyCandidates() : [];
+
+  if (candidates.length === 0 && emergencyCandidates.length === 0) {
+    const cd = getPoolNextCooldownInfo(pool, req.capabilities ?? ['text'], allowedProviders, allowedProviders ? undefined : 2);
+    if (cd.coolingCount > 0 && cd.retryAfterSec !== null) {
+      throw new AdapterHttpError(
+        `Все ключи ${poolLabel} в RPM-паузе. Повторите через ${cd.retryAfterSec} сек.`,
+        429,
+        new Headers({ 'retry-after': String(cd.retryAfterSec) }),
+        cd.retryAfterSec,
+        false,
+      );
+    }
+    if (cd.allDailyExhausted) {
+      throw new AdapterHttpError(
+        isStrictGemini
+          ? 'Дневная квота исчерпана на всех активных ключах Google Gemini. Добавьте резервный AIza-ключ в «Настройки → Провайдеры ИИ» (подмена другим провайдером для сканеров запрещена).'
+          : 'Дневная квота исчерпана на всех активных ключах. Добавьте резервный ключ/провайдер в «Настройки → Провайдеры ИИ».',
+        429,
+        null,
+        null,
+        true,
+      );
+    }
     throw new AdapterHttpError(
-      'Нет доступных здоровых API-ключей для запрошенной задачи (проверьте «Настройки → Провайдеры ИИ-агентов и Ping»).',
+      isStrictGemini
+        ? 'Нет доступных здоровых ключей Google Gemini (GEMINI_API_KEYS / AIza...). Для сканеров здоровья разрешён строго Google Gemini.'
+        : 'Нет доступных здоровых API-ключей в Эшелонах 1–2 (проверьте «Настройки → Провайдеры ИИ-агентов и Ping»).',
       503,
     );
   }
 
   const failoverChain: FailoverAttemptLog[] = [];
-  let lastError: AdapterHttpError | null = null;
+  let waitedAfterFail = false;
 
-  for (let i = 0; i < candidates.length; i += 1) {
-    const slot = candidates[i];
-    const attemptStart = Date.now();
-    const expectedUrl = getSlotEndpointUrl(slot);
-    let emittedAnyText = false;
+  const tryCandidates = async (
+    list: ResolvedKeySlot[],
+  ): Promise<{ result: UnifiedTextResult | null; lastError: AdapterHttpError | null }> => {
+    let passError: AdapterHttpError | null = null;
+    for (let i = 0; i < list.length; i += 1) {
+      const slot = list[i];
+      if (allowedProviders && !allowedProviders.includes(slot.provider)) continue;
+      const attemptStart = Date.now();
+      const expectedUrl = getSlotEndpointUrl(slot);
+      const maskedKey = maskApiKey(slot.apiKey);
+      const slotTier = slot.tier ?? 1;
+      const isEmergency = slotTier === 3;
+      let emittedAnyText = false;
 
-    try {
-      const out = await dispatchStream(
-        slot,
-        req,
-        (delta) => {
-          emittedAnyText = true;
-          onEvent({ type: 'text', text: delta });
+      onEvent({
+        type: 'status',
+        emergencyMode: isEmergency,
+        attempt: {
+          provider: slot.provider,
+          keyLabel: slot.label,
+          maskedKey,
+          model: slot.model,
+          tier: slotTier,
+          emergencyMode: isEmergency,
         },
-        () => {
-          onEvent({ type: 'thought' });
-        },
-      );
-      const totalMs = Date.now() - attemptStart;
-      recordKeySuccess(slot, totalMs, out.ttfbMs, out.headers);
-      return {
-        text: out.text,
-        meta: buildRouteMeta(slot, totalMs, out.ttfbMs, failoverChain, req.strategyOverride ?? pool.prefs.strategy, out.endpointUrl ?? expectedUrl),
-      };
-    } catch (err) {
-      const details = extractErrorDetails(err);
-      const attemptMs = Date.now() - attemptStart;
-      const recorded = recordKeyFailure(slot, details.status, details.message, attemptMs, details.headers, env);
-      failoverChain.push({
-        provider: slot.provider,
-        keyId: slot.keyId,
-        keyLabel: slot.label,
-        maskedKey: maskApiKey(slot.apiKey),
-        model: slot.model,
-        endpointUrl: expectedUrl,
-        status: details.status,
-        reason: recorded.reason,
-        latencyMs: attemptMs,
+        message: isEmergency
+          ? `⚠ Аварийный режим (Эшелон 3): ${PROVIDER_DESCRIPTORS[slot.provider].shortName} · ${slot.label} (${maskedKey})`
+          : `${PROVIDER_DESCRIPTORS[slot.provider].shortName.toUpperCase()} · ${slot.label} (${maskedKey})`,
       });
-      lastError = new AdapterHttpError(details.message, details.status, details.headers);
 
-      // Never mix partial output from two different providers
-      if (emittedAnyText || !recorded.retryable || req.signal?.aborted) break;
-
-      const next = candidates[i + 1];
-      if (next) {
-        onEvent({
-          type: 'failover',
-          failover: {
-            fromProvider: slot.provider,
-            fromKeyLabel: slot.label,
-            reason: recorded.reason,
-            toProvider: next.provider,
-            toKeyLabel: next.label,
-            toModel: next.model,
+      try {
+        const out = await dispatchStream(
+          slot,
+          req,
+          (delta) => {
+            emittedAnyText = true;
+            onEvent({ type: 'text', text: delta });
           },
+          () => {
+            onEvent({ type: 'thought' });
+          },
+        );
+        const totalMs = Date.now() - attemptStart;
+        recordKeySuccess(slot, totalMs, out.ttfbMs, out.headers);
+        return {
+          result: {
+            text: out.text,
+            meta: buildRouteMeta(slot, totalMs, out.ttfbMs, failoverChain, req.strategyOverride ?? pool.prefs.strategy, out.endpointUrl ?? expectedUrl),
+          },
+          lastError: null,
+        };
+      } catch (err) {
+        const details = extractErrorDetails(err);
+        const attemptMs = Date.now() - attemptStart;
+        const recorded = recordKeyFailure(slot, details.status, details.message, attemptMs, details.headers, env);
+        const waitSec = extractRetryAfterSec(details.headers, details.message);
+        failoverChain.push({
+          provider: slot.provider,
+          keyId: slot.keyId,
+          keyLabel: slot.label,
+          maskedKey,
+          model: slot.model,
+          endpointUrl: expectedUrl,
+          status: details.status,
+          reason: recorded.reason,
+          latencyMs: attemptMs,
         });
+        passError = new AdapterHttpError(details.message, details.status, details.headers, waitSec);
+
+        // Never mix partial output from two different providers/keys
+        if (emittedAnyText || !recorded.retryable || req.signal?.aborted) break;
+
+        const next = list[i + 1];
+        if (next) {
+          onEvent({
+            type: 'failover',
+            failover: {
+              fromProvider: slot.provider,
+              fromKeyLabel: slot.label,
+              reason: recorded.reason,
+              toProvider: next.provider,
+              toKeyLabel: next.label,
+              toModel: next.model,
+            },
+            attempt: {
+              provider: next.provider,
+              keyLabel: next.label,
+              maskedKey: maskApiKey(next.apiKey),
+              model: next.model,
+              tier: next.tier ?? 1,
+              emergencyMode: (next.tier ?? 1) === 3,
+            },
+          });
+        }
+      }
+    }
+    return { result: null, lastError: passError };
+  };
+
+  let lastError: AdapterHttpError | null = null;
+  if (candidates.length > 0) {
+    const firstPass = await tryCandidates(candidates);
+    if (firstPass.result) return firstPass.result;
+    lastError = firstPass.lastError;
+  }
+
+  // For strict Gemini-only scans: if all Gemini keys hit a short RPM cooldown (<= maxCooldownWaitSec), wait once and retry Gemini ONLY.
+  if (!waitedAfterFail && maxCooldownWaitSec > 0 && lastError?.status === 429 && !req.signal?.aborted) {
+    const cd = getPoolNextCooldownInfo(pool, req.capabilities ?? ['text'], allowedProviders, allowedProviders ? undefined : 1);
+    if (cd.coolingCount > 0 && !cd.allDailyExhausted && cd.retryAfterSec !== null && cd.retryAfterSec <= maxCooldownWaitSec) {
+      waitedAfterFail = true;
+      onEvent({
+        type: 'status',
+        message: `Все ключи ${isStrictGemini ? poolLabel : 'Эшелона 1 (Gemini)'} в RPM-паузе (429) — ждём ${cd.retryAfterSec} сек и повторяем…`,
+      });
+      await sleepAbortable(cd.retryAfterSec * 1000 + 250, req.signal);
+      const retryCandidates = selectCandidates(pool, {
+        capabilities: req.capabilities ?? ['text'],
+        preferredProvider: allowedProviders ? undefined : req.preferredProvider,
+        allowedProviders,
+        strictProvider: req.strictProvider ?? Boolean(allowedProviders),
+        allowFailover: req.allowFailover,
+        allowEmergencyFallback: false,
+        strategyOverride: req.strategyOverride,
+      });
+      if (retryCandidates.length > 0) {
+        const secondPass = await tryCandidates(retryCandidates);
+        if (secondPass.result) return secondPass.result;
+        if (secondPass.lastError) lastError = secondPass.lastError;
       }
     }
   }
 
-  throw lastError ?? new AdapterHttpError('Все ключи в пуле завершились ошибкой.', 503);
+  // Tier 3 (Emergency-Only): activate ONLY after ALL Tier 1 & Tier 2 keys are exhausted/failed.
+  if (canUseEmergency && !req.signal?.aborted) {
+    if (emergencyCandidates.length === 0) emergencyCandidates = getEmergencyCandidates();
+    if (emergencyCandidates.length > 0) {
+      console.warn('[aiRouter] ⚠ Аварийный режим: все ключи Эшелона 1 и 2 недоступны, переключаемся на Эшелон 3.');
+      onEvent({
+        type: 'status',
+        emergencyMode: true,
+        message: `⚠ Аварийный режим: основные ключи (Эшелоны 1–2) исчерпаны, пробуем резерв (${PROVIDER_DESCRIPTORS[emergencyCandidates[0].provider].shortName})…`,
+      });
+      const emergencyPass = await tryCandidates(emergencyCandidates);
+      if (emergencyPass.result) return emergencyPass.result;
+      if (emergencyPass.lastError) lastError = emergencyPass.lastError;
+    }
+  }
+
+  if (lastError?.status === 429) {
+    const cd = getPoolNextCooldownInfo(pool, req.capabilities ?? ['text'], allowedProviders);
+    const effectiveWait = cd.retryAfterSec ?? lastError.retryAfterSec;
+    const summary = formatFailoverSummary(failoverChain);
+    throw new AdapterHttpError(
+      isStrictGemini && summary ? `Пул Google Gemini временно ограничен (429): ${summary}` : lastError.message,
+      429,
+      effectiveWait ? new Headers({ 'retry-after': String(effectiveWait) }) : lastError.headers,
+      effectiveWait,
+      cd.allDailyExhausted,
+    );
+  }
+  const summary = isStrictGemini ? formatFailoverSummary(failoverChain) : '';
+  throw (summary ? new AdapterHttpError(`Ошибка пула Google Gemini: ${summary}`, lastError?.status ?? 503, lastError?.headers ?? null) : lastError)
+    ?? new AdapterHttpError(`Все ключи ${poolLabel} завершились ошибкой.`, 503);
 }
 
 /** Fetches live balance / quota info for providers that expose a dedicated endpoint (Tooken Club, OpenRouter). */

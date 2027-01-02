@@ -10,9 +10,11 @@
 import {
   ALL_PROVIDER_IDS,
   DEFAULT_PROVIDER_ORDER,
+  DEFAULT_PROVIDER_TIERS,
   FREE_FIRST_PROVIDER_ORDER,
   PROVIDER_DESCRIPTORS,
   isAiProviderId,
+  isProviderTier,
   isRoutingStrategy,
   type AiCapability,
   type AiOverridesHeaderPayload,
@@ -25,6 +27,7 @@ import {
   type KeySourceKind,
   type MaskedKeySlot,
   type ProviderPoolSnapshot,
+  type ProviderTier,
   type ProvidersApiResponse,
   type RateLimitInfo,
   type RoutingStrategy,
@@ -84,6 +87,7 @@ export interface ResolvedKeySlot {
   baseUrl: string;
   accountId?: string;
   cfBinding?: CloudflareAiBinding;
+  tier?: 1 | 2 | 3;
 }
 
 export interface ResolvedPool {
@@ -91,8 +95,10 @@ export interface ResolvedPool {
   byProvider: Record<AiProviderId, ResolvedKeySlot[]>;
   prefs: {
     autoFailover: boolean;
+    allowEmergencyFallback: boolean;
     strategy: RoutingStrategy;
     providerOrder: AiProviderId[];
+    providerTiers: Partial<Record<AiProviderId, ProviderTier>>;
     selectedModels: Partial<Record<AiProviderId, string>>;
     disabledKeyIds: Set<string>;
     preferredProvider?: AiProviderId;
@@ -112,6 +118,7 @@ const MAX_OVERRIDES_HEADER_BYTES = 16_384;
 const MAX_USER_KEYS_PER_REQUEST = 40;
 const EWMA_ALPHA = 0.3;
 const DEFAULT_COOLDOWN_MS = 30_000;
+const MODEL_QUARANTINE_MS = 2 * 60 * 60 * 1000; // 2h quarantine for 404 / retired model slugs
 const DAILY_EXHAUSTED_MS = 60 * 60 * 1000; // 1h default with manual UI reset
 const SHORT_OVERLOAD_MS = 12_000;
 const SOFT_PRESSURE_MS = 20_000;
@@ -279,6 +286,13 @@ export function enforceKeyPrefixRouting(
   };
 }
 
+const DEPRECATED_OPENROUTER_FREE_MODELS = new Set([
+  'google/gemma-3-27b-it:free',
+  'meta-llama/llama-3.3-70b-instruct:free',
+  'qwen/qwen-2.5-vl-72b-instruct:free',
+  'deepseek/deepseek-chat-v3-0324:free',
+]);
+
 /** Prevents leaking another provider's model ID (e.g. `gemini-helium` to OpenAI/Groq) and picks vision model when needed. */
 export function resolveSafeModelForSlot(
   provider: AiProviderId,
@@ -287,7 +301,12 @@ export function resolveSafeModelForSlot(
 ): string {
   const desc = PROVIDER_DESCRIPTORS[provider];
   const needsVision = capabilities.includes('vision');
-  const trimmed = requestedModel?.trim() || '';
+  let trimmed = requestedModel?.trim() || '';
+
+  // Auto-migrate deprecated OpenRouter :free slugs saved in older browser preferences
+  if (provider === 'openrouter' && trimmed && DEPRECATED_OPENROUTER_FREE_MODELS.has(trimmed.toLowerCase())) {
+    trimmed = needsVision && desc.defaultVisionModel ? desc.defaultVisionModel : desc.defaultModel;
+  }
 
   const isForeignModel = Boolean(trimmed) && (
     (provider !== 'gemini' && provider !== 'tooken' && provider !== 'openrouter' && /^gemini-/i.test(trimmed))
@@ -304,7 +323,7 @@ export function resolveSafeModelForSlot(
     if (provider === 'groq' && !/(vision|vl|scout|maverick|llama-4)/i.test(trimmed)) {
       return desc.defaultVisionModel;
     }
-    if (provider === 'openrouter' && !/(gemma-3|vl|vision|gemini|gpt-4o|claude-3|llama-4)/i.test(trimmed)) {
+    if (provider === 'openrouter' && !/(gemma-4|gemma-3|vl|vision|gemini|gpt-4o|claude-3|llama-4|omni)/i.test(trimmed)) {
       return desc.defaultVisionModel;
     }
   }
@@ -411,10 +430,21 @@ export function parseOverridesHeader(request?: Request): AiOverridesHeaderPayloa
       ? p.disabledKeyIds.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, 100)
       : undefined;
 
+    const providerTiers: Partial<Record<AiProviderId, ProviderTier>> = {};
+    if (p.providerTiers && typeof p.providerTiers === 'object') {
+      for (const [k, v] of Object.entries(p.providerTiers as Record<string, unknown>)) {
+        if (isAiProviderId(k) && isProviderTier(v)) {
+          providerTiers[k] = v;
+        }
+      }
+    }
+
     prefs = {
       autoFailover: typeof p.autoFailover === 'boolean' ? p.autoFailover : undefined,
+      allowEmergencyFallback: typeof p.allowEmergencyFallback === 'boolean' ? p.allowEmergencyFallback : undefined,
       strategy: isRoutingStrategy(p.strategy) ? p.strategy : undefined,
       providerOrder: rawOrder,
+      providerTiers,
       selectedModels: rawSelected,
       disabledKeyIds,
       preferredProvider: isAiProviderId(p.preferredProvider) ? p.preferredProvider : undefined,
@@ -453,6 +483,8 @@ export function resolveKeyPool(env: AiRouterEnv, request?: Request, overridePayl
   const providerOrder = normalizeProviderOrder(rawPrefs.providerOrder);
   const strategy: RoutingStrategy = rawPrefs.strategy ?? 'min_latency';
   const autoFailover = rawPrefs.autoFailover !== false;
+  const allowEmergencyFallback = rawPrefs.allowEmergencyFallback === true;
+  const providerTiers: Partial<Record<AiProviderId, ProviderTier>> = rawPrefs.providerTiers ?? {};
 
   const byProvider: Record<AiProviderId, ResolvedKeySlot[]> = {
     gemini: [],
@@ -566,8 +598,10 @@ export function resolveKeyPool(env: AiRouterEnv, request?: Request, overridePayl
     byProvider,
     prefs: {
       autoFailover,
+      allowEmergencyFallback,
       strategy,
       providerOrder,
+      providerTiers,
       selectedModels,
       disabledKeyIds: disabledSet,
       preferredProvider: rawPrefs.preferredProvider,
@@ -692,6 +726,120 @@ export function parseResetHeaderMs(raw: string | null | undefined, now = Date.no
     return Math.min(parsedDate, now + DAILY_EXHAUSTED_MS);
   }
   return null;
+}
+
+/** Extracts real retry wait timestamp from upstream error body text (Google `retry in 37.5s`, `retryDelay:"37s"`, etc.). */
+export function parseRetryDelayFromMessage(message: string | null | undefined, now = Date.now()): number | null {
+  if (!message) return null;
+  const s = message;
+
+  // "retryDelay": "37s" or "retryDelay": "37.5s" or retryDelay=37s
+  const jsonDelay = /retryDelay["'\s:=]+([0-9hms.]+)/i.exec(s);
+  if (jsonDelay?.[1]) {
+    const parsed = parseResetHeaderMs(jsonDelay[1], now);
+    if (parsed && parsed > now) return parsed;
+  }
+
+  // "Please retry in 37.542s" / "try again in 1m 20s" / "retry after 25 seconds" / "wait 15s"
+  const phrase = /(?:retry|try again|wait)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec(?:onds?)?|m|min(?:utes?)?|h|hours?)(?:\s+(\d+(?:\.\d+)?)\s*(s|sec(?:onds?)?))?/i.exec(s);
+  if (phrase) {
+    const v1 = Number(phrase[1]);
+    const u1 = phrase[2].toLowerCase();
+    let totalMs = 0;
+    if (Number.isFinite(v1) && v1 > 0) {
+      if (u1.startsWith('ms') || u1.startsWith('milli')) totalMs += v1;
+      else if (u1.startsWith('h')) totalMs += v1 * 3_600_000;
+      else if (u1.startsWith('min') || u1 === 'm') totalMs += v1 * 60_000;
+      else totalMs += v1 * 1000;
+    }
+    if (phrase[3] && phrase[4]) {
+      const v2 = Number(phrase[3]);
+      if (Number.isFinite(v2) && v2 > 0) totalMs += v2 * 1000;
+    }
+    if (totalMs > 0) {
+      return now + Math.min(totalMs, DAILY_EXHAUSTED_MS);
+    }
+  }
+
+  return null;
+}
+
+/** Summarizes pool cooldown state so callers know whether to failover, wait for RPM reset, or stop on daily quota exhaustion. */
+export function getPoolNextCooldownInfo(
+  pool: ResolvedPool,
+  requiredCapabilities: AiCapability[] = ['text'],
+  allowedProviders?: AiProviderId[],
+  maxTier?: 1 | 2 | 3,
+): {
+  totalEnabledCount: number;
+  healthyCount: number;
+  coolingCount: number;
+  dailyExhaustedCount: number;
+  invalidCount: number;
+  minCooldownUntil: number | null;
+  retryAfterSec: number | null;
+  allDailyExhausted: boolean;
+} {
+  const now = Date.now();
+  let totalEnabledCount = 0;
+  let healthyCount = 0;
+  let coolingCount = 0;
+  let dailyExhaustedCount = 0;
+  let invalidCount = 0;
+  let minCooldownUntil: number | null = null;
+
+  const allowedSet = allowedProviders && allowedProviders.length > 0
+    ? new Set(allowedProviders)
+    : null;
+  const providersToScan = allowedSet
+    ? pool.prefs.providerOrder.filter((p) => allowedSet.has(p)).concat(
+        allowedProviders!.filter((p) => !pool.prefs.providerOrder.includes(p)),
+      )
+    : pool.prefs.providerOrder;
+
+  for (const provider of providersToScan) {
+    if (!allowedSet) {
+      const tierInfo = resolveEffectiveProviderTier(provider, pool);
+      if (tierInfo.tier === 'disabled') continue;
+      if (maxTier !== undefined && tierInfo.tier > maxTier) continue;
+    }
+    if (!supportsCapabilities(provider, requiredCapabilities)) continue;
+    for (const slot of pool.byProvider[provider]) {
+      if (!slot.enabled) continue;
+      if (slot.provider === 'cloudflare' && slot.source !== 'binding' && !slot.accountId) continue;
+      totalEnabledCount += 1;
+      const rec = getOrCreateHealth(slot.keyId, slot.provider);
+      if (rec.status === 'invalid') {
+        invalidCount += 1;
+      } else if (rec.status === 'exhausted_daily' && rec.cooldownUntil > now) {
+        dailyExhaustedCount += 1;
+      } else if (rec.status === 'cooldown' && rec.cooldownUntil > now) {
+        coolingCount += 1;
+        if (minCooldownUntil === null || rec.cooldownUntil < minCooldownUntil) {
+          minCooldownUntil = rec.cooldownUntil;
+        }
+      } else {
+        healthyCount += 1;
+      }
+    }
+  }
+
+  const usableCount = totalEnabledCount - invalidCount;
+  const retryAfterSec = minCooldownUntil !== null && minCooldownUntil > now
+    ? Math.max(1, Math.ceil((minCooldownUntil - now) / 1000))
+    : null;
+  const allDailyExhausted = usableCount > 0 && healthyCount === 0 && coolingCount === 0 && dailyExhaustedCount > 0;
+
+  return {
+    totalEnabledCount,
+    healthyCount,
+    coolingCount,
+    dailyExhaustedCount,
+    invalidCount,
+    minCooldownUntil,
+    retryAfterSec,
+    allDailyExhausted,
+  };
 }
 
 function parseIntHeader(headers: Headers | null | undefined, names: string[]): number | null {
@@ -852,9 +1000,16 @@ export function classifyFailure(status: number | null, message: string): {
   if (status !== null && status >= 500) {
     return { healthStatus: 'cooldown', retryable: true, reason: `HTTP ${status}` };
   }
-  if (status === 404 && m.includes('model')) {
-    // Model mismatch should allow failing over to another provider
-    return { healthStatus: 'healthy', retryable: true, reason: 'Модель не найдена (404)' };
+  if (
+    status === 404
+    || (status === 400 && /model.*(not found|unavailable|not supported|does not exist|invalid)/i.test(m))
+    || m.includes('model not found')
+    || m.includes('unavailable for free')
+    || m.includes('does not exist')
+    || (m.includes('not_found') && m.includes('model'))
+  ) {
+    // Missing/retired model slug enters a 2h quarantine and fails over immediately.
+    return { healthStatus: 'cooldown', retryable: true, reason: `${status ?? 404} Модель недоступна (карантин 2ч)` };
   }
   return { healthStatus: 'healthy', retryable: status === null, reason: status ? `HTTP ${status}` : message.slice(0, 80) };
 }
@@ -887,20 +1042,29 @@ export function recordKeyFailure(
     const headerReset = parseResetHeaderMs(
       headers?.get('retry-after') ?? headers?.get('x-ratelimit-reset-requests'),
       now,
-    );
+    ) ?? parseRetryDelayFromMessage(message, now);
     rec.status = 'exhausted_daily';
     rec.cooldownUntil = headerReset && headerReset > now ? headerReset : now + DAILY_EXHAUSTED_MS;
   } else if (classification.healthStatus === 'cooldown') {
     const headerReset = parseResetHeaderMs(
       headers?.get('retry-after') ?? headers?.get('x-ratelimit-reset-requests') ?? headers?.get('x-ratelimit-reset-tokens'),
       now,
-    );
-    const backoffBase = status === 503 || status === 529 || status === 504 || status === 408
-      ? SHORT_OVERLOAD_MS
-      : DEFAULT_COOLDOWN_MS;
-    const expBackoff = Math.min(backoffBase * Math.pow(2, Math.max(0, Math.min(rec.consecutiveErrors - 1, 2))), 180_000);
-    rec.status = 'cooldown';
-    rec.cooldownUntil = headerReset && headerReset > now ? headerReset : now + expBackoff;
+    ) ?? parseRetryDelayFromMessage(message, now);
+    const isModelQuarantine =
+      status === 404
+      || (status === 400 && /model.*(not found|unavailable|not supported|does not exist|invalid)/i.test(message))
+      || /unavailable for free|model not found/i.test(message);
+    if (isModelQuarantine) {
+      rec.status = 'cooldown';
+      rec.cooldownUntil = now + MODEL_QUARANTINE_MS;
+    } else {
+      const backoffBase = status === 503 || status === 529 || status === 504 || status === 408
+        ? SHORT_OVERLOAD_MS
+        : DEFAULT_COOLDOWN_MS;
+      const expBackoff = Math.min(backoffBase * Math.pow(2, Math.max(0, Math.min(rec.consecutiveErrors - 1, 2))), 180_000);
+      rec.status = 'cooldown';
+      rec.cooldownUntil = headerReset && headerReset > now ? headerReset : now + expBackoff;
+    }
   }
 
   if (env) {
@@ -981,48 +1145,141 @@ function orderProviderKeys(provider: AiProviderId, keys: ResolvedKeySlot[], stra
   });
 }
 
-/** Selects the ordered list of healthy key candidates across providers obeying strategy & capabilities. */
+/**
+ * Resolves a provider's effective tier (1=Primary, 2=Strong Reserve, 3=Emergency-Only, 'disabled').
+ * Automatically demotes repeatedly failing non-Gemini Tier 1/2 providers to Tier 3 so broken/weak APIs
+ * never jump ahead of healthy primary or strong-reserve keys.
+ */
+export function resolveEffectiveProviderTier(
+  provider: AiProviderId,
+  pool: ResolvedPool,
+): { tier: ProviderTier; configuredTier: ProviderTier; autoDemoted: boolean; errorCountTotal: number } {
+  const configuredTier: ProviderTier =
+    pool.prefs.providerTiers[provider] !== undefined
+      ? pool.prefs.providerTiers[provider]!
+      : DEFAULT_PROVIDER_TIERS[provider];
+
+  const slots = pool.byProvider[provider] ?? [];
+  let errorCountTotal = 0;
+  let successCountTotal = 0;
+  let hasSevereRepeatFailure = false;
+
+  for (const slot of slots) {
+    const rec = getOrCreateHealth(slot.keyId, slot.provider);
+    errorCountTotal += rec.errorCount;
+    successCountTotal += rec.successCount;
+    if (
+      rec.lastHttpStatus === 404
+      || (rec.consecutiveErrors >= 2 && (rec.lastHttpStatus === null || rec.lastHttpStatus >= 500 || rec.lastHttpStatus === 400))
+    ) {
+      hasSevereRepeatFailure = true;
+    }
+  }
+
+  // Gemini stays Primary (Tier 1) unless explicitly changed by the user.
+  const canAutoDemote = provider !== 'gemini' && (configuredTier === 1 || configuredTier === 2);
+  const autoDemoted = canAutoDemote && (
+    hasSevereRepeatFailure || (errorCountTotal >= 3 && successCountTotal === 0)
+  );
+
+  return {
+    tier: autoDemoted ? 3 : configuredTier,
+    configuredTier,
+    autoDemoted,
+    errorCountTotal,
+  };
+}
+
+/**
+ * Selects ordered healthy candidates obeying STRICT 3-tier priority policy:
+ * - Tier 1 (Primary: Google Gemini pool) ALWAYS goes first.
+ * - Tier 2 (Strong Reserve: Tooken, OpenAI, DeepSeek, Groq, CF AI) goes only after ALL Tier 1 keys are unavailable.
+ * - Tier 3 (Emergency-Only: OpenRouter, NVIDIA, Cohere + auto-demoted flaky APIs) is BLOCKED unless
+ *   `allowEmergencyFallback: true` is explicitly allowed.
+ * - `min_latency` operates strictly BETWEEN keys of the SAME provider — never across tiers!
+ */
 export function selectCandidates(
   pool: ResolvedPool,
   opts: {
     capabilities?: AiCapability[];
     preferredProvider?: AiProviderId;
+    allowedProviders?: AiProviderId[];
+    strictProvider?: boolean;
     allowFailover?: boolean;
+    allowEmergencyFallback?: boolean;
+    onlyTier?: 1 | 2 | 3;
     strategyOverride?: RoutingStrategy;
   } = {},
 ): ResolvedKeySlot[] {
   const required = opts.capabilities ?? ['text'];
-  const effectiveFailover = opts.allowFailover ?? pool.prefs.autoFailover;
+  const allowedSet = opts.allowedProviders && opts.allowedProviders.length > 0
+    ? new Set(opts.allowedProviders)
+    : null;
+  const isStrictLock = Boolean(opts.strictProvider || allowedSet);
+  const effectiveFailover = opts.strictProvider
+    ? true
+    : (opts.allowFailover ?? pool.prefs.autoFailover);
+  const allowEmergency = opts.allowEmergencyFallback ?? pool.prefs.allowEmergencyFallback;
   const strategy = opts.strategyOverride ?? pool.prefs.strategy;
 
-  let providerList: AiProviderId[];
-  if (strategy === 'free_first') {
-    providerList = [...FREE_FIRST_PROVIDER_ORDER];
-  } else {
-    providerList = [...pool.prefs.providerOrder];
+  // Hard lock mode (e.g. Health scanners & Study Vision OCR -> ['gemini'])
+  if (allowedSet) {
+    const lockedResult: ResolvedKeySlot[] = [];
+    for (const provider of opts.allowedProviders!) {
+      if (!isAiProviderId(provider) || !allowedSet.has(provider)) continue;
+      if (!supportsCapabilities(provider, required)) continue;
+      const orderedKeys = orderProviderKeys(provider, pool.byProvider[provider], strategy);
+      if (orderedKeys.length === 0) continue;
+      lockedResult.push(...orderedKeys.map((slot) => ({
+        ...slot,
+        tier: 1 as const,
+        model: resolveSafeModelForSlot(slot.provider, slot.model, required),
+      })));
+    }
+    if (!effectiveFailover && !isStrictLock && lockedResult.length > 1) {
+      return [lockedResult[0]];
+    }
+    return lockedResult;
   }
 
+  let baseOrder = strategy === 'free_first'
+    ? [...FREE_FIRST_PROVIDER_ORDER]
+    : [...pool.prefs.providerOrder];
   const preferred = opts.preferredProvider ?? pool.prefs.preferredProvider;
   if (preferred && isAiProviderId(preferred)) {
-    providerList = [preferred, ...providerList.filter((p) => p !== preferred)];
+    // Preferred provider moves to the front WITHIN its own tier — NEVER bypassing Tier 1!
+    baseOrder = [preferred, ...baseOrder.filter((p) => p !== preferred)];
   }
 
-  const result: ResolvedKeySlot[] = [];
-  for (const provider of providerList) {
+  const buckets: Record<1 | 2 | 3, ResolvedKeySlot[]> = { 1: [], 2: [], 3: [] };
+  for (const provider of baseOrder) {
     if (!supportsCapabilities(provider, required)) continue;
+    const { tier } = resolveEffectiveProviderTier(provider, pool);
+    if (tier === 'disabled') continue;
+    if (tier === 3 && !allowEmergency && opts.onlyTier !== 3) continue;
+    if (opts.onlyTier !== undefined && tier !== opts.onlyTier) continue;
+
     const orderedKeys = orderProviderKeys(provider, pool.byProvider[provider], strategy);
     if (orderedKeys.length === 0) continue;
-    result.push(...orderedKeys.map((slot) => ({
+    buckets[tier].push(...orderedKeys.map((slot) => ({
       ...slot,
+      tier,
       model: resolveSafeModelForSlot(slot.provider, slot.model, required),
     })));
-    if (!effectiveFailover) break;
   }
 
-  if (!effectiveFailover && result.length > 1) {
-    return [result[0]];
+  const ordered: ResolvedKeySlot[] = opts.onlyTier !== undefined
+    ? buckets[opts.onlyTier]
+    : [
+        ...buckets[1],
+        ...buckets[2],
+        ...(allowEmergency ? buckets[3] : []),
+      ];
+
+  if (!effectiveFailover && ordered.length > 1) {
+    return [ordered[0]];
   }
-  return result;
+  return ordered;
 }
 
 export function buildRouteMeta(
@@ -1034,6 +1291,7 @@ export function buildRouteMeta(
   endpointUrl?: string,
 ): AiRouteMeta {
   const rec = getOrCreateHealth(slot.keyId, slot.provider);
+  const tier = slot.tier ?? 1;
   return {
     provider: slot.provider,
     providerName: PROVIDER_DESCRIPTORS[slot.provider].shortName,
@@ -1051,6 +1309,8 @@ export function buildRouteMeta(
     remainingTokens: rec.rateLimitInfo?.remainingTokens ?? null,
     balanceUsd: rec.rateLimitInfo?.balanceUsd ?? null,
     strategy,
+    tier,
+    emergencyMode: tier === 3,
   };
 }
 
@@ -1062,6 +1322,8 @@ export function buildRouteHeaders(meta: AiRouteMeta): Record<string, string> {
     'x-ai-latency-ms': String(meta.latencyMs),
     'x-ai-failover': meta.fromFallback ? '1' : '0',
     'x-ai-attempts': String(meta.failoverChain.length + 1),
+    'x-ai-tier': String(meta.tier ?? 1),
+    'x-ai-emergency': meta.emergencyMode ? '1' : '0',
   };
 }
 
@@ -1071,6 +1333,7 @@ export function buildProvidersSnapshot(pool: ResolvedPool): ProvidersApiResponse
   const providers: ProviderPoolSnapshot[] = pool.prefs.providerOrder.map((providerId) => {
     const desc = PROVIDER_DESCRIPTORS[providerId];
     const slots = pool.byProvider[providerId];
+    const tierInfo = resolveEffectiveProviderTier(providerId, pool);
     let serverKeyCount = 0;
     let userKeyCount = 0;
     let bindingAvailable = false;
@@ -1142,6 +1405,9 @@ export function buildProvidersSnapshot(pool: ResolvedPool): ProvidersApiResponse
       healthyKeyCount,
       totalActiveKeyCount,
       bestLatencyMs,
+      tier: tierInfo.tier,
+      autoDemoted: tierInfo.autoDemoted,
+      errorCountTotal: tierInfo.errorCountTotal,
       keys: maskedKeys,
     };
   });

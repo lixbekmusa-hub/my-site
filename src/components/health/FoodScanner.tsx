@@ -730,6 +730,8 @@ export function FoodScanner({
                   <span className="opacity-75">
                     {elapsedSec.toFixed(1)}с
                     {progress && progress.approxTokens > 0 ? ` · ~${progress.approxTokens} ток` : ''}
+                    {progress?.provider ? ` · ${progress.provider.toUpperCase()}` : ''}
+                    {progress?.keyLabel ? ` (${progress.keyLabel})` : ''}
                   </span>
                 </div>
               )}

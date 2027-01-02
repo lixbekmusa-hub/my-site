@@ -331,6 +331,8 @@ export function StudySection({
           setResumeMessage(`${upd.message} (${upd.percent}%)`);
           if (upd.phase === 'error') {
             setResumeError(upd.message);
+          } else {
+            setResumeError('');
           }
         },
         onLessonSaved: (lesson, updatedSource) => {
@@ -349,7 +351,7 @@ export function StudySection({
     } finally {
       resumeAbortRef.current = null;
       setResumingSourceId(null);
-      setTimeout(() => setResumeMessage(''), 5000);
+      setTimeout(() => setResumeMessage(''), 8000);
     }
   };
 
@@ -1047,7 +1049,7 @@ export function StudySection({
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-flame-600 text-white hover:opacity-90 disabled:opacity-60 cursor-pointer"
                             >
                               <Play className="w-3.5 h-3.5" />
-                              <span>Догенерировать оставшиеся уроки</span>
+                              <span>Догенерировать оставшиеся ({Math.max(0, totalOutlines - doneOutlines)})</span>
                             </button>
                           )
                         )}

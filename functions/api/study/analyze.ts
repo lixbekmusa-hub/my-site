@@ -16,7 +16,7 @@ import {
   AdapterHttpError,
   streamTextWithRouter,
 } from '../_shared/aiAdapters.ts';
-import type { AiCapability, AiRouteMeta } from '../_shared/aiTypes.ts';
+import type { AiCapability, AiProviderId, AiRouteMeta } from '../_shared/aiTypes.ts';
 import {
   BLUEPRINT_SCHEMA,
   BLUEPRINT_SYSTEM_INSTRUCTION,
@@ -36,9 +36,8 @@ import {
   type StudyThinkingLevel,
 } from './studySchemas.ts';
 import {
-  buildCompactQaCheatSheet,
+  buildCompactQaBlueprint,
   buildDeterministicChunkOutlines,
-  buildDeterministicQaOutlines,
   computeLessonQuota,
   detectMaterialMode,
   detectSourceLanguageHint,
@@ -221,11 +220,25 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       : action === 'transcribe_chunk' ? ['audio']
         : ['text'];
 
+  const isOcrBatch = action === 'ocr_batch';
+  const allowedProviders: AiProviderId[] | undefined = isOcrBatch ? ['gemini'] : undefined;
+  const strictProvider = isOcrBatch;
+
   const pool = resolveKeyPool(context.env, context.request);
-  const candidates = selectCandidates(pool, { capabilities });
+  const canCheckEmergency = !isOcrBatch && pool.prefs.allowEmergencyFallback;
+  const candidates = selectCandidates(pool, {
+    capabilities,
+    allowedProviders,
+    strictProvider,
+    allowEmergencyFallback: canCheckEmergency,
+  });
   if (candidates.length === 0) {
     return jsonResponse(
-      { error: `Нет доступных ключей ИИ для ${action} (${capabilities.join(', ')}). Настройте пул в «Настройки → Провайдеры ИИ».` },
+      {
+        error: isOcrBatch
+          ? 'Нет доступных здоровых ключей Google Gemini для Vision OCR (сканер страниц закреплён строго за Gemini).'
+          : `Нет доступных ключей ИИ для ${action} (${capabilities.join(', ')}). Настройте пул в «Настройки → Провайдеры ИИ».`,
+      },
       503,
     );
   }
@@ -346,6 +359,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       let lastDeltaEmit = 0;
       let activeModel = candidates[0]?.model ?? STUDY_AI_MODEL;
       let activeProvider = candidates[0]?.provider ?? 'gemini';
+      let activeKeyLabel = candidates[0]?.label ?? '';
+      let activeTier: 1 | 2 | 3 = candidates[0]?.tier ?? 1;
+      let activeEmergencyMode = activeTier === 3;
       let lastRouteMeta: AiRouteMeta | null = null;
       const getLastRouteMeta = (): AiRouteMeta | null => lastRouteMeta;
       let thinkingLevel: StudyThinkingLevel = 'low';
@@ -414,14 +430,49 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               thinkingLevel: opts.thinking,
               maxOutputTokens: opts.maxOutputTokens,
               capabilities,
+              allowedProviders,
+              strictProvider,
+              maxCooldownWaitSec: isOcrBatch ? 20 : undefined,
+              allowEmergencyFallback: canCheckEmergency,
               strategyOverride: attempt > 0 ? 'round_robin' : opts.strategyOverride,
               ttfbTimeoutMs: opts.ttfbTimeoutMs,
             },
             (event) => {
               if (cancelled) return;
+              if (event.type === 'status') {
+                if (event.attempt) {
+                  activeProvider = event.attempt.provider;
+                  activeModel = event.attempt.model;
+                  activeKeyLabel = event.attempt.keyLabel;
+                  activeTier = event.attempt.tier ?? activeTier;
+                  activeEmergencyMode = Boolean(event.attempt.emergencyMode ?? event.emergencyMode);
+                } else if (typeof event.emergencyMode === 'boolean') {
+                  activeEmergencyMode = event.emergencyMode;
+                }
+                if (event.message) {
+                  safeEnqueue(formatSse('status', {
+                    action,
+                    stage: event.emergencyMode ? 'emergency' : 'connecting',
+                    thinkingLevel: opts.thinking,
+                    elapsedMs: Date.now() - startedAt,
+                    provider: activeProvider,
+                    model: activeModel,
+                    keyLabel: activeKeyLabel,
+                    tier: activeTier,
+                    emergencyMode: activeEmergencyMode,
+                    message: event.message,
+                  }));
+                }
+                return;
+              }
               if (event.type === 'failover' && event.failover) {
                 activeModel = event.failover.toModel;
                 activeProvider = event.failover.toProvider;
+                activeKeyLabel = event.failover.toKeyLabel;
+                if (event.attempt) {
+                  activeTier = event.attempt.tier ?? activeTier;
+                  activeEmergencyMode = Boolean(event.attempt.emergencyMode);
+                }
                 safeEnqueue(formatSse('status', {
                   action,
                   stage: 'failover',
@@ -429,6 +480,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                   elapsedMs: Date.now() - startedAt,
                   provider: activeProvider,
                   model: activeModel,
+                  keyLabel: activeKeyLabel,
+                  tier: activeTier,
+                  emergencyMode: activeEmergencyMode,
                   failover: event.failover,
                   message: `↻ Auto-Failover: ${event.failover.fromProvider} ${event.failover.fromKeyLabel} → ${event.failover.toProvider} ${event.failover.toKeyLabel}`,
                 }));
@@ -452,6 +506,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                     approxTokens: Math.ceil(accumulated.length / 4),
                     provider: activeProvider,
                     model: activeModel,
+                    keyLabel: activeKeyLabel,
+                    tier: activeTier,
+                    emergencyMode: activeEmergencyMode,
                   }));
                 }
               }
@@ -483,6 +540,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         approxTokens: 0,
         provider: activeProvider,
         model: activeModel,
+        keyLabel: activeKeyLabel,
+        tier: activeTier,
+        emergencyMode: activeEmergencyMode,
       }));
 
       heartbeat = setInterval(() => {
@@ -611,115 +671,27 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         const totalPages = typeof body.totalPages === 'number' && Number.isFinite(body.totalPages) ? Math.round(body.totalPages) : undefined;
         const durationSec = typeof body.durationSeconds === 'number' && Number.isFinite(body.durationSeconds) ? Math.round(body.durationSeconds) : undefined;
 
-        // ---- Case A: Deterministic zero-loss Q&A Bank blueprint ----
+        // ---- Case A: ZERO-LLM deterministic Q&A Bank blueprint (< 5 ms, 0 API tokens!) ----
         if (materialType === 'qa_bank' && extractedQaFallback.length >= 8) {
-          const detOutlines = buildDeterministicQaOutlines(
-            extractedQaFallback,
-            quota.itemsPerLesson || 14,
+          const finalData = buildCompactQaBlueprint({
+            title: titleHint || 'Экзаменационный банк вопросов',
+            qaItems: extractedQaFallback,
+            totalChars,
+            chunksCount,
+            depth,
             languageHint,
-          );
-          const sampleQuestions = extractedQaFallback
-            .slice(0, 24)
-            .map((q) => `#${q.sourceNumber || q.qIndex}: ${q.question.slice(0, 120)}${q.answer ? ` → ${q.answer.slice(0, 90)}` : ''}`)
-            .join('\n');
-
-          const metaSchema = {
-            type: 'object',
-            properties: {
-              courseTitle: { type: 'string' },
-              detectedLanguage: { type: 'string' },
-              difficulty: { type: 'string', enum: ['С нуля', 'Средний', 'Продвинутый'] },
-              overview: { type: 'string' },
-              examCheatSheet: { type: 'string' },
-              lessonTitles: { type: 'array', items: { type: 'string' } },
-            },
-            required: ['courseTitle', 'detectedLanguage', 'difficulty', 'overview', 'examCheatSheet'],
-          };
-
-          const metaRes = await runJsonCallWithRetry({
-            systemInstruction: [
-              'Ты — методист экзаменационной подготовки NetGuard Academy.',
-              `Перед тобой экзаменационный банк из ${extractedQaFallback.length} вопросов, уже детерминированно нарезанный на ${detOutlines.length} последовательных уроков (${languageHint}).`,
-              'Верни понятное русское название курса (courseTitle), краткий обзор (overview), подробную Markdown-шпаргалку (examCheatSheet) и при возможности короткие русские подзаголовки lessonTitles (по 1 на урок, до 60 символов).',
-            ].join('\n'),
-            inputBlocks: [
-              {
-                type: 'text',
-                text: [
-                  `Название файла: ${titleHint || 'Экзаменационный банк'}`,
-                  categoryHint ? `Раздел: ${categoryHint}` : '',
-                  `Языковой маршрут: ${languageHint}`,
-                  `Всего вопросов: ${extractedQaFallback.length}. Уроков в плане: ${detOutlines.length}. Фрагментов: ${chunksCount}.`,
-                  'Диапазоны уроков:',
-                  detOutlines.map((o) => `- ${o.title}`).join('\n'),
-                  'Примеры вопросов из банка (для темы и шпаргалки):',
-                  sampleQuestions,
-                ].filter(Boolean).join('\n'),
-              },
-            ],
-            schema: metaSchema,
-            thinking: 'low',
-            maxOutputTokens: 4096,
-            ttfbTimeoutMs: 14_000,
-            label: 'qa_blueprint_meta',
           });
-
-          if (cancelled) return;
-          const aiMeta = metaRes.ok ? metaRes.value : {};
-          const aiTitles = Array.isArray(aiMeta.lessonTitles)
-            ? aiMeta.lessonTitles.map((t) => String(t ?? '').trim()).filter(Boolean)
-            : [];
-
-          const finalOutlines = detOutlines.map((o, idx) => ({
-            ...o,
-            title: aiTitles[idx] && !aiTitles[idx].toLowerCase().startsWith('урок ')
-              ? `${o.qaRangeLabel}: ${aiTitles[idx].slice(0, 62)}`
-              : o.title,
-          }));
-
-          const coveredChunks = Array.from(new Set(finalOutlines.flatMap((o) => o.chunkIndices))).sort((a, b) => a - b);
-          // Ensure coverage reflects 1..chunksCount when all source questions span the full doc
-          const finalData = {
-            courseTitle: typeof aiMeta.courseTitle === 'string' && aiMeta.courseTitle.trim()
-              ? aiMeta.courseTitle.trim()
-              : (titleHint || 'Экзаменационный банк вопросов'),
-            detectedLanguage: typeof aiMeta.detectedLanguage === 'string' && aiMeta.detectedLanguage.trim()
-              ? aiMeta.detectedLanguage.trim()
-              : languageHint,
-            difficulty: aiMeta.difficulty === 'С нуля' || aiMeta.difficulty === 'Продвинутый' ? aiMeta.difficulty : 'Средний',
-            totalEstimatedMinutes: finalOutlines.reduce((acc, o) => acc + o.estimatedMinutes, 0),
-            overview: typeof aiMeta.overview === 'string' && aiMeta.overview.trim()
-              ? aiMeta.overview.trim()
-              : `Полный экзаменационный курс из ${extractedQaFallback.length} вопросов, распределённых по ${finalOutlines.length} урокам без пропусков (${languageHint}).`,
-            examCheatSheet: typeof aiMeta.examCheatSheet === 'string' && aiMeta.examCheatSheet.trim().length > 80
-              ? aiMeta.examCheatSheet.trim()
-              : buildCompactQaCheatSheet(titleHint || 'Экзаменационный банк', extractedQaFallback, languageHint),
-            lessonOutlines: finalOutlines,
-            materialType: 'qa_bank' as const,
-            coverage: {
-              materialType: 'qa_bank',
-              chunksCount,
-              coveredChunksCount: Math.max(coveredChunks.length, chunksCount),
-              detectedQACount: extractedQaFallback.length,
-              lessonCount: finalOutlines.length,
-              minLessons: quota.minLessons,
-              targetLessons: quota.targetLessons,
-              repairedDeterministically: false,
-              languageHint,
-            },
-          };
-
-          const qaRouteMeta = getLastRouteMeta();
           safeEnqueue(formatSse('complete', {
             action: 'blueprint',
             data: finalData,
-            repaired: metaRes.ok ? metaRes.repaired : true,
+            zeroLlm: true,
+            repaired: false,
             thinkingLevel: 'low',
-            model: qaRouteMeta?.model ?? activeModel,
-            route: qaRouteMeta,
+            model: 'deterministic-qa-parser',
+            route: null,
             durationMs: Date.now() - startedAt,
-            bytes: metaRes.ok ? metaRes.bytes : 0,
-            approxTokens: metaRes.ok ? Math.ceil(metaRes.bytes / 4) : 0,
+            bytes: 0,
+            approxTokens: 0,
           }));
           return;
         }
@@ -969,14 +941,19 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           approxTokens: Math.ceil(accumulated.length / 4),
         }));
       } catch (err: unknown) {
-        const status = err instanceof AdapterHttpError && err.status ? err.status : 502;
+        const isAdapter = err instanceof AdapterHttpError;
+        const status = isAdapter && err.status ? err.status : 502;
+        const retryAfterSec = isAdapter ? err.retryAfterSec : null;
+        const allDailyExhausted = isAdapter ? err.allDailyExhausted : false;
         const message = err instanceof Error ? err.message : 'Ошибка анализа учебного материала.';
         safeEnqueue(formatSse('error', {
           action,
           status,
-          code: status === 429 ? 'RATE_LIMIT' : status === 401 ? 'AUTH_ERROR' : 'UPSTREAM_ERROR',
+          code: status === 429 ? (allDailyExhausted ? 'QUOTA_EXHAUSTED_DAILY' : 'RATE_LIMIT') : status === 401 ? 'AUTH_ERROR' : 'UPSTREAM_ERROR',
           message,
-          retryable: status === 429 || status >= 500,
+          retryAfterSec,
+          allDailyExhausted,
+          retryable: !allDailyExhausted && (status === 429 || status >= 500),
         }));
       } finally {
         closeStream();

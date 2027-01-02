@@ -368,7 +368,12 @@ export function FaceExpertComparePanel({
                 ? `генерация JSON (~${progress.approxTokens} tok)`
                 : `анализ ${totalFilled} фото (сжатие ≤896px) и 3D-дельты…`}
             </span>
-            <span className="text-amber-200/60">gemini-helium · keep-alive 4s</span>
+            <span className="text-amber-200/70">
+              {progress?.provider ? progress.provider.toUpperCase() : 'GEMINI'}
+              {progress?.model ? ` · ${progress.model}` : ''}
+              {progress?.keyLabel ? ` · ${progress.keyLabel}` : ''}
+              {' · keep-alive 4s'}
+            </span>
           </div>
         )}
       </div>
