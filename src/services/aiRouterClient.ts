@@ -128,6 +128,12 @@ function encodeBase64UrlUtf8(text: string): string {
 
 /** Builds safe session headers containing user key overrides and routing prefs. */
 export function buildAiRouterHeaders(preferredProvider?: AiProviderId): Record<string, string> {
+  // User API keys may only travel over HTTPS (or loopback during local dev).
+  if (typeof window !== 'undefined') {
+    const { protocol, hostname } = window.location;
+    const isLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+    if (protocol !== 'https:' && !isLoopback) return {};
+  }
   const state = loadClientAiRouterState();
   const payload: AiOverridesHeaderPayload = {
     keys: state.userKeys.map((k) => ({

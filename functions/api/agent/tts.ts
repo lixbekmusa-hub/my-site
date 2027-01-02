@@ -85,18 +85,18 @@ export const EDGE_OUTPUT_FORMAT = 'audio-24khz-96kbitrate-mono-mp3';
 const GEMINI_LEGACY_REST_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const MAX_TTS_TEXT_LEN = 540;
 const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
-const EXTERNAL_TIMEOUT_MS = 4500;
+const EXTERNAL_TIMEOUT_MS = 8000;
 const EDGE_TIMEOUT_MS = 10_000;
 const EDGE_OPTIONAL_VOICE_TIMEOUT_MS = 3200;
-const GEMINI_TIMEOUT_MS = 18_000;
-const GEMINI_TTFB_TIMEOUT_MS = 10_000;
+const GEMINI_TIMEOUT_MS = 22_000;
+const GEMINI_TTFB_TIMEOUT_MS = 12_000;
 const LIST_MODELS_TIMEOUT_MS = 8_000;
-const OPENAI_TIMEOUT_MS = 5500;
+const OPENAI_TIMEOUT_MS = 14_000;
 const GOOGLE_TIMEOUT_MS = 2500;
 const GOOGLE_MAX_CHUNK_CHARS = 180;
 const GOOGLE_MAX_CHUNKS = 3;
 const PROVIDER_UNAVAILABLE_TTL_MS = 90_000;
-const MODEL_CIRCUIT_BREAKER_MS = 90_000;
+const MODEL_CIRCUIT_BREAKER_MS = 5 * 60 * 1000;
 const VOICE_ID_RE = /^[a-zA-Z0-9_-]{6,80}$/;
 
 const FISH_AUDIO_ENDPOINT = 'https://api.fish.audio/v1/tts';
@@ -1270,11 +1270,11 @@ async function callGeminiLegacyStreamSse(
     return {
       ok: false,
       status: isAbort ? 504 : 502,
-      code: isTtfb ? 'TTFB_TIMEOUT_10S' : isAbort ? 'TIMEOUT_18S' : 'NETWORK_ERR',
+      code: isTtfb ? 'TTFB_TIMEOUT_10S' : isAbort ? 'TIMEOUT_22S' : 'NETWORK_ERR',
       message: isTtfb
         ? `Зависание TTFB (10с без первого аудио-чанка) для модели ${model}`
         : isAbort
-          ? `Таймаут SSE Gemini TTS (18с) для модели ${model}`
+          ? `Таймаут SSE Gemini TTS (22с) для модели ${model}`
           : err instanceof Error
             ? err.message.slice(0, 180)
             : 'NETWORK_ERR',
@@ -1396,9 +1396,9 @@ async function callGeminiLegacyUnary(
     return {
       ok: false,
       status: isAbort ? 504 : 502,
-      code: isAbort ? 'TIMEOUT_18S' : 'NETWORK_ERR',
+      code: isAbort ? 'TIMEOUT_22S' : 'NETWORK_ERR',
       message: isAbort
-        ? `Таймаут ответа Gemini TTS (18с) для модели ${model}`
+        ? `Таймаут ответа Gemini TTS (22с) для модели ${model}`
         : err instanceof Error
           ? err.message.slice(0, 180)
           : 'NETWORK_ERR',
@@ -1657,7 +1657,7 @@ async function runGeminiInteractionsAttempt(
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '';
     if (msg.startsWith('TIMEOUT_')) {
-      return fail(504, 'TIMEOUT_18S', `Таймаут Gemini Native Audio (18с) на модели ${GEMINI_TTS_MODEL}.`);
+      return fail(504, 'TIMEOUT_22S', `Таймаут Gemini Native Audio (22с) на модели ${GEMINI_TTS_MODEL}.`);
     }
     const info = extractGeminiError(err);
     const cooldownMs =
@@ -1815,7 +1815,7 @@ export async function handleCloudTtsProbeRequest(env: CloudTtsEnv): Promise<Resp
     setGeminiDiagnostic({
       ok: false,
       status: errors[0]?.status ?? 502,
-      code: errors.some((e) => e.code.includes('TIMEOUT')) ? 'TIMEOUT_18S' : (errors[0]?.code ?? 'ALL_FAILED'),
+      code: errors.some((e) => e.code.includes('TIMEOUT')) ? 'TIMEOUT_22S' : (errors[0]?.code ?? 'ALL_FAILED'),
       message: errors.map(formatModelErrorEntry).join(' | '),
       model: errors.map((e) => e.model).join(' + ') || GEMINI_TTS_PRIMARY_MODELS.join(' + '),
       modelErrors: errors,
@@ -2201,6 +2201,30 @@ export async function handleCloudTtsSynthesize(
     return { res, response: null };
   };
 
+  // Rotate Gemini TTS keys through the unified AI key pool (immediate failover on 429/401/402/503).
+  const tryGeminiWithKeyPool = async (): Promise<Response | null> => {
+    const keysToTry: Array<typeof geminiPoolSlots[number] | null> = geminiPoolSlots.length > 0 ? geminiPoolSlots : [null];
+    for (const gSlot of keysToTry) {
+      const slotEnv: CloudTtsEnv = gSlot ? { ...env, GEMINI_API_KEY: gSlot.apiKey } : env;
+      const keyStartedAt = Date.now();
+      const { response, res } = await tryStep(() =>
+        synthesizeGeminiTts(text, character, body.gender, femaleGeminiVoice, requestedGeminiVoice, slotEnv),
+      );
+      if (response) {
+        if (gSlot) recordKeySuccess(gSlot, Date.now() - keyStartedAt, Date.now() - keyStartedAt);
+        return response;
+      }
+      if (!res.ok && gSlot && (res.status === 429 || res.status === 401 || res.status === 402 || res.status === 503)) {
+        recordKeyFailure(gSlot, res.status, res.reason, Date.now() - keyStartedAt, null, env);
+        // Reset module-level single-key cache so the next key in the pool is attempted immediately
+        unavailableUntil.delete('gemini_tts');
+        continue;
+      }
+      break;
+    }
+    return null;
+  };
+
   // Explicit preferred provider first
   if (requestedProvider === 'fish_audio' || requestedProvider === 'elevenlabs') {
     const { response, res } = await tryStep(() => synthesizeExternal(requestedProvider, voiceId, text, env));
@@ -2317,9 +2341,7 @@ export async function handleCloudTtsSynthesize(
   for (const step of order) {
     if (requestedProvider === step) continue;
     if (step === 'gemini_tts') {
-      const { response } = await tryStep(() =>
-        synthesizeGeminiTts(text, character, body.gender, femaleGeminiVoice, requestedGeminiVoice, env),
-      );
+      const response = await tryGeminiWithKeyPool();
       if (response) return response;
     } else {
       const { response } = await tryStep(() =>

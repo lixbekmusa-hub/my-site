@@ -6,11 +6,8 @@ import { AlertTriangle, X } from 'lucide-react';
 import { CodeDrawer } from './components/CodeDrawer';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { Sidebar, type NavSection } from './components/Sidebar';
-import { InterviewSection } from './components/InterviewSection';
 import { OverviewSection } from './components/OverviewSection';
-import { PracticeSection } from './components/PracticeSection';
-import { SetupAndRoadmapSection } from './components/SetupAndRoadmapSection';
-import { StudySection, type StudyTabId } from './components/StudySection';
+import type { StudyTabId } from './components/StudySection';
 import { READY_LESSONS } from './data/curriculumRegistry';
 import {
   CLOUDFLARE_STEPS,
@@ -24,23 +21,18 @@ import { FloatingNotes } from './features/notes/FloatingNotes';
 import { GENERAL_NOTE, ensureHealthFolders, saveHealthNote, type NoteIdentity } from './features/notes/notesStore';
 import { useNoteDraft } from './features/notes/useNoteDraft';
 import { downloadProjectZip } from './utils/zipExporter';
-import { ProfileSection } from './components/profile/ProfileSection';
 import {
   loadProfileData,
   recordDailyActivity,
   saveProfileData,
   type ProfileData,
 } from './components/profile/profileStorage';
-import { GoalsSection } from './components/goals/GoalsSection';
-import { HealthSection } from './components/health/HealthSection';
 import {
   getTodayLog,
   loadHealthState,
   saveHealthState,
   type HealthState,
 } from './components/health/healthStorage';
-import { DailyMonitoringSection } from './components/daily/DailyMonitoringSection';
-import { SettingsSection } from './components/settings/SettingsSection';
 import { useSettings } from './context/SettingsContext';
 import { todayIsoDate } from './components/profile/profileStorage';
 import { logActivity } from './services/dailyTrackerService';
@@ -69,6 +61,15 @@ import { resolveCloudVoiceIdForPreset } from './agent/agentConfig';
 import { AgentOverlay } from './components/agent/AgentOverlay';
 
 const KnowledgeBase = lazy(() => import('./features/notes/KnowledgeBase'));
+const LazyStudySection = lazy(() => import('./components/StudySection').then((m) => ({ default: m.StudySection })));
+const LazyPracticeSection = lazy(() => import('./components/PracticeSection').then((m) => ({ default: m.PracticeSection })));
+const LazyDailyMonitoringSection = lazy(() => import('./components/daily/DailyMonitoringSection').then((m) => ({ default: m.DailyMonitoringSection })));
+const LazyProfileSection = lazy(() => import('./components/profile/ProfileSection').then((m) => ({ default: m.ProfileSection })));
+const LazyGoalsSection = lazy(() => import('./components/goals/GoalsSection').then((m) => ({ default: m.GoalsSection })));
+const LazySettingsSection = lazy(() => import('./components/settings/SettingsSection').then((m) => ({ default: m.SettingsSection })));
+const LazyHealthSection = lazy(() => import('./components/health/HealthSection').then((m) => ({ default: m.HealthSection })));
+const LazySetupAndRoadmapSection = lazy(() => import('./components/SetupAndRoadmapSection').then((m) => ({ default: m.SetupAndRoadmapSection })));
+const LazyInterviewSection = lazy(() => import('./components/InterviewSection').then((m) => ({ default: m.InterviewSection })));
 
 const STORAGE_KEY = 'netguard_academy_state_v2';
 
@@ -612,6 +613,7 @@ export default function App() {
             </button>
           </div>
         )}
+        <Suspense fallback={<div role="status" className="py-10 text-center text-xs text-warm-500 dark:text-amber-200/60">Загрузка раздела…</div>}>
         {section === 'overview' && (
           <OverviewSection
             onNavigate={handleNavigate}
@@ -634,7 +636,7 @@ export default function App() {
         )}
 
         {section === 'daily' && (
-          <DailyMonitoringSection
+          <LazyDailyMonitoringSection
             profile={profile}
             healthState={healthState}
             onUpdateHealthState={handleUpdateHealthState}
@@ -656,7 +658,7 @@ export default function App() {
         )}
 
         {section === 'study' && (
-          <StudySection
+          <LazyStudySection
             activeTab={route.tab}
             openLessonId={route.lessonId ?? null}
             onChangeTab={handleOpenStudyTab}
@@ -672,7 +674,7 @@ export default function App() {
         )}
 
         {section === 'practice' && (
-          <PracticeSection
+          <LazyPracticeSection
             activeTab={practiceTab}
             onChangeTab={setPracticeTab}
           />
@@ -692,7 +694,7 @@ export default function App() {
         )}
 
         {section === 'profile' && (
-          <ProfileSection
+          <LazyProfileSection
             profile={profile}
             healthState={healthState}
             onUpdateProfile={handleUpdateProfile}
@@ -704,7 +706,7 @@ export default function App() {
         )}
 
         {section === 'goals' && (
-          <GoalsSection
+          <LazyGoalsSection
             healthState={healthState}
             studyDoneCount={doneLessonsCount}
             onGoalCompleted={(title) => {
@@ -716,7 +718,7 @@ export default function App() {
         )}
 
         {section === 'settings' && (
-          <SettingsSection
+          <LazySettingsSection
             activeTab={route.section === 'settings' ? route.tab : undefined}
             onChangeTab={(tab) => navigate({ section: 'settings', tab })}
             reducedMotion={motion.reduced}
@@ -736,7 +738,7 @@ export default function App() {
         )}
 
         {section === 'health' && (
-          <HealthSection
+          <LazyHealthSection
             activeTab={route.section === 'health' ? route.tab : undefined}
             onChangeTab={(tab) => navigate({ section: 'health', tab })}
             state={healthState}
@@ -756,7 +758,7 @@ export default function App() {
         )}
 
         {section === 'setup' && (
-          <SetupAndRoadmapSection
+          <LazySetupAndRoadmapSection
             checkedIds={state.checkedIds}
             onToggleCheck={handleToggleCheck}
             onDownloadZip={handleDownloadZip}
@@ -766,12 +768,13 @@ export default function App() {
         )}
 
         {section === 'interview' && (
-          <InterviewSection
+          <LazyInterviewSection
             masteredIds={state.masteredIds}
             onToggleMastered={handleToggleMastered}
             noteDraft={generalDraft}
           />
         )}
+        </Suspense>
       </main>
 
 

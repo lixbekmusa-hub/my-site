@@ -29,6 +29,13 @@ import {
 import { humanizeForSpeech, smartChunkForSpeech } from './humanizeForSpeech';
 import { getDecodedReactionBuffer, loadReactionClip, type ReactionClipSlot } from './reactionClipsDb';
 
+export interface VoiceTimingProfiler {
+  cacheMs: number | null;
+  synthMs: number | null;
+  startMs: number | null;
+  engine: string;
+}
+
 export interface VoiceStatus {
   speaking: boolean;
   engine: 'none' | 'web_speech' | 'cloud' | 'clip' | 'chime';
@@ -39,6 +46,7 @@ export interface VoiceStatus {
   selectedVoiceName: string;
   autoplayUnlocked: boolean;
   traceLine: string;
+  timings: VoiceTimingProfiler;
 }
 
 export interface GeminiDiagnosticStatus {
@@ -197,6 +205,7 @@ let activeFetchAbort: AbortController | null = null;
 let activeRecognition: { abort?: () => void; stop?: () => void } | null = null;
 let activeMediaStream: MediaStream | null = null;
 let lastSttStoppedAt = 0;
+let activeSpeakStartedAt = 0;
 
 const memAudioCache = new Map<
   string,
@@ -639,6 +648,7 @@ let currentStatus: VoiceStatus = {
   selectedVoiceName: '—',
   autoplayUnlocked: false,
   traceLine: buildTraceLine('ожидание', '—'),
+  timings: { cacheMs: null, synthMs: null, startMs: null, engine: '—' },
 };
 
 function updateStatus(patch: Partial<VoiceStatus>, phaseLabel?: string): void {
@@ -1339,6 +1349,11 @@ function playFetchedChunk(
             lastError: null,
             lastErrorCode: null,
             selectedVoiceName: voiceLabel,
+            timings: {
+              ...currentStatus.timings,
+              startMs: Math.max(0, Date.now() - activeSpeakStartedAt),
+              engine: fetched.provider,
+            },
           },
           `${badge} · ${masterLabel}…`,
         );
@@ -1392,6 +1407,11 @@ function playFetchedChunk(
               lastError: null,
               lastErrorCode: null,
               selectedVoiceName: voiceLabel,
+              timings: {
+                ...currentStatus.timings,
+                startMs: Math.max(0, Date.now() - activeSpeakStartedAt),
+                engine: fetched.provider,
+              },
             },
             `${badge} · Direct WAV…`,
           );
@@ -1497,6 +1517,17 @@ async function speakViaCloudCascade(
       if (token !== currentSpeakToken) return { ok: true, blocked: false, error: null };
       if (!fetchedRes.ok) {
         return { ok: false, blocked: false, error: fetchedRes.error };
+      }
+      if (i === 0 && fetchedRes.ok) {
+        const data = fetchedRes.data;
+        updateStatus({
+          timings: {
+            cacheMs: data.fromCache ? Math.max(0, Date.now() - activeSpeakStartedAt) : 0,
+            synthMs: data.fromCache ? 0 : Math.round(data.ttfbMs ?? data.latencyMs),
+            startMs: null,
+            engine: currentStatus.timings.engine === 'подготовка' ? data.provider : currentStatus.timings.engine,
+          },
+        });
       }
 
       // While chunk i plays, prefetch chunks i+1 and i+2 in the background
@@ -1630,7 +1661,19 @@ function speakWithWebSpeech(
         clearWatchdog();
         autoplayUnlocked = true;
         updateStatus(
-          { speaking: true, engine: 'web_speech', phase: 'playing', lastError: null, lastErrorCode: null },
+          {
+            speaking: true,
+            engine: 'web_speech',
+            phase: 'playing',
+            lastError: null,
+            lastErrorCode: null,
+            timings: {
+              cacheMs: 0,
+              synthMs: null,
+              startMs: Math.max(0, Date.now() - activeSpeakStartedAt),
+              engine: 'web_speech',
+            },
+          },
           `Web Speech (${chunkIdx + 1}/${chunks.length})`,
         );
         if (chunkIdx === 0) opts.onStart?.();
@@ -1690,6 +1733,8 @@ export async function speakText(opts: SpeakOptions): Promise<void> {
   }
 
   stopSpeaking();
+  activeSpeakStartedAt = Date.now();
+  updateStatus({ timings: { cacheMs: null, synthMs: null, startMs: null, engine: 'подготовка' } });
   const token = currentSpeakToken;
   const replay = () => {
     unlockAudioAndSpeech();
