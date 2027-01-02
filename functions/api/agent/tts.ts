@@ -1751,11 +1751,14 @@ async function synthesizeGeminiTts(
  * - Probes all active SSE models in parallel (no hanging interactions endpoint!)
  * - Updates per-model circuit breakers and pins the fastest working model
  */
-export async function handleCloudTtsProbeRequest(env: CloudTtsEnv): Promise<Response> {
-  const apiKey = env.GEMINI_API_KEY?.trim();
+export async function handleCloudTtsProbeRequest(env: CloudTtsEnv, request?: Request): Promise<Response> {
+  const pool = resolveKeyPool(env, request);
+  const firstPoolGemini = selectCandidates(pool, { capabilities: ['tts'], preferredProvider: 'gemini' })
+    .find((s) => s.provider === 'gemini');
+  const apiKey = firstPoolGemini?.apiKey || env.GEMINI_API_KEY?.trim();
   const checkedAt = new Date().toISOString();
   if (!apiKey) {
-    const msg = 'Переменная GEMINI_API_KEY не задана на сервере.';
+    const msg = 'Переменная GEMINI_API_KEY (или GEMINI_API_KEYS) не задана на сервере.';
     setGeminiDiagnostic({ ok: false, status: 503, code: 'NO_GEMINI_API_KEY', message: msg, model: GEMINI_TTS_MODEL });
     return jsonResponse(
       {

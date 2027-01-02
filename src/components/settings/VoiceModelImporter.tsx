@@ -61,7 +61,7 @@ export function VoiceModelImporter() {
       refresh();
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setError('Импорт отменён. Уже распакованные файлы удалены при следующей очистке.');
+        setError('Импорт отменён. Частичные файлы импорта сразу удалены.');
       } else {
         setError(err instanceof Error ? err.message : 'Не удалось импортировать архив');
       }

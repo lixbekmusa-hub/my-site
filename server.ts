@@ -465,7 +465,7 @@ async function startServer() {
       await sendWebResponse(blocked, res);
       return;
     }
-    const out = await handleCloudTtsProbeRequest(getEnv());
+    const out = await handleCloudTtsProbeRequest(getEnv(), toWebRequest(req));
     await sendWebResponse(out, res);
   });
 

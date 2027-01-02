@@ -167,6 +167,7 @@ export async function importVoiceArchive(
       if (settled) return;
       settled = true;
       cleanup();
+      void cleanupArchiveFiles(archiveId);
       reject(new DOMException('Импорт голосовой модели отменён', 'AbortError'));
     };
     options.signal?.addEventListener('abort', onAbort, { once: true });
@@ -196,12 +197,14 @@ export async function importVoiceArchive(
       }
       settled = true;
       cleanup();
+      void cleanupArchiveFiles(archiveId);
       reject(new Error(msg.message || 'Ошибка распаковки архива'));
     };
     worker.onerror = (event) => {
       if (settled) return;
       settled = true;
       cleanup();
+      void cleanupArchiveFiles(archiveId);
       reject(new Error(event.message || 'Сбой Web Worker при распаковке ZIP'));
     };
 
@@ -270,15 +273,15 @@ export async function loadVoicePreviewUrl(record: VoiceArchiveRecord): Promise<s
   }
 }
 
-/** Removes the archive files (OPFS or IndexedDB) and its metadata record. */
-export async function deleteVoiceArchive(archiveId: string): Promise<void> {
+/** Deletes raw files for an archiveId from OPFS and IndexedDB without touching metadata. */
+async function cleanupArchiveFiles(archiveId: string): Promise<void> {
   if (isOpfsSupported()) {
     try {
       const root = await navigator.storage.getDirectory();
       const voiceRoot = await root.getDirectoryHandle(VOICE_DIR, { create: true });
       await voiceRoot.removeEntry(archiveId, { recursive: true });
     } catch {
-      // Directory may not exist (IDB fallback) — continue cleanup
+      // Directory may not exist (IDB fallback or aborted before creation) — continue cleanup
     }
   }
   try {
@@ -301,5 +304,10 @@ export async function deleteVoiceArchive(archiveId: string): Promise<void> {
   } catch {
     // Ignore IDB cleanup failures on browsers without IndexedDB
   }
+}
+
+/** Removes the archive files (OPFS or IndexedDB) and its metadata record. */
+export async function deleteVoiceArchive(archiveId: string): Promise<void> {
+  await cleanupArchiveFiles(archiveId);
   persistArchives(listVoiceArchives().filter((rec) => rec.id !== archiveId));
 }

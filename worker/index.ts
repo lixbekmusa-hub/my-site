@@ -156,7 +156,7 @@ export default {
       if (method !== 'POST') return jsonError('Method Not Allowed', 405, 'POST');
       const rl = checkRateLimit(request, 'tts-probe', 10, 60_000);
       if (!rl.ok) return rl.response;
-      return handleCloudTtsProbeRequest(env);
+      return handleCloudTtsProbeRequest(env, request);
     }
 
     if (pathname === '/api/agent/tts') {

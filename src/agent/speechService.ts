@@ -199,6 +199,7 @@ let currentAudioSource: AudioBufferSourceNode | null = null;
 let autoplayUnlocked = false;
 let currentSpeakToken = 0;
 let watchdogTimer: number | null = null;
+let chromeKeepaliveTimer: number | null = null;
 let voicesHookAttached = false;
 let activeFetchAbort: AbortController | null = null;
 
@@ -911,11 +912,43 @@ function chunkText(text: string): string[] {
   return smartChunkForSpeech(text, 70, 260);
 }
 
+function chunkTextForWebSpeech(text: string): string[] {
+  // Chrome speechSynthesis can stall on long utterances; keep each chunk <= 160 chars.
+  return smartChunkForSpeech(text, 70, 160);
+}
+
+function clearChromeKeepalive(): void {
+  if (chromeKeepaliveTimer !== null) {
+    window.clearInterval(chromeKeepaliveTimer);
+    chromeKeepaliveTimer = null;
+  }
+}
+
+function startChromeKeepalive(synth: SpeechSynthesis, token: number): void {
+  clearChromeKeepalive();
+  // Work around Chrome's ~15s speechSynthesis freeze by cycling pause()/resume() every 10s.
+  chromeKeepaliveTimer = window.setInterval(() => {
+    if (token !== currentSpeakToken) {
+      clearChromeKeepalive();
+      return;
+    }
+    try {
+      if (synth.speaking && !synth.paused) {
+        synth.pause();
+        synth.resume();
+      }
+    } catch {
+      clearChromeKeepalive();
+    }
+  }, 10_000);
+}
+
 function clearWatchdog(): void {
   if (watchdogTimer !== null) {
     window.clearTimeout(watchdogTimer);
     watchdogTimer = null;
   }
+  clearChromeKeepalive();
 }
 
 export function stopSpeaking(): void {
@@ -1574,7 +1607,7 @@ function speakWithWebSpeech(
   const gender: AgentVoiceGender = opts.gender ?? 'female';
   const voice = pickVoice(opts.voiceUri, gender);
   const voiceLabel = voice ? `${voice.name} (${voice.lang})` : 'системный голос по умолчанию';
-  const chunks = chunkText(cleanText);
+  const chunks = chunkTextForWebSpeech(cleanText);
   const pitch = Math.max(0.5, Math.min(2.0, opts.pitch ?? 1));
   const rate = Math.max(0.5, Math.min(2.0, opts.rate ?? 1));
   const volume = Math.max(0.05, Math.min(1, opts.volume ?? 1));
@@ -1658,7 +1691,11 @@ function speakWithWebSpeech(
       utt.onstart = () => {
         if (token !== currentSpeakToken) return;
         startedAny = true;
-        clearWatchdog();
+        if (watchdogTimer !== null) {
+          window.clearTimeout(watchdogTimer);
+          watchdogTimer = null;
+        }
+        startChromeKeepalive(synth, token);
         autoplayUnlocked = true;
         updateStatus(
           {
