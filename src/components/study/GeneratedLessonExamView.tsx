@@ -175,6 +175,55 @@ export function GeneratedLessonExamView({
         )}
       </ObsidianPanel>
 
+      {/* 1.5 Full Q&A Breakdown (for exam question banks — 100% of batch) */}
+      {lesson.qaBreakdown && lesson.qaBreakdown.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-display text-lg font-bold text-warm-900 dark:text-white">
+              Разбор всех вопросов ({lesson.qaBreakdown.length} шт.)
+            </h3>
+            <span className="font-mono text-xs text-cyan-700 dark:text-cyan-300">
+              100% батча без пропусков
+            </span>
+          </div>
+          <div className="space-y-3">
+            {lesson.qaBreakdown.map((item, idx) => (
+              <ObsidianPanel key={`${item.qNumber}-${idx}`} padding="md" className="space-y-2.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div className="font-display text-sm sm:text-base font-bold text-warm-900 dark:text-white">
+                    <span
+                      className="font-mono mr-2 text-xs px-1.5 py-0.5 rounded bg-warm-200/70 dark:bg-white/[0.08]"
+                      style={accentHex ? { color: accentHex } : undefined}
+                    >
+                      #{item.qNumber}
+                    </span>
+                    {item.questionRu}
+                  </div>
+                </div>
+                {item.originalQuestion && item.originalQuestion !== item.questionRu && (
+                  <p className="text-[11px] font-mono text-warm-500 dark:text-warm-400">
+                    Оригинал: {item.originalQuestion}
+                  </p>
+                )}
+                <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/[0.08] px-3 py-2 text-xs sm:text-sm text-emerald-900 dark:text-emerald-200">
+                  <strong className="font-semibold">Точный ответ:</strong> {item.correctAnswerRu}
+                </div>
+                {item.explanationRu && (
+                  <p className="text-xs sm:text-sm text-warm-700 dark:text-warm-300 leading-relaxed">
+                    <strong className="font-semibold text-warm-900 dark:text-white">Почему так:</strong> {item.explanationRu}
+                  </p>
+                )}
+                {item.examTrapRu && (
+                  <p className="text-xs text-amber-700 dark:text-amber-300">
+                    <strong className="font-semibold">Ловушка:</strong> {item.examTrapRu}
+                  </p>
+                )}
+              </ObsidianPanel>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* 2. Steps flow */}
       {lesson.steps.length > 0 && (
         <section className="space-y-3">
@@ -310,7 +359,7 @@ export function GeneratedLessonExamView({
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex gap-1.5">
+              <div className="flex flex-wrap gap-1.5">
                 {cards.map((c, idx) => {
                   const st = flashcardProgress[`${lesson.id}:${c.id}`];
                   return (

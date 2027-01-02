@@ -1,7 +1,8 @@
 /**
  * Cloudflare Worker / Pages Function: POST /api/study/generate-lesson
  * Generates 1 checkpointed exam-ready lesson matching NetGuard's CompactLesson shape
- * plus examTraps, flashcards, and quizList. Streams SSE with 4s `: keepalive`.
+ * plus examTraps, flashcards, quizList, and (in `qa_bank` mode) full `qaBreakdown`
+ * covering ALL 10–15 questions in the batch with ZERO 4/6 cap.
  */
 import {
   resolveKeyPool,
@@ -16,14 +17,18 @@ import type { AiRouteMeta } from '../_shared/aiTypes.ts';
 import {
   GENERATE_LESSON_SCHEMA,
   GENERATE_LESSON_SYSTEM_INSTRUCTION,
+  QA_LESSON_SCHEMA,
+  QA_LESSON_SYSTEM_INSTRUCTION,
   STUDY_AI_MODEL,
   formatQualityRetryFeedback,
   repairAndParseJson,
   resolveLessonThinkingLevel,
   validateLessonQuality,
+  type DetectedMaterialType,
   type StudyDepthMode,
   type StudySourceKind,
 } from './studySchemas.ts';
+import type { ExtractedQaItem } from './qaExtractor.ts';
 
 interface PagesContext {
   request: Request;
@@ -38,6 +43,8 @@ interface GenerateLessonBody {
   categoryName?: unknown;
   sourceKind?: unknown;
   depth?: unknown;
+  materialType?: unknown;
+  qaItems?: unknown;
   outline?: unknown;
   sourceContext?: unknown;
   totalLessons?: unknown;
@@ -54,6 +61,29 @@ function jsonResponse(payload: unknown, status = 200): Response {
 
 function formatSse(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function sanitizeBatchQaItems(raw: unknown): ExtractedQaItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ExtractedQaItem[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const it = raw[i];
+    if (!it || typeof it !== 'object') continue;
+    const obj = it as Record<string, unknown>;
+    const question = typeof obj.question === 'string' ? obj.question.trim().slice(0, 600) : '';
+    if (!question) continue;
+    out.push({
+      qIndex: typeof obj.qIndex === 'number' && Number.isFinite(obj.qIndex) ? Math.max(1, Math.round(obj.qIndex)) : i + 1,
+      sourceNumber: typeof obj.sourceNumber === 'string' && obj.sourceNumber.trim() ? obj.sourceNumber.trim().slice(0, 16) : undefined,
+      question,
+      options: Array.isArray(obj.options)
+        ? obj.options.map((o) => String(o ?? '').trim().slice(0, 260)).filter(Boolean).slice(0, 6)
+        : undefined,
+      answer: typeof obj.answer === 'string' ? obj.answer.trim().slice(0, 900) : '',
+      chunkIndex: typeof obj.chunkIndex === 'number' ? Math.max(1, Math.round(obj.chunkIndex)) : 1,
+    });
+  }
+  return out;
 }
 
 export async function onRequestPost(context: PagesContext): Promise<Response> {
@@ -85,8 +115,13 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       : 'text';
   const depth: StudyDepthMode =
     body.depth === 'express' || body.depth === 'deep' ? body.depth : 'auto';
+  const qaItems = sanitizeBatchQaItems(body.qaItems);
+  const materialType: DetectedMaterialType =
+    body.materialType === 'qa_bank' || qaItems.length >= 4 ? 'qa_bank' : 'lecture';
+  const isQaMode = materialType === 'qa_bank' && qaItems.length > 0;
+
   const rawContext = typeof body.sourceContext === 'string' ? body.sourceContext.trim() : '';
-  if (!rawContext) {
+  if (!rawContext && !isQaMode) {
     return jsonResponse({ error: 'Не передан контекст источника для генерации урока.' }, 400);
   }
   const sourceContext = rawContext.length > MAX_CONTEXT_CHARS
@@ -96,15 +131,29 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const totalLessons = typeof body.totalLessons === 'number' ? Math.max(1, Math.round(body.totalLessons)) : 1;
   const lessonIndex = typeof body.lessonIndex === 'number' ? Math.max(1, Math.round(body.lessonIndex)) : 1;
   const thinkingLevel = resolveLessonThinkingLevel(depth, sourceKind);
-  const maxOutputTokens = depth === 'express' ? 4096 : 8192;
+  const maxOutputTokens = isQaMode
+    ? (qaItems.length >= 10 ? 12_288 : 8_192)
+    : (depth === 'express' ? 4096 : 8192);
+
   const externalRetryFeedback = Array.isArray(body.retryFeedback)
     ? body.retryFeedback.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).join('\n')
     : typeof body.retryFeedback === 'string'
       ? body.retryFeedback.trim()
       : '';
 
-  const depthGuidance =
-    depth === 'express'
+  const formattedQaBatch = isQaMode
+    ? qaItems.map((q) => {
+        const num = q.sourceNumber || String(q.qIndex);
+        const parts = [`#${num} ВОПРОС: ${q.question}`];
+        if (q.options?.length) parts.push(`  ВАРИАНТЫ: ${q.options.join(' | ')}`);
+        parts.push(`  ПРАВИЛЬНЫЙ ОТВЕТ ИЗ ИСТОЧНИКА: ${q.answer || '(не указан явно — определи по контексту)'}`);
+        return parts.join('\n');
+      }).join('\n\n')
+    : '';
+
+  const depthGuidance = isQaMode
+    ? `СПЕЦ-РЕЖИМ БАНК ВОПРОСОВ (qa_bank): в этом уроке РОВНО ${qaItems.length} вопросов. ОБЯЗАТЕЛЬНО: qaBreakdown = ${qaItems.length} шт., flashcards = ${qaItems.length} шт., quizList = ${qaItems.length} шт. (4 варианта на каждый). НИ ОДИН вопрос не пропускать!`
+    : depth === 'express'
       ? 'Режим Экспресс-шпаргалка: плотно и БЕЗ ВОДЫ, но строго сохрани все квоты: 4 карточки зубрёжки, 4 вопроса квиза (с разбором неверных вариантов), 2 ловушки, 2–3 абзаца теории.'
       : depth === 'deep'
         ? 'Режим Полная зубрёжка к экзамену: МАКСИМУМ глубины, формул, исключений, числовых примеров и разбора подвохов; 5–6 карточек зубрёжки, 5–6 вопросов квиза, 3 ловушки, 4–5 подробных абзацев теории.'
@@ -112,15 +161,29 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
 
   const basePrompt = [
     `Курс: ${courseTitle}${categoryName ? ` (Раздел: ${categoryName})` : ''}.`,
-    `Урок ${lessonIndex} из ${totalLessons}. Тип источника: ${sourceKind}.`,
+    `Урок ${lessonIndex} из ${totalLessons}. Тип источника: ${sourceKind}. Режим: ${materialType}.`,
     depthGuidance,
-    `План этого урока (lessonOutline, обязательно раскрой ВСЕ пункты keyTopics и requiredFacts): ${JSON.stringify(body.outline)}`,
+    `План этого урока (lessonOutline): ${JSON.stringify(body.outline)}`,
     externalRetryFeedback ? `\n${externalRetryFeedback}\n` : '',
-    'Опирайся строго на релевантный материал источника ниже. Если он на иностранном языке — переведи и адаптируй ВСЕ объяснения на русский в формате «Русский перевод (Original Term)»:',
-    '--- КОНТЕКСТ ИСТОЧНИКА ---',
-    sourceContext,
-    '--- КОНЕЦ КОНТЕКСТА ---',
+    isQaMode
+      ? [
+          `--- ПОЛНЫЙ БАТЧ ВОПРОСОВ И ОТВЕТОВ (${qaItems.length} ШТ., ПЕРЕВЕСТИ И РАЗОБРАТЬ ВСЕ ДО ЕДИНОГО!) ---`,
+          formattedQaBatch,
+          '--- КОНЕЦ БАТЧА ---',
+        ].join('\n')
+      : [
+          'Опирайся строго на релевантный материал источника ниже. Если он на иностранном языке — переведи и адаптируй ВСЕ объяснения на русский в формате «Русский перевод (Original Term)»:',
+          '--- КОНТЕКСТ ИСТОЧНИКА ---',
+          sourceContext,
+          '--- КОНЕЦ КОНТЕКСТА ---',
+        ].join('\n'),
   ].filter(Boolean).join('\n');
+
+  const systemInstruction = isQaMode ? QA_LESSON_SYSTEM_INSTRUCTION : GENERATE_LESSON_SYSTEM_INSTRUCTION;
+  const jsonSchema = (isQaMode ? QA_LESSON_SCHEMA : GENERATE_LESSON_SCHEMA) as unknown as Record<string, unknown>;
+  const qualityOpts = isQaMode
+    ? { materialType: 'qa_bank' as const, expectedQaCount: qaItems.length }
+    : undefined;
 
   const encoder = new TextEncoder();
   let cancelled = false;
@@ -193,14 +256,17 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           context.env,
           pool,
           {
-            systemInstruction: GENERATE_LESSON_SYSTEM_INSTRUCTION,
+            systemInstruction: attempt === 1
+              ? systemInstruction
+              : `${systemInstruction}\n\nСТРОГО RFC 8259 JSON: все ключи и строки ТОЛЬКО в двойных кавычках ("), без <think> и комментариев.`,
             input: promptText,
-            jsonSchema: GENERATE_LESSON_SCHEMA as unknown as Record<string, unknown>,
+            jsonSchema,
             expectJson: true,
             thinkingLevel,
             maxOutputTokens,
             capabilities: ['text'],
-            ttfbTimeoutMs: 16_000,
+            strategyOverride: attempt > 1 ? 'round_robin' : undefined,
+            ttfbTimeoutMs: isQaMode ? 20_000 : 16_000,
           },
           (event) => {
             if (cancelled) return;
@@ -256,11 +322,12 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         if (cancelled) return;
 
         let parsed = repairAndParseJson(rawText);
-        let quality = parsed.ok ? validateLessonQuality(parsed.value, depth) : null;
+        let quality = parsed.ok ? validateLessonQuality(parsed.value, depth, qualityOpts) : null;
 
         const severeIssues = quality?.issues.filter((i) =>
           i.code === 'english_ratio'
           || i.code === 'slop_detected'
+          || i.code === 'missing_qa_breakdown'
           || i.code === 'missing_flashcards'
           || i.code === 'missing_quiz'
           || i.code === 'thin_theory'
@@ -269,7 +336,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
 
         if (!cancelled && (!parsed.ok || severeIssues.length > 0)) {
           const feedback = !parsed.ok
-            ? `Предыдущий JSON был повреждён (${parsed.error}). Верни строго валидный, полный JSON урока без обрывов!`
+            ? `Предыдущий JSON был повреждён (${parsed.error}). Верни строго валидный, полный RFC 8259 JSON урока без обрывов!`
             : formatQualityRetryFeedback(severeIssues);
           safeEnqueue(formatSse('status', {
             stage: 'retrying',
@@ -280,8 +347,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             elapsedMs: Date.now() - startedAt,
             reason: !parsed.ok ? 'JSON_REPAIR_RETRY' : severeIssues.map((s) => s.code).join(','),
             message: !parsed.ok
-              ? `Повтор урока ${lessonIndex}: восстановление JSON…`
-              : `Анти-лень повтор урока ${lessonIndex}: исправляем ${severeIssues.map((s) => s.code).join(', ')}…`,
+              ? `↻ Повтор урока ${lessonIndex}: восстановление RFC8259 JSON…`
+              : `↻ Анти-лень повтор урока ${lessonIndex}: исправляем ${severeIssues.map((s) => s.code).join(', ')}…`,
             provider: activeProvider,
             model: activeModel,
           }));
@@ -291,7 +358,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           if (cancelled) return;
           const retryParsed = repairAndParseJson(rawText);
           if (retryParsed.ok) {
-            const retryQuality = validateLessonQuality(retryParsed.value, depth);
+            const retryQuality = validateLessonQuality(retryParsed.value, depth, qualityOpts);
             if (!parsed.ok || !quality || retryQuality.issues.length <= quality.issues.length) {
               parsed = retryParsed;
               quality = retryQuality;
@@ -314,6 +381,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         safeEnqueue(formatSse('complete', {
           data: parsed.value,
           repaired: parsed.repaired,
+          materialType,
           qualityOk: quality?.ok ?? false,
           qualityIssues: quality?.issues ?? [],
           latinRatio: quality?.latinRatio ?? 0,

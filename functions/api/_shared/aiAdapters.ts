@@ -200,10 +200,11 @@ function extractOpenAiContentText(content: unknown): string {
 
 function buildJsonSchemaHint(req: UnifiedAiRequest): string {
   if (!req.expectJson && !req.jsonSchema) return req.systemInstruction;
+  const strictRule = 'СТРОГОЕ ПРАВИЛО ФОРМАТА: отвечай ИСКЛЮЧИТЕЛЬНО валидным RFC 8259 JSON-объектом. ВСЕ имена свойств (ключи) и ВСЕ строки заключай ТОЛЬКО в двойные кавычки ("). ЗАПРЕЩЕНЫ одинарные кавычки, некавычные ключи, комментарии //, теги <think>...</think>, markdown-обёртки ```json и любой текст до/после JSON.';
   if (!req.jsonSchema) {
-    return `${req.systemInstruction}\n\nВерни строго валидный JSON-объект без markdown-ограждений и без поясняющего текста.`;
+    return `${req.systemInstruction}\n\n${strictRule}`;
   }
-  return `${req.systemInstruction}\n\nОТВЕЧАЙ СТРОГО ВАЛИДНЫМ JSON (без \`\`\`json), соответствующим схеме:\n${JSON.stringify(req.jsonSchema)}`;
+  return `${req.systemInstruction}\n\n${strictRule}\nСхема ответа:\n${JSON.stringify(req.jsonSchema)}`;
 }
 
 async function runGeminiSingle(
@@ -328,7 +329,8 @@ async function runOpenAiCompatibleSingle(
     stream,
   };
   if (req.maxOutputTokens) payload.max_tokens = req.maxOutputTokens;
-  if ((req.expectJson || req.jsonSchema) && effectiveProvider !== 'nvidia' && effectiveProvider !== 'openrouter') {
+  const wantsJsonFormat = Boolean(req.expectJson || req.jsonSchema) && effectiveProvider !== 'nvidia';
+  if (wantsJsonFormat) {
     payload.response_format = { type: 'json_object' };
   }
 
@@ -351,6 +353,19 @@ async function runOpenAiCompatibleSingle(
       body: JSON.stringify(payload),
       signal: timeout.signal,
     });
+    // Some OpenRouter / proxy models reject response_format: { type: 'json_object' } with HTTP 400 — retry once cleanly without it
+    if (res.status === 400 && wantsJsonFormat) {
+      const probeErr = await res.clone().text().catch(() => '');
+      if (/response_format|json_object|not supported/i.test(probeErr)) {
+        delete payload.response_format;
+        res = await getFetch()(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          signal: timeout.signal,
+        });
+      }
+    }
   } finally {
     timeout.cleanup();
   }

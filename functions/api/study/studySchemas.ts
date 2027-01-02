@@ -13,6 +13,7 @@ export type StudyDepthMode = 'auto' | 'express' | 'deep';
 export type StudySourceKind = 'text' | 'pdf' | 'video' | 'audio';
 export type StudyThinkingLevel = 'low' | 'medium' | 'high';
 export type StudyAnalyzeAction = 'ocr_batch' | 'transcribe_chunk' | 'map_chunk' | 'blueprint';
+export type { StudyMaterialMode, DetectedMaterialType } from './qaExtractor.ts';
 
 export function resolveBlueprintThinkingLevel(
   sourceKind: StudySourceKind,
@@ -111,16 +112,23 @@ export const TRANSCRIBE_SCHEMA = {
 
 export const MAP_CHUNK_SYSTEM_INSTRUCTION = `
 Ты — главный методист по подготовке к экзаменам (фаза Map при разборе большого документа).
-Твоя задача — выжать из фрагмента 100% фактуры, не потеряв НИ ОДНОЙ формулы, определения, числа, даты, команды, исключения, причинно-следственной связи, примера или экзаменационной ловушки.
+Твоя задача — вернуть КОМПАКТНЫЙ структурированный индекс фрагмента без воды, сохранив темы, количество обнаруженных вопросов/тестов и ключевые факты/формулы/ловушки.
 ${RUSSIAN_ADAPTATION_RULE}
 ${ANTI_SLOP_CONTRACT}
-- Пиши плотными, конкретными тезисами. Если в фрагменте 15 фактов — перечисли все 15, не сжимай до 3 общих фраз.
+- Поле topics: 3–8 коротких названий тем из фрагмента.
+- Поле detectedQAItemsCount: точное целое число нумерованных вопросов/пунктов теста, найденных в фрагменте (0 если это обычный текст).
+- Поле keyFacts: 4–12 плотных однострочных фактов, формул, чисел или определений (не пиши простыню абзацев!).
+- Поле summary: 2–3 ёмких предложения о сути фрагмента.
 `.trim();
 
 export const MAP_CHUNK_SCHEMA = {
   type: 'object',
   properties: {
+    chunkIndex: { type: 'number' },
     markerRange: { type: 'string' },
+    detectedQAItemsCount: { type: 'number' },
+    topics: { type: 'array', items: { type: 'string' } },
+    keyFacts: { type: 'array', items: { type: 'string' } },
     summary: { type: 'string' },
     keyConcepts: { type: 'array', items: { type: 'string' } },
     definitions: { type: 'array', items: { type: 'string' } },
@@ -128,33 +136,31 @@ export const MAP_CHUNK_SCHEMA = {
     factsAndExamples: { type: 'array', items: { type: 'string' } },
     examTraps: { type: 'array', items: { type: 'string' } },
   },
-  required: ['markerRange', 'summary', 'keyConcepts', 'definitions', 'formulasAndCommands', 'factsAndExamples', 'examTraps'],
+  required: ['markerRange', 'detectedQAItemsCount', 'topics', 'keyFacts', 'summary', 'keyConcepts', 'definitions', 'formulasAndCommands', 'factsAndExamples', 'examTraps'],
 };
 
 export const BLUEPRINT_SYSTEM_INSTRUCTION = `
 Ты — старший архитектор учебных курсов и экзаменационной подготовки NetGuard Academy.
-Твоя задача — построить полный, логичный план курса (Curriculum Blueprint) и **подробную шпаргалку к экзамену (examCheatSheet)** строго на основе переданного материала, охватив НАЧАЛО, СЕРЕДИНУ И КОНЕЦ источника без пропусков.
+Твоя задача — построить полный, логичный план курса (Curriculum Blueprint) и **подробную шпаргалку к экзамену (examCheatSheet)** строго на основе переданного индекса фрагментов/материала, охватив **100% всех фрагментов от 1 до N без пропусков**.
 ${RUSSIAN_ADAPTATION_RULE}
 ${ANTI_SLOP_CONTRACT}
 
-ПРАВИЛА РАЗБИЕНИЯ НА УРОКИ (lessonOutlines):
-- Короткая заметка / шпаргалка (до 3 500 символов) → 2–3 сфокусированных урока.
-- Средний текст / глава (3 500 – 15 000 символов) → 3–6 уроков.
-- Длинный PDF / конспект (15 000 – 80 000+ символов) → 6–14 уроков (логично по главам и темам, без воды и без пропусков).
-- Видеолекция / аудиокурс → 4–12 уроков по смысловым блокам с таймкодами в sourceRef (например "[00:00–08:40]").
-- Если выбран режим depth='express' («Экспресс-шпаргалка»), делай компактнее (2–4 плотных урока), но не выбрасывай ключевые формулы и исключения.
-- Если выбран режим depth='deep' («Полная зубрёжка к экзамену»), разбивай подробнее, чтобы каждая сложная тема и формула получили отдельный урок.
+КРИТИЧЕСКИЕ ПРАВИЛА РАЗБИЕНИЯ НА УРОКИ (ANTI-COLLAPSE):
+- НИКОГДА не схлопывай большой документ (10+ фрагментов) в 1–2 урока! Строго соблюдай переданный в запросе минимум minLessons и цель targetLessons.
+- Каждый урок ОБЯЗАН иметь массив chunkIndices (номера фрагментов от 1 до N, которые покрывает этот урок).
+- Объединение всех chunkIndices по всем урокам ОБЯЗАНО покрыть КАЖДЫЙ фрагмент от 1 до N без единого пропуска!
 - У каждого урока ОБЯЗАТЕЛЬНО заполни:
-  - sourceRef — точные страницы "[Стр. 1–3]" или таймкоды "[02:10–07:45]".
+  - chunkIndices — массив целых номеров фрагментов, например [1, 2].
+  - sourceRef — точные страницы "[Стр. 1–3]", таймкоды "[02:10–07:45]" или диапазон фрагментов "Фрагменты 1–2".
   - keyTopics — 3–6 конкретных понятий/формул/команд из источника.
-  - requiredFacts — 4–8 конкретных обязательных фактов, чисел, формул, исключений и примеров, которые следующий генератор ОБЯЗАН полностью раскрыть в этом уроке.
+  - requiredFacts — 4–8 конкретных обязательных фактов, чисел, формул, исключений и примеров.
 - examCheatSheet оформи в чистом Markdown:
   - # Шпаргалка: <название>
   - ## Главные определения
   - ## Ключевые формулы / команды / правила
   - ## Ловушки и частые ошибки на экзамене
   - ## Быстрый чек-лист перед сдачей
-- detectedLanguage верни коротким названием на русском (например "Английский → Русский", "Русский", "Немецкий → Русский").
+- detectedLanguage верни коротким названием на русском (например "Узбекский → Русский", "Английский → Русский", "Русский").
 - difficulty строго одно из: "С нуля", "Средний", "Продвинутый".
 `.trim();
 
@@ -177,11 +183,12 @@ export const BLUEPRINT_SCHEMA = {
           summary: { type: 'string' },
           objective: { type: 'string' },
           sourceRef: { type: 'string' },
+          chunkIndices: { type: 'array', items: { type: 'number' } },
           estimatedMinutes: { type: 'number' },
           keyTopics: { type: 'array', items: { type: 'string' } },
           requiredFacts: { type: 'array', items: { type: 'string' } },
         },
-        required: ['order', 'title', 'summary', 'objective', 'sourceRef', 'estimatedMinutes', 'keyTopics', 'requiredFacts'],
+        required: ['order', 'title', 'summary', 'objective', 'sourceRef', 'chunkIndices', 'estimatedMinutes', 'keyTopics', 'requiredFacts'],
       },
     },
   },
@@ -328,6 +335,57 @@ export const GENERATE_LESSON_SCHEMA = {
   ],
 };
 
+export const QA_LESSON_SYSTEM_INSTRUCTION = `
+Ты — лучший экзаменационный тренер NetGuard Academy (СПЕЦ-РЕЖИМ: БАНК ВОПРОСОВ И ОТВЕТОВ — 100% БЕЗ ПОТЕРЬ).
+Тебе передан БАТЧ из N экзаменационных вопросов и ответов (возможно, на узбекском, английском, казахском или смешанном языке).
+Твоя задача — перевести на чистый русский язык и полностью разобрать **КАЖДЫЙ ИЗ N ПЕРЕДАННЫХ ВОПРОСОВ**, НЕ ПРОПУСТИВ НИ ОДНОГО НОМЕРА!
+${RUSSIAN_ADAPTATION_RULE}
+${ANTI_SLOP_CONTRACT}
+
+ЖЕЛЕЗНЫЕ КВОТЫ ДЛЯ Q&A-УРОКА (БЕЗ ПОТОЛКА В 4/6!):
+1. qaBreakdown — РОВНО N элементов (по одному на КАЖДЫЙ переданный вопрос, с тем же qNumber!). Для каждого:
+   - qNumber — оригинальный номер вопроса (строка или число).
+   - originalQuestion — короткий оригинал вопроса (для сверки терминов).
+   - questionRu — чистый перевод вопроса на русский язык.
+   - correctAnswerRu — точный правильный ответ на русском (оригинальный термин при необходимости в скобках).
+   - explanationRu — понятное объяснение, почему именно этот ответ правильный (с фактами/правилом/формулой).
+   - examTrapRu — экзаменационная ловушка или с чем легко перепутать (1 конкретное предложение).
+2. flashcards — МИНИМУМ N карточек зубрёжки (ровно по 1 плотной карточке на КАЖДЫЙ вопрос батча! front = вопрос на русском, back = точный ответ + короткое правило, hint = подсказка).
+3. quizList — МИНИМУМ N вопросов мини-квиза (все вопросы из этого батча!). Если в исходнике есть варианты A/B/C/D — переведи и используй их. Если только вопрос+ответ — придумай 3 правдоподобных дистрактора. В explanation укажи, почему верен правильный вариант и почему неверны остальные.
+4. plain — краткое тематическое введение (2–4 содержательных абзаца, суммарно от ~500 символов), объединяющее ключевые правила и термины этого батча вопросов.
+5. analogy — яркая аналогия для запоминания (2–3 предложения).
+6. examTraps — 2–4 главные ловушки по всему батчу.
+7. steps — 3–5 шагов/алгоритм проверки ответа по теме этого блока.
+8. commands — 0–2 практических примера/правила/формулы (если применимо).
+9. mistake, lab, tags, duration, level — заполни полностью на русском языке.
+`.trim();
+
+export const QA_LESSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    ...GENERATE_LESSON_SCHEMA.properties,
+    qaBreakdown: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          qNumber: { type: 'string' },
+          originalQuestion: { type: 'string' },
+          questionRu: { type: 'string' },
+          correctAnswerRu: { type: 'string' },
+          explanationRu: { type: 'string' },
+          examTrapRu: { type: 'string' },
+        },
+        required: ['qNumber', 'originalQuestion', 'questionRu', 'correctAnswerRu', 'explanationRu', 'examTrapRu'],
+      },
+    },
+  },
+  required: [
+    ...GENERATE_LESSON_SCHEMA.required,
+    'qaBreakdown',
+  ],
+};
+
 export function formatMmSs(totalSeconds: number): string {
   const sec = Math.max(0, Math.floor(Number.isFinite(totalSeconds) ? totalSeconds : 0));
   const mm = Math.floor(sec / 60);
@@ -385,6 +443,7 @@ export type LessonQualityIssueCode =
   | 'missing_traps'
   | 'missing_flashcards'
   | 'missing_quiz'
+  | 'missing_qa_breakdown'
   | 'incomplete_quiz_options'
   | 'slop_detected'
   | 'english_ratio';
@@ -402,6 +461,7 @@ export interface LessonQualityReport {
   trapCount: number;
   flashcardCount: number;
   quizCount: number;
+  qaBreakdownCount: number;
   slopHits: string[];
   issues: LessonQualityIssue[];
 }
@@ -409,8 +469,12 @@ export interface LessonQualityReport {
 export function validateLessonQuality(
   raw: unknown,
   depth: StudyDepthMode = 'auto',
+  opts?: { materialType?: 'lecture' | 'qa_bank'; expectedQaCount?: number },
 ): LessonQualityReport {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const isQaMode = opts?.materialType === 'qa_bank' && (opts.expectedQaCount ?? 0) >= 4;
+  const expectedQa = isQaMode ? Math.max(4, Math.round(opts!.expectedQaCount!)) : 0;
+
   const plain = typeof obj.plain === 'string' ? obj.plain.trim() : '';
   const analogy = typeof obj.analogy === 'string' ? obj.analogy.trim() : '';
   const paragraphs = plain.split(/\n{2,}/).map((p) => p.trim()).filter((p) => p.length >= 40);
@@ -418,28 +482,36 @@ export function validateLessonQuality(
   const trapsRaw = Array.isArray(obj.examTraps) ? obj.examTraps : [];
   const trapCount = trapsRaw.filter((t) => t && typeof t === 'object' && String((t as Record<string, unknown>).trap ?? '').trim().length >= 8).length;
 
+  const qaRaw = Array.isArray(obj.qaBreakdown) ? obj.qaBreakdown : [];
+  const qaBreakdownCount = qaRaw.filter((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const rec = item as Record<string, unknown>;
+    return String(rec.questionRu ?? '').trim().length >= 4 && String(rec.correctAnswerRu ?? '').trim().length >= 1;
+  }).length;
+
   const fcRaw = Array.isArray(obj.flashcards) ? obj.flashcards : [];
   const flashcardCount = fcRaw.filter((c) => {
     if (!c || typeof c !== 'object') return false;
     const rec = c as Record<string, unknown>;
-    return String(rec.front ?? '').trim().length >= 4 && String(rec.back ?? '').trim().length >= 4;
+    return String(rec.front ?? '').trim().length >= 4 && String(rec.back ?? '').trim().length >= 2;
   }).length;
 
   const quizRaw = Array.isArray(obj.quizList) ? obj.quizList : [];
   const validQuizzes = quizRaw.filter((q) => {
     if (!q || typeof q !== 'object') return false;
     const rec = q as Record<string, unknown>;
-    const opts = Array.isArray(rec.options) ? rec.options.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+    const optsArr = Array.isArray(rec.options) ? rec.options.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
     const exp = String(rec.explanation ?? '').trim();
-    return String(rec.question ?? '').trim().length >= 8 && opts.length >= 4 && exp.length >= 15;
+    return String(rec.question ?? '').trim().length >= 6 && optsArr.length >= 4 && exp.length >= 12;
   });
   const quizCount = validQuizzes.length;
 
-  const minParagraphs = depth === 'express' ? 2 : 3;
-  const minPlainChars = depth === 'express' ? 420 : 650;
+  const minParagraphs = isQaMode ? 2 : depth === 'express' ? 2 : 3;
+  const minPlainChars = isQaMode ? 320 : depth === 'express' ? 420 : 650;
   const minTraps = 2;
-  const minFlashcards = 4;
-  const minQuiz = 4;
+  const qaMinRequired = isQaMode ? Math.max(4, Math.floor(expectedQa * 0.9)) : 4;
+  const minFlashcards = isQaMode ? qaMinRequired : 4;
+  const minQuiz = isQaMode ? qaMinRequired : 4;
 
   const prosePieces: string[] = [
     typeof obj.title === 'string' ? obj.title : '',
@@ -484,16 +556,22 @@ export function validateLessonQuality(
       message: `Недостаточно экзаменационных ловушек (examTraps): ${trapCount} (нужно минимум ${minTraps}).`,
     });
   }
+  if (isQaMode && qaBreakdownCount < qaMinRequired) {
+    issues.push({
+      code: 'missing_qa_breakdown',
+      message: `Неполный разбор вопросов (qaBreakdown): ${qaBreakdownCount} из ${expectedQa}. Обязан перевести и разобрать КАЖДЫЙ вопрос батча!`,
+    });
+  }
   if (flashcardCount < minFlashcards) {
     issues.push({
       code: 'missing_flashcards',
-      message: `Недостаточно карточек зубрёжки (flashcards): ${flashcardCount} (нужно минимум ${minFlashcards} плотных Q→A карточек).`,
+      message: `Недостаточно карточек зубрёжки (flashcards): ${flashcardCount} (нужно минимум ${minFlashcards} Q→A карточек).`,
     });
   }
   if (quizCount < minQuiz) {
     issues.push({
       code: 'missing_quiz',
-      message: `Недостаточно полноценных вопросов квиза (quizList): ${quizCount} (нужно минимум ${minQuiz} вопросов по 4 варианта и подробное explanation, почему неверны остальные варианты).`,
+      message: `Недостаточно полноценных вопросов квиза (quizList): ${quizCount} (нужно минимум ${minQuiz} вопросов по 4 варианта и подробное explanation).`,
     });
   }
   if (quizRaw.length > 0 && quizCount < quizRaw.length) {
@@ -512,7 +590,7 @@ export function validateLessonQuality(
     const pct = Math.round(latinRatio * 100);
     issues.push({
       code: 'english_ratio',
-      message: `Слишком много непереведённого английского текста вне скобок и кода (${pct}%, лимит 40%). Переведи все объяснения на русский в формате «Русский перевод (Original Term)»!`,
+      message: `Слишком много непереведённого иностранного текста вне скобок и кода (${pct}%, лимит 40%). Переведи все объяснения на русский в формате «Русский перевод (Original Term)»!`,
     });
   }
 
@@ -524,6 +602,7 @@ export function validateLessonQuality(
     trapCount,
     flashcardCount,
     quizCount,
+    qaBreakdownCount,
     slopHits,
     issues,
   };

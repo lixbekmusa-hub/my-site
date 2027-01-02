@@ -5,6 +5,11 @@
  */
 import type { CompactLesson } from '../data/compactLessonTypes';
 import type { StudyDepthMode, StudySourceKind } from '../../functions/api/study/studySchemas';
+import type {
+  DetectedMaterialType,
+  ExtractedQaItem,
+  StudyMaterialMode,
+} from '../../functions/api/study/qaExtractor';
 
 export type StudyAccentColorId = 'cyan' | 'purple' | 'indigo' | 'rose' | 'lime';
 
@@ -64,6 +69,21 @@ export interface LessonOutlineItem {
   estimatedMinutes: number;
   keyTopics: string[];
   requiredFacts?: string[];
+  chunkIndices?: number[];
+  qaIndices?: number[];
+  qaRangeLabel?: string;
+}
+
+export interface StudyBlueprintCoverage {
+  materialType: DetectedMaterialType;
+  chunksCount: number;
+  coveredChunksCount: number;
+  detectedQACount: number;
+  lessonCount: number;
+  minLessons: number;
+  targetLessons: number;
+  repairedDeterministically?: boolean;
+  languageHint?: string;
 }
 
 export interface StudyBlueprint {
@@ -74,12 +94,23 @@ export interface StudyBlueprint {
   overview: string;
   examCheatSheet: string;
   lessonOutlines: LessonOutlineItem[];
+  materialType?: DetectedMaterialType;
+  coverage?: StudyBlueprintCoverage;
 }
 
 export interface StudyExamTrap {
   trap: string;
   whyWrong: string;
   rightAnswer: string;
+}
+
+export interface StudyQaBreakdownItem {
+  qNumber: string;
+  originalQuestion: string;
+  questionRu: string;
+  correctAnswerRu: string;
+  explanationRu: string;
+  examTrapRu: string;
 }
 
 export interface StudyFlashcard {
@@ -102,6 +133,8 @@ export interface GeneratedStudyLesson extends Omit<CompactLesson, 'section'> {
   sourceRef: string;
   sourceKind: StudySourceKind;
   outlineOrder: number;
+  materialType?: DetectedMaterialType;
+  qaBreakdown?: StudyQaBreakdownItem[];
   examTraps: StudyExamTrap[];
   flashcards: StudyFlashcard[];
   quizList: StudyQuizItem[];
@@ -113,6 +146,8 @@ export interface StudySourceRecord {
   categoryId: string;
   title: string;
   sourceKind: StudySourceKind;
+  materialMode?: StudyMaterialMode;
+  materialType?: DetectedMaterialType;
   fileName: string;
   sizeBytes: number;
   detectedLanguage: string;
@@ -120,6 +155,10 @@ export interface StudySourceRecord {
   depthMode: StudyDepthMode;
   totalPages?: number;
   durationSeconds?: number;
+  chunksCount?: number;
+  coveredChunksCount?: number;
+  detectedQACount?: number;
+  qaItems?: ExtractedQaItem[];
   blueprint: StudyBlueprint;
   cheatSheet: string;
   extractedText: string;

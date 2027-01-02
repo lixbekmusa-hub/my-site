@@ -9,6 +9,15 @@ import {
   type StudyDepthMode,
   type StudySourceKind,
 } from '../../functions/api/study/studySchemas';
+import {
+  detectMaterialMode,
+  detectSourceLanguageHint,
+  extractQaItemsDeterministic,
+  type ChunkIndexItem,
+  type DetectedMaterialType,
+  type ExtractedQaItem,
+  type StudyMaterialMode,
+} from '../../functions/api/study/qaExtractor';
 import { buildAiRouterHeaders } from './aiRouterClient';
 import {
   extractAudioChunksClient,
@@ -26,11 +35,25 @@ import {
   type GeneratedStudyLesson,
   type LessonOutlineItem,
   type StudyBlueprint,
+  type StudyBlueprintCoverage,
   type StudyExamTrap,
   type StudyFlashcard,
+  type StudyQaBreakdownItem,
   type StudyQuizItem,
   type StudySourceRecord,
 } from './studySourcesDb';
+
+export type PlannedLessonStatus = 'pending' | 'generating' | 'done' | 'error';
+
+export interface PlannedLessonProgressItem {
+  order: number;
+  title: string;
+  sourceRef: string;
+  qaCount?: number;
+  status: PlannedLessonStatus;
+  cardsCount?: number;
+  quizCount?: number;
+}
 
 export interface StudyProgressUpdate {
   phase: 'extract' | 'ocr' | 'transcribe' | 'map' | 'blueprint' | 'lessons' | 'done' | 'error';
@@ -38,6 +61,8 @@ export interface StudyProgressUpdate {
   detail?: string;
   percent: number; // 0..100
   logs?: string[];
+  plannedLessons?: PlannedLessonProgressItem[];
+  coverageLabel?: string;
 }
 
 const IDLE_TIMEOUT_MS = 45_000;
@@ -196,7 +221,7 @@ function normalizeDifficulty(raw: unknown): 'С нуля' | 'Средний' | '
   return 'Средний';
 }
 
-function normalizeBlueprint(raw: Partial<StudyBlueprint>, fallbackTitle: string): StudyBlueprint {
+function normalizeBlueprint(raw: Partial<StudyBlueprint> & { materialType?: DetectedMaterialType; coverage?: StudyBlueprintCoverage }, fallbackTitle: string): StudyBlueprint {
   const outlinesRaw = Array.isArray(raw.lessonOutlines) ? raw.lessonOutlines : [];
   const lessonOutlines: LessonOutlineItem[] = outlinesRaw.map((o, idx) => ({
     order: typeof o?.order === 'number' && Number.isFinite(o.order) ? o.order : idx + 1,
@@ -207,6 +232,9 @@ function normalizeBlueprint(raw: Partial<StudyBlueprint>, fallbackTitle: string)
     estimatedMinutes: typeof o?.estimatedMinutes === 'number' ? Math.max(5, Math.round(o.estimatedMinutes)) : 12,
     keyTopics: Array.isArray(o?.keyTopics) ? o.keyTopics.filter((t): t is string => typeof t === 'string' && t.trim().length > 0) : [],
     requiredFacts: Array.isArray(o?.requiredFacts) ? o.requiredFacts.filter((f): f is string => typeof f === 'string' && f.trim().length > 0) : [],
+    chunkIndices: Array.isArray(o?.chunkIndices) ? o.chunkIndices.filter((n): n is number => typeof n === 'number' && Number.isFinite(n)) : undefined,
+    qaIndices: Array.isArray(o?.qaIndices) ? o.qaIndices.filter((n): n is number => typeof n === 'number' && Number.isFinite(n)) : undefined,
+    qaRangeLabel: typeof o?.qaRangeLabel === 'string' ? o.qaRangeLabel.trim() : undefined,
   }));
   return {
     courseTitle: typeof raw.courseTitle === 'string' && raw.courseTitle.trim() ? raw.courseTitle.trim() : fallbackTitle,
@@ -226,7 +254,10 @@ function normalizeBlueprint(raw: Partial<StudyBlueprint>, fallbackTitle: string)
       estimatedMinutes: 12,
       keyTopics: [fallbackTitle],
       requiredFacts: [],
+      chunkIndices: [1],
     }],
+    materialType: raw.materialType,
+    coverage: raw.coverage,
   };
 }
 
@@ -306,6 +337,19 @@ function normalizeLesson(
   const mistakeObj = raw.mistake && typeof raw.mistake === 'object' ? (raw.mistake as Record<string, unknown>) : {};
   const labObj = raw.lab && typeof raw.lab === 'object' ? (raw.lab as Record<string, unknown>) : {};
 
+  const rawQaBreakdown = Array.isArray(raw.qaBreakdown) ? raw.qaBreakdown : [];
+  const qaBreakdown: StudyQaBreakdownItem[] = rawQaBreakdown
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => ({
+      qNumber: String(item.qNumber ?? idx + 1).trim(),
+      originalQuestion: String(item.originalQuestion ?? '').trim(),
+      questionRu: String(item.questionRu ?? '').trim(),
+      correctAnswerRu: String(item.correctAnswerRu ?? '').trim(),
+      explanationRu: String(item.explanationRu ?? '').trim(),
+      examTrapRu: String(item.examTrapRu ?? '').trim(),
+    }))
+    .filter((item) => item.questionRu && item.correctAnswerRu);
+
   return {
     id: safeId,
     section: source.categoryId,
@@ -314,6 +358,8 @@ function normalizeLesson(
     sourceRef: typeof raw.sourceRef === 'string' && raw.sourceRef.trim() ? raw.sourceRef.trim() : outline.sourceRef,
     outlineOrder: outline.order,
     order: outline.order,
+    materialType: source.materialType,
+    qaBreakdown: qaBreakdown.length > 0 ? qaBreakdown : undefined,
     title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : outline.title,
     level: normalizeDifficulty(raw.level ?? source.difficulty),
     duration: typeof raw.duration === 'string' && raw.duration.trim() ? raw.duration.trim() : `${outline.estimatedMinutes} мин`,
@@ -368,6 +414,7 @@ export interface RunIngestOptions {
   categoryName: string;
   sourceKind: StudySourceKind;
   depthMode: StudyDepthMode;
+  materialMode?: StudyMaterialMode;
   onProgress: (update: StudyProgressUpdate) => void;
   onSourceCreated?: (source: StudySourceRecord) => void;
   onLessonSaved?: (lesson: GeneratedStudyLesson, updatedSource: StudySourceRecord) => void;
@@ -528,13 +575,33 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
     throw new Error('Не удалось извлечь учебный текст из файла. Попробуйте другой файл или вставьте текст вручную.');
   }
 
-  // Full Map-Reduce for large docs (> 12 000 chars) without silently dropping middle/end!
+  // Deterministic Q&A bank + language detection right after extraction
+  const userMaterialMode: StudyMaterialMode = opts.materialMode ?? 'auto';
+  const extractedQaItems: ExtractedQaItem[] = extractQaItemsDeterministic(extractedText, 10_000);
+  const detection = detectMaterialMode(extractedText, userMaterialMode, extractedQaItems.length);
+  const detectedMaterialType: DetectedMaterialType = detection.mode;
+  const languageHint = detectSourceLanguageHint(extractedText);
+
+  pushLog(
+    detectedMaterialType === 'qa_bank'
+      ? `Режим: Банк вопросов и ответов (100% без потерь) · Распознано вопросов: ${extractedQaItems.length} · Язык: ${languageHint}`
+      : `Режим: Учебник / Лекция · Объём: ${extractedText.length.toLocaleString('ru-RU')} симв. · Язык: ${languageHint}`,
+    'extract',
+    63,
+  );
+
+  // Full Map-Reduce for large docs (> 12 000 chars) returning COMPACT structured chunk index!
+  const MAP_REDUCE_THRESHOLD = 12_000;
+  const MAX_MAP_CHUNKS = 36;
+  const allChunks = splitIntoOverlappingChunks(extractedText, 10_000, 1_000);
+  const chunks = allChunks.slice(0, MAX_MAP_CHUNKS);
+  const chunksCount = Math.max(1, chunks.length);
+
   let blueprintInputText = extractedText;
   let mapSummary: string | undefined;
-  const MAP_REDUCE_THRESHOLD = 12_000;
-  const MAX_MAP_CHUNKS = 30;
+  let chunkIndexItems: ChunkIndexItem[] = [];
 
-  const MAP_CHECKPOINT_KEY = 'netguard_study_map_checkpoint_v1';
+  const MAP_CHECKPOINT_KEY = 'netguard_study_map_checkpoint_v2';
   const buildDocFingerprint = (title: string, text: string): string => {
     const sample = `${title}|${text.length}|${text.slice(0, 180)}|${text.slice(-180)}`;
     let hash = 2166136261;
@@ -544,20 +611,20 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
     }
     return `mr_${(hash >>> 0).toString(36)}_${text.length}`;
   };
-  const loadMapCheckpoint = (fp: string): string[] => {
+  const loadMapCheckpoint = (fp: string): ChunkIndexItem[] => {
     try {
       const raw = window.localStorage.getItem(MAP_CHECKPOINT_KEY);
       if (!raw) return [];
-      const parsed = JSON.parse(raw) as { fp?: string; summaries?: unknown };
-      if (parsed.fp !== fp || !Array.isArray(parsed.summaries)) return [];
-      return parsed.summaries.filter((s): s is string => typeof s === 'string');
+      const parsed = JSON.parse(raw) as { fp?: string; items?: unknown };
+      if (parsed.fp !== fp || !Array.isArray(parsed.items)) return [];
+      return parsed.items.filter((s): s is ChunkIndexItem => Boolean(s && typeof s === 'object' && typeof (s as ChunkIndexItem).chunkIndex === 'number'));
     } catch {
       return [];
     }
   };
-  const saveMapCheckpoint = (fp: string, summaries: string[]) => {
+  const saveMapCheckpoint = (fp: string, items: ChunkIndexItem[]) => {
     try {
-      window.localStorage.setItem(MAP_CHECKPOINT_KEY, JSON.stringify({ fp, summaries, updatedAt: Date.now() }));
+      window.localStorage.setItem(MAP_CHECKPOINT_KEY, JSON.stringify({ fp, items, updatedAt: Date.now() }));
     } catch {
       // Non-fatal if storage quota is full
     }
@@ -571,41 +638,65 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
   };
 
   let mapFingerprint = '';
-  if (extractedText.length > MAP_REDUCE_THRESHOLD) {
-    const allChunks = splitIntoOverlappingChunks(extractedText, 10_000, 1_000);
-    const chunks = allChunks.slice(0, MAX_MAP_CHUNKS);
+  const skipSlowMapForExactQa = detectedMaterialType === 'qa_bank' && extractedQaItems.length >= 8;
+
+  if (skipSlowMapForExactQa) {
+    // Build instant local chunk index from extracted questions so blueprint never drops a question or hits 524
+    const byChunk = new Map<number, ExtractedQaItem[]>();
+    for (const q of extractedQaItems) {
+      const ci = Math.min(chunksCount, Math.max(1, q.chunkIndex));
+      const arr = byChunk.get(ci) ?? [];
+      arr.push(q);
+      byChunk.set(ci, arr);
+    }
+    chunkIndexItems = chunks.map((ch) => {
+      const qs = byChunk.get(ch.index) ?? [];
+      return {
+        chunkIndex: ch.index,
+        markerRange: ch.markerRange,
+        detectedQAItemsCount: qs.length,
+        topics: qs.slice(0, 5).map((q) => q.question.slice(0, 64)),
+        keyFacts: qs.slice(0, 6).map((q) => `#${q.sourceNumber || q.qIndex}: ${q.question.slice(0, 90)}`),
+        summary: `${qs.length} вопросов в фрагменте ${ch.index}`,
+      };
+    });
+    mapSummary = chunkIndexItems.map((c) => `[${c.chunkIndex}] ${c.markerRange}: ${c.detectedQAItemsCount} вопр.`).join('\n');
+    blueprintInputText = '';
+    pushLog(`Индексация Q&A банка мгновенно завершена: ${extractedQaItems.length} вопросов в ${chunksCount} фрагментах → строим план без потерь…`, 'blueprint', 78);
+  } else if (extractedText.length > MAP_REDUCE_THRESHOLD) {
     if (allChunks.length > MAX_MAP_CHUNKS) {
       pushLog(`⚠ Документ очень большой (${allChunks.length} фрагментов): разобраны первые ${MAX_MAP_CHUNKS}.`, 'map', 64);
     }
     mapFingerprint = buildDocFingerprint(rawTitle, extractedText);
-    const mapSummaries = loadMapCheckpoint(mapFingerprint).slice(0, chunks.length);
-    if (mapSummaries.length > 0 && mapSummaries.length < chunks.length) {
-      pushLog(`↻ Восстановлен чекпоинт Map-Reduce: продолжение с ${mapSummaries.length + 1}/${chunks.length} фрагмента`, 'map', Math.round(64 + (mapSummaries.length / chunks.length) * 14));
-    } else if (mapSummaries.length >= chunks.length) {
+    chunkIndexItems = loadMapCheckpoint(mapFingerprint).slice(0, chunks.length);
+    if (chunkIndexItems.length > 0 && chunkIndexItems.length < chunks.length) {
+      pushLog(`↻ Восстановлен чекпоинт Map-Reduce: продолжение с ${chunkIndexItems.length + 1}/${chunks.length} фрагмента`, 'map', Math.round(64 + (chunkIndexItems.length / chunks.length) * 14));
+    } else if (chunkIndexItems.length >= chunks.length) {
       pushLog(`↻ Все ${chunks.length}/${chunks.length} фрагментов найдены в чекпоинте — переходим к плану курса`, 'map', 78);
     } else {
-      pushLog(`Полный Map-Reduce разбор (${chunks.length} перекрывающихся фрагментов, ротация ключей)…`, 'map', 64);
+      pushLog(`Компактный Map-Reduce индекс (${chunks.length} перекрывающихся фрагментов, ротация ключей)…`, 'map', 64);
     }
 
     const MAX_CHUNK_RETRIES = 2;
-    for (let i = mapSummaries.length; i < chunks.length; i += 1) {
+    for (let i = chunkIndexItems.length; i < chunks.length; i += 1) {
       if (opts.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
       const chunk = chunks[i];
       opts.onProgress({
         phase: 'map',
-        message: `Извлечение фактов: глава ${i + 1}/${chunks.length} (${chunk.markerRange})…`,
+        message: `Индексация фактов: фрагмент ${i + 1}/${chunks.length} (${chunk.markerRange})…`,
         percent: Math.round(64 + ((i + 1) / chunks.length) * 14),
         logs: [...logs],
       });
 
       let mapped: {
+        chunkIndex?: number;
         markerRange?: string;
+        detectedQAItemsCount?: number;
+        topics?: string[];
+        keyFacts?: string[];
         summary?: string;
         keyConcepts?: string[];
-        definitions?: string[];
-        formulasAndCommands?: string[];
         factsAndExamples?: string[];
-        examTraps?: string[];
       } | null = null;
       let lastChunkErr = '';
 
@@ -624,11 +715,12 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
               action: 'map_chunk',
               sourceKind: opts.sourceKind,
               title: rawTitle,
+              chunkIndex: chunk.index,
               markerRange: chunk.markerRange,
               chunkText: chunk.text,
             },
             (tick) => {
-              if (tick.stage === 'failover' && tick.message) {
+              if ((tick.stage === 'failover' || tick.stage === 'retrying') && tick.message) {
                 pushLog(tick.message, 'map', Math.round(64 + ((i + 0.5) / chunks.length) * 14));
               }
             },
@@ -643,45 +735,64 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
       }
 
       if (!mapped) {
-        saveMapCheckpoint(mapFingerprint, mapSummaries);
+        saveMapCheckpoint(mapFingerprint, chunkIndexItems);
         throw new Error(
-          `Прогресс сохранён (${mapSummaries.length}/${chunks.length} фрагментов). Повторите запуск, чтобы продолжить с ${mapSummaries.length + 1}/${chunks.length}. Причина: ${lastChunkErr}`,
+          `Прогресс сохранён (${chunkIndexItems.length}/${chunks.length} фрагментов). Повторите запуск, чтобы продолжить с ${chunkIndexItems.length + 1}/${chunks.length}. Причина: ${lastChunkErr}`,
         );
       }
 
-      mapSummaries.push([
-        `### ${mapped.markerRange || chunk.markerRange}`,
-        mapped.summary || '',
-        mapped.keyConcepts?.length ? `Понятия: ${mapped.keyConcepts.join(', ')}` : '',
-        mapped.definitions?.length ? `Определения:\n- ${mapped.definitions.join('\n- ')}` : '',
-        mapped.formulasAndCommands?.length ? `Формулы/команды:\n- ${mapped.formulasAndCommands.join('\n- ')}` : '',
-        mapped.factsAndExamples?.length ? `Факты и примеры:\n- ${mapped.factsAndExamples.join('\n- ')}` : '',
-        mapped.examTraps?.length ? `Ловушки:\n- ${mapped.examTraps.join('\n- ')}` : '',
-      ].filter(Boolean).join('\n'));
-      saveMapCheckpoint(mapFingerprint, mapSummaries);
+      const topics = Array.isArray(mapped.topics) && mapped.topics.length > 0
+        ? mapped.topics.slice(0, 8)
+        : (mapped.keyConcepts ?? []).slice(0, 6);
+      const keyFacts = Array.isArray(mapped.keyFacts) && mapped.keyFacts.length > 0
+        ? mapped.keyFacts.slice(0, 12)
+        : (mapped.factsAndExamples ?? []).slice(0, 10);
+
+      chunkIndexItems.push({
+        chunkIndex: chunk.index,
+        markerRange: mapped.markerRange || chunk.markerRange,
+        detectedQAItemsCount: typeof mapped.detectedQAItemsCount === 'number' ? mapped.detectedQAItemsCount : 0,
+        topics,
+        keyFacts,
+        summary: mapped.summary?.slice(0, 280),
+      });
+      saveMapCheckpoint(mapFingerprint, chunkIndexItems);
     }
-    mapSummary = mapSummaries.join('\n\n');
-    blueprintInputText = mapSummary;
-    pushLog(`Сводка всех ${chunks.length} глав готова (${mapSummary.length.toLocaleString('ru-RU')} симв.), строим план курса…`, 'blueprint', 78);
+
+    mapSummary = chunkIndexItems.map((c) => [
+      `### [${c.chunkIndex}] ${c.markerRange}`,
+      c.summary || '',
+      c.topics.length ? `Темы: ${c.topics.join(', ')}` : '',
+      c.keyFacts.length ? `Факты:\n- ${c.keyFacts.join('\n- ')}` : '',
+    ].filter(Boolean).join('\n')).join('\n\n');
+    blueprintInputText = '';
+    pushLog(`Компактный индекс всех ${chunks.length} фрагментов готов (${mapSummary.length.toLocaleString('ru-RU')} симв.), строим иерархический план…`, 'blueprint', 78);
   } else {
     pushLog('Перевод на русский, построение плана курса и шпаргалки…', 'blueprint', 68);
   }
 
-  const rawBlueprint = await postSseJson<Partial<StudyBlueprint>>(
+  const rawBlueprint = await postSseJson<Partial<StudyBlueprint> & { materialType?: DetectedMaterialType; coverage?: StudyBlueprintCoverage }>(
     '/api/study/analyze',
     {
       action: 'blueprint',
       sourceKind: opts.sourceKind,
       depth: opts.depthMode,
+      materialMode: userMaterialMode,
       title: rawTitle,
       categoryName: opts.categoryName,
       totalPages,
       durationSeconds,
-      text: blueprintInputText,
+      totalChars: extractedText.length,
+      chunksCount,
+      chunkIndexItems: chunkIndexItems.length > 0 ? chunkIndexItems : undefined,
+      qaItems: detectedMaterialType === 'qa_bank' ? extractedQaItems : undefined,
+      detectedQACount: extractedQaItems.length,
+      languageHint,
+      text: blueprintInputText || undefined,
     },
     (tick) => opts.onProgress({
       phase: 'blueprint',
-      message: tick.message || 'AI строит структуру уроков, requiredFacts и шпаргалку…',
+      message: tick.message || 'AI строит структуру уроков, охват фрагментов и шпаргалку…',
       detail: tick.approxTokens ? `~${tick.approxTokens} ток.` : undefined,
       percent: 78,
       logs: [...logs],
@@ -695,11 +806,20 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
   }
 
   const blueprint = normalizeBlueprint(rawBlueprint, rawTitle);
+  const finalMaterialType: DetectedMaterialType = blueprint.materialType ?? detectedMaterialType;
+  const cov = blueprint.coverage;
+  const finalChunksCount = cov?.chunksCount ?? chunksCount;
+  const finalCoveredChunks = cov?.coveredChunksCount ?? chunksCount;
+  const finalQaCount = cov?.detectedQACount ?? extractedQaItems.length;
+  const coveragePct = Math.min(100, Math.round((finalCoveredChunks / Math.max(1, finalChunksCount)) * 100));
+
   const source: StudySourceRecord = {
     id: `src-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     categoryId: opts.categoryId,
     title: blueprint.courseTitle,
     sourceKind: opts.sourceKind,
+    materialMode: userMaterialMode,
+    materialType: finalMaterialType,
     fileName: opts.file?.name ?? 'Вставленный текст',
     sizeBytes: opts.file?.size ?? new Blob([extractedText]).size,
     detectedLanguage: blueprint.detectedLanguage,
@@ -707,6 +827,10 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
     depthMode: opts.depthMode,
     totalPages,
     durationSeconds,
+    chunksCount: finalChunksCount,
+    coveredChunksCount: finalCoveredChunks,
+    detectedQACount: finalQaCount,
+    qaItems: finalMaterialType === 'qa_bank' ? extractedQaItems : undefined,
     blueprint,
     cheatSheet: blueprint.examCheatSheet,
     extractedText: extractedText.slice(0, MAX_STORED_TEXT),
@@ -721,7 +845,18 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
   await saveStudySource(source);
   if (mapFingerprint) clearMapCheckpoint();
   opts.onSourceCreated?.(source);
-  pushLog(`План готов: ${blueprint.lessonOutlines.length} уроков (${blueprint.detectedLanguage})`, 'lessons', 82);
+
+  const coverageBanner = [
+    `План готов: ${blueprint.lessonOutlines.length} уроков`,
+    `Охват: ${finalCoveredChunks}/${finalChunksCount} фрагментов (${coveragePct}%)`,
+    finalQaCount > 0 ? `Вопросов распознано: ${finalQaCount}` : '',
+    `Перевод: ${blueprint.detectedLanguage}`,
+  ].filter(Boolean).join(' · ');
+
+  pushLog(coverageBanner, 'lessons', 82);
+  if (cov?.repairedDeterministically) {
+    pushLog(`🛡 Включён серверный anti-collapse: план расширен до ${blueprint.lessonOutlines.length} уроков для 100% охвата.`, 'lessons', 82);
+  }
 
   const lessons = await generateRemainingLessons(source, {
     categoryName: opts.categoryName,
@@ -750,6 +885,30 @@ export async function generateRemainingLessons(
   const savedLessons: GeneratedStudyLesson[] = [];
   const stepLogs: string[] = [];
 
+  const isQaSource = source.materialType === 'qa_bank' && Array.isArray(source.qaItems) && source.qaItems.length > 0;
+  const qaByIndex = new Map<number, ExtractedQaItem>();
+  if (isQaSource && source.qaItems) {
+    for (const q of source.qaItems) qaByIndex.set(q.qIndex, q);
+  }
+
+  const plannedLessons: PlannedLessonProgressItem[] = outlines.map((o) => ({
+    order: o.order,
+    title: o.title,
+    sourceRef: o.sourceRef,
+    qaCount: o.qaIndices?.length,
+    status: doneSet.has(o.order) ? 'done' : 'pending',
+  }));
+  const coverageLabel = [
+    `${outlines.length} уроков`,
+    source.chunksCount ? `Охват: ${source.coveredChunksCount ?? source.chunksCount}/${source.chunksCount} фрагм.` : '',
+    source.detectedQACount ? `Вопросов: ${source.detectedQACount}` : '',
+    source.detectedLanguage,
+  ].filter(Boolean).join(' · ');
+
+  let totalCardsSaved = 0;
+  let totalQuizSaved = 0;
+  let totalQaSaved = 0;
+
   for (let i = 0; i < outlines.length; i += 1) {
     const outline = outlines[i];
     if (doneSet.has(outline.order)) continue;
@@ -758,21 +917,34 @@ export async function generateRemainingLessons(
       break;
     }
 
+    plannedLessons[i].status = 'generating';
     const basePct = 82 + (i / Math.max(1, outlines.length)) * 17;
     opts.onProgress({
       phase: 'lessons',
       message: `Генерация урока ${i + 1} из ${outlines.length}: «${outline.title}»`,
       percent: Math.round(basePct),
       logs: [...stepLogs],
+      plannedLessons: plannedLessons.map((p) => ({ ...p })),
+      coverageLabel,
     });
 
-    const context = selectRelevantContextForOutline(
-      source.extractedText,
-      outline,
-      outlines.length,
-      source.mapSummary,
-      24_000,
-    );
+    const batchQaItems = isQaSource && outline.qaIndices?.length
+      ? outline.qaIndices.map((idx) => qaByIndex.get(idx)).filter((x): x is ExtractedQaItem => Boolean(x))
+      : [];
+
+    const context = batchQaItems.length > 0
+      ? batchQaItems.map((q) => `#${q.sourceNumber || q.qIndex} ${q.question} → ${q.answer}`).join('\n')
+      : selectRelevantContextForOutline(
+          source.extractedText,
+          outline,
+          outlines.length,
+          source.mapSummary,
+          24_000,
+        );
+
+    const qualityOpts = batchQaItems.length > 0
+      ? { materialType: 'qa_bank' as const, expectedQaCount: batchQaItems.length }
+      : undefined;
 
     let bestRaw: Record<string, unknown> | null = null;
     let bestIssueCount = Number.POSITIVE_INFINITY;
@@ -793,6 +965,8 @@ export async function generateRemainingLessons(
           message: `Повторная попытка ${attempt}/${MAX_CLIENT_LESSON_RETRIES} урока ${i + 1}: «${outline.title}»`,
           percent: Math.round(basePct + 1),
           logs: [...stepLogs],
+          plannedLessons: plannedLessons.map((p) => ({ ...p })),
+          coverageLabel,
         });
         await waitMs(800 * attempt, opts.signal).catch(() => { aborted = true; });
         if (aborted) break;
@@ -806,6 +980,8 @@ export async function generateRemainingLessons(
             categoryName: opts.categoryName,
             sourceKind: source.sourceKind,
             depth: source.depthMode,
+            materialType: batchQaItems.length > 0 ? 'qa_bank' : 'lecture',
+            qaItems: batchQaItems.length > 0 ? batchQaItems : undefined,
             outline,
             sourceContext: context,
             lessonIndex: i + 1,
@@ -818,24 +994,24 @@ export async function generateRemainingLessons(
             detail: tick.approxTokens ? `~${tick.approxTokens} ток.` : undefined,
             percent: Math.round(basePct + 2),
             logs: [...stepLogs],
+            plannedLessons: plannedLessons.map((p) => ({ ...p })),
+            coverageLabel,
           }),
           opts.signal,
         );
 
-        const quality = validateLessonQuality(rawLesson, source.depthMode);
+        const quality = validateLessonQuality(rawLesson, source.depthMode, qualityOpts);
         if (quality.issues.length < bestIssueCount) {
           bestRaw = rawLesson;
           bestIssueCount = quality.issues.length;
         }
 
-        if (quality.ok) {
-          break;
-        }
+        if (quality.ok) break;
 
         retryFeedback = formatQualityRetryFeedback(quality.issues);
         const summary = quality.issues.map((q) => q.code).join(', ');
         if (attempt < MAX_CLIENT_LESSON_RETRIES) {
-          stepLogs.push(`[ERROR] Урок ${i + 1} не прошёл анти-лень контроль (${summary}) — перегенерируем…`);
+          stepLogs.push(`[ERROR] Урок ${i + 1} не прошёл контроль качества (${summary}) — перегенерируем…`);
         } else {
           stepLogs.push(`⚠ Урок ${i + 1} сохранён с замечаниями (${summary}).`);
         }
@@ -850,6 +1026,7 @@ export async function generateRemainingLessons(
     }
 
     if (aborted) {
+      plannedLessons[i].status = 'pending';
       stepLogs.push(`⚠ Пауза на уроке ${i + 1}. Все готовые уроки сохранены в базе.`);
       break;
     }
@@ -858,6 +1035,13 @@ export async function generateRemainingLessons(
       const lesson = normalizeLesson(bestRaw, source, outline);
       await saveGeneratedLesson(lesson);
       doneSet.add(outline.order);
+      plannedLessons[i].status = 'done';
+      plannedLessons[i].cardsCount = lesson.flashcards.length;
+      plannedLessons[i].quizCount = lesson.quizList.length;
+      totalCardsSaved += lesson.flashcards.length;
+      totalQuizSaved += lesson.quizList.length;
+      totalQaSaved += lesson.qaBreakdown?.length ?? 0;
+
       source = {
         ...source,
         completedOutlineOrders: Array.from(doneSet).sort((a, b) => a - b),
@@ -867,10 +1051,13 @@ export async function generateRemainingLessons(
       };
       await saveStudySource(source);
       savedLessons.push(lesson);
-      stepLogs.push(`✓ Урок ${i + 1} из ${outlines.length} сохранён (карточек: ${lesson.flashcards.length}, квиз: ${lesson.quizList.length})`);
+      stepLogs.push(
+        `✓ Урок ${i + 1} из ${outlines.length} сохранён (карточек: ${lesson.flashcards.length}, квиз: ${lesson.quizList.length}${lesson.qaBreakdown?.length ? `, разбор Q&A: ${lesson.qaBreakdown.length}` : ''})`,
+      );
       opts.onLessonSaved?.(lesson, source);
     } else {
       failedSet.add(outline.order);
+      plannedLessons[i].status = 'error';
       stepLogs.push(`[ERROR] Урок ${i + 1} отложен после ${MAX_CLIENT_LESSON_RETRIES + 1} попыток: ${lastError || 'пустой ответ'}`);
       source = {
         ...source,
@@ -889,13 +1076,22 @@ export async function generateRemainingLessons(
     await saveStudySource(source);
   }
 
+  const doneStats = [
+    `${doneSet.size}/${outlines.length} уроков`,
+    totalQaSaved > 0 ? `разбор Q&A: ${totalQaSaved}${source.detectedQACount ? `/${source.detectedQACount}` : ''}` : '',
+    `карточек: ${totalCardsSaved}`,
+    `квиз: ${totalQuizSaved}`,
+  ].filter(Boolean).join(' · ');
+
   opts.onProgress({
     phase: allDone ? 'done' : 'error',
     message: allDone
-      ? `Готово! Создано ${doneSet.size} из ${outlines.length} уроков.`
+      ? `Готово! ${doneStats}.`
       : `Сохранено ${doneSet.size} из ${outlines.length} уроков. Остальные можно догенерировать.`,
     percent: allDone ? 100 : Math.round(82 + (doneSet.size / Math.max(1, outlines.length)) * 17),
     logs: [...stepLogs],
+    plannedLessons: plannedLessons.map((p) => ({ ...p })),
+    coverageLabel,
   });
 
   return savedLessons;

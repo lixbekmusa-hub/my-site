@@ -15,6 +15,12 @@ import {
 } from 'lucide-react';
 import type { StudyDepthMode, StudySourceKind } from '../../../functions/api/study/studySchemas';
 import {
+  detectMaterialMode,
+  detectSourceLanguageHint,
+  extractQaItemsDeterministic,
+  type StudyMaterialMode,
+} from '../../../functions/api/study/qaExtractor';
+import {
   STUDY_CATEGORIES,
   type StudyCategoryId,
   type StudyResource,
@@ -92,6 +98,7 @@ export function AddStudySourceWizard({
   const [pastedText, setPastedText] = useState('');
   const [sourceTitle, setSourceTitle] = useState('');
   const [depthMode, setDepthMode] = useState<StudyDepthMode>('auto');
+  const [materialMode, setMaterialMode] = useState<StudyMaterialMode>('auto');
 
   const [targetCategoryId, setTargetCategoryId] = useState<string>(
     activeTab === 'github' ? 'networks' : activeTab,
@@ -129,6 +136,14 @@ export function AddStudySourceWizard({
 
   const badgeMeta = SOURCE_BADGE[detectedKind];
   const BadgeIcon = badgeMeta.icon;
+
+  const pastePreview = useMemo(() => {
+    if (wizardTab !== 'paste' || pastedText.trim().length < 80) return null;
+    const qaCount = extractQaItemsDeterministic(pastedText).length;
+    const det = detectMaterialMode(pastedText, materialMode, qaCount);
+    const lang = detectSourceLanguageHint(pastedText);
+    return { mode: det.mode, qaCount, lang, chars: pastedText.length };
+  }, [wizardTab, pastedText, materialMode]);
 
   const allCategoryOptions = useMemo(
     () => [
@@ -214,6 +229,7 @@ export function AddStudySourceWizard({
         categoryName: finalCategoryName,
         sourceKind: detectedKind,
         depthMode,
+        materialMode,
         signal: controller.signal,
         onProgress: (upd) => setProgress(upd),
         onSourceCreated,
@@ -554,6 +570,47 @@ export function AddStudySourceWizard({
             </div>
           )}
 
+          {/* Material Mode Selector (Auto / Lecture / Q&A Bank 100%) */}
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-[11px] font-semibold uppercase tracking-wide text-warm-500 dark:text-warm-400">
+                Тип материала
+              </label>
+              {pastePreview && (
+                <span className="text-[11px] font-mono text-flame-600 dark:text-flame-300">
+                  {pastePreview.mode === 'qa_bank'
+                    ? `Банк Q&A · ~${pastePreview.qaCount} вопр. · ${pastePreview.lang}`
+                    : `Учебник/лекция · ${pastePreview.chars.toLocaleString('ru-RU')} симв. · ${pastePreview.lang}`}
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {([
+                { id: 'auto', title: 'Авто-детект', desc: 'Сам отличит банк Q&A от лекции' },
+                { id: 'lecture', title: 'Учебник · Лекция', desc: 'Связный текст, главы и формулы' },
+                { id: 'qa_bank', title: 'Вопросы и ответы (все 100%)', desc: '10–15 вопросов на урок без потерь' },
+              ] as const).map((opt) => {
+                const active = materialMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setMaterialMode(opt.id)}
+                    className={`text-left px-3.5 py-2.5 rounded-xl border transition-all cursor-pointer disabled:opacity-60 ${
+                      active
+                        ? 'border-cyan-500 bg-cyan-500/[0.1] text-warm-900 dark:text-white'
+                        : 'border-warm-200 dark:border-white/[0.08] hover:border-cyan-500/40 text-warm-700 dark:text-warm-300'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">{opt.title}</div>
+                    <div className="text-[11px] opacity-75 mt-0.5">{opt.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Depth Selector */}
           <div className="space-y-1.5">
             <label className="text-[11px] font-semibold uppercase tracking-wide text-warm-500 dark:text-warm-400">
@@ -561,9 +618,9 @@ export function AddStudySourceWizard({
             </label>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               {([
-                { id: 'auto', title: 'Авто (с умом)', desc: 'Оптимальное число уроков и thinking' },
-                { id: 'express', title: 'Экспресс-шпаргалка', desc: 'Быстро: 2–4 сжатых урока' },
-                { id: 'deep', title: 'Полная зубрёжка', desc: 'Максимум деталей, формул и ловушек' },
+                { id: 'auto', title: 'Авто (с умом)', desc: 'Пропорционально объёму (10–15 вопр./урок)' },
+                { id: 'express', title: 'Экспресс-шпаргалка', desc: '3–5 обзорных уроков по всему файлу' },
+                { id: 'deep', title: 'Полная зубрёжка', desc: '1 фрагмент / 8–10 вопросов = 1 урок' },
               ] as const).map((opt) => {
                 const active = depthMode === opt.id;
                 return (
@@ -608,8 +665,35 @@ export function AddStudySourceWizard({
                   style={{ width: `${Math.max(2, Math.min(100, progress.percent))}%` }}
                 />
               </div>
+              {progress.coverageLabel && (
+                <div className="text-[11px] font-mono font-semibold text-cyan-700 dark:text-cyan-300">
+                  Охват: {progress.coverageLabel}
+                </div>
+              )}
+              {progress.plannedLessons && progress.plannedLessons.length > 0 && (
+                <div className="max-h-36 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1 pt-1 font-mono text-[11px]">
+                  {progress.plannedLessons.map((pl) => {
+                    const icon = pl.status === 'done' ? '[✓]' : pl.status === 'generating' ? '[⟳]' : pl.status === 'error' ? '[✗]' : '[ ]';
+                    const cls = pl.status === 'done'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : pl.status === 'generating'
+                        ? 'text-flame-600 dark:text-flame-300 font-semibold'
+                        : pl.status === 'error'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-warm-500 dark:text-warm-400';
+                    return (
+                      <div key={pl.order} className={`${cls} truncate`} title={pl.title}>
+                        {icon} {pl.title}
+                        {pl.status === 'done' && (pl.cardsCount || pl.quizCount)
+                          ? ` (${pl.cardsCount ?? 0}к/${pl.quizCount ?? 0}т)`
+                          : ''}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
               {progress.logs && progress.logs.length > 0 && (
-                <div className="max-h-36 overflow-y-auto space-y-1 pt-1 font-mono text-[11px]">
+                <div className="max-h-36 overflow-y-auto space-y-1 pt-1 font-mono text-[11px] border-t border-warm-200/70 dark:border-white/[0.06]">
                   {progress.logs.slice(-10).map((line, i) => {
                     const isErr = /\[ERROR\]|HTTP\s+\d{3}|ошибка|сбой|не прошёл/i.test(line);
                     const isWarn = !isErr && /⚠|↻|пропущ|остановлен|пауза/i.test(line);

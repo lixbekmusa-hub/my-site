@@ -355,8 +355,304 @@ export const COMPARE_SYSTEM_INSTRUCTION = [
 ].join('\n');
 
 /**
- * Resilient JSON parser: strips markdown fences, extracts outer JSON object,
- * removes trailing commas, and attempts lightweight bracket closure if truncated.
+ * Strips `<think>...</think>` / `<reasoning>...</reasoning>` blocks and markdown code fences,
+ * then extracts the outermost JSON container (`{...}` or `[...]`).
+ */
+function extractJsonContainer(raw: string): string {
+  let text = raw
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '')
+    .replace(/<reasoning\b[^>]*>[\s\S]*?<\/reasoning>/gi, '')
+    .replace(/^\s*```(?:json|jsonc|js|javascript)?\s*/i, '')
+    .replace(/\s*```\s*$/i, '')
+    .trim();
+
+  // If a markdown fenced block sits inside prose, prefer the fenced body
+  const fencedMatch = text.match(/```(?:json|jsonc)?\s*([\s\S]*?)```/i);
+  if (fencedMatch && fencedMatch[1] && /[{[]/.test(fencedMatch[1])) {
+    text = fencedMatch[1].trim();
+  }
+
+  // Handle unclosed <think> if JSON clearly starts after it
+  if (/^<think\b/i.test(text) && text.includes('{')) {
+    const braceAfterThink = text.indexOf('{');
+    text = text.slice(braceAfterThink);
+  }
+
+  const firstObj = text.indexOf('{');
+  const firstArr = text.indexOf('[');
+  let start = -1;
+  if (firstObj === -1) start = firstArr;
+  else if (firstArr === -1) start = firstObj;
+  else start = Math.min(firstObj, firstArr);
+
+  if (start > 0) {
+    text = text.slice(start);
+  }
+
+  // Trim trailing chatter after the matching outer closer when balanced
+  if (text.startsWith('{') || text.startsWith('[')) {
+    const open = text[0];
+    const close = open === '{' ? '}' : ']';
+    let depth = 0;
+    let inStr = false;
+    let strQuote = '"';
+    let esc = false;
+    let endIdx = -1;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (esc) {
+        esc = false;
+        continue;
+      }
+      if (inStr) {
+        if (ch === '\\') esc = true;
+        else if (ch === strQuote) inStr = false;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inStr = true;
+        strQuote = ch;
+        continue;
+      }
+      if (ch === open) depth += 1;
+      else if (ch === close) {
+        depth -= 1;
+        if (depth === 0) {
+          endIdx = i;
+          break;
+        }
+      }
+    }
+    if (endIdx !== -1 && endIdx < text.length - 1) {
+      text = text.slice(0, endIdx + 1);
+    }
+  }
+
+  return text.trim();
+}
+
+/**
+ * Normalizes JS-like relaxed JSON into strict RFC 8259 JSON without mutating
+ * valid characters inside already double-quoted strings:
+ * - removes // and /* *\/ comments outside strings
+ * - converts single-quoted keys/strings to double-quoted strings
+ * - quotes unquoted object property names (`{ key: ... }` -> `{ "key": ... }`)
+ * - escapes raw newlines/tabs inside string literals
+ * - strips trailing commas before `}` or `]`
+ */
+function normalizeRelaxedJson(input: string): string {
+  let out = '';
+  let i = 0;
+  const len = input.length;
+  let expectingKey = false;
+  const containerStack: Array<'{' | '['> = [];
+
+  const peekNextNonWs = (from: number): string => {
+    let j = from;
+    while (j < len && /\s/.test(input[j])) j += 1;
+    return input[j] ?? '';
+  };
+
+  while (i < len) {
+    const ch = input[i];
+
+    // Comments outside strings
+    if (ch === '/' && input[i + 1] === '/') {
+      while (i < len && input[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '*') {
+      i += 2;
+      while (i < len && !(input[i] === '*' && input[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+
+    // Double-quoted string: keep contents, escape raw control chars
+    if (ch === '"') {
+      out += '"';
+      i += 1;
+      while (i < len) {
+        const sc = input[i];
+        if (sc === '\\') {
+          out += sc;
+          if (i + 1 < len) {
+            out += input[i + 1];
+            i += 2;
+          } else {
+            i += 1;
+          }
+          continue;
+        }
+        if (sc === '"') {
+          out += '"';
+          i += 1;
+          break;
+        }
+        if (sc === '\n') { out += '\\n'; i += 1; continue; }
+        if (sc === '\r') { out += '\\r'; i += 1; continue; }
+        if (sc === '\t') { out += '\\t'; i += 1; continue; }
+        out += sc;
+        i += 1;
+      }
+      expectingKey = false;
+      continue;
+    }
+
+    // Single-quoted string -> double-quoted string (outside double quotes)
+    if (ch === "'") {
+      // Distinguish JS single-quoted string from apostrophe edge-cases
+      out += '"';
+      i += 1;
+      while (i < len) {
+        const sc = input[i];
+        if (sc === '\\') {
+          const next = input[i + 1];
+          if (next === "'") {
+            out += "'";
+            i += 2;
+            continue;
+          }
+          out += sc;
+          if (next !== undefined) {
+            out += next;
+            i += 2;
+          } else {
+            i += 1;
+          }
+          continue;
+        }
+        if (sc === "'") {
+          out += '"';
+          i += 1;
+          break;
+        }
+        if (sc === '"') { out += '\\"'; i += 1; continue; }
+        if (sc === '\n') { out += '\\n'; i += 1; continue; }
+        if (sc === '\r') { out += '\\r'; i += 1; continue; }
+        if (sc === '\t') { out += '\\t'; i += 1; continue; }
+        out += sc;
+        i += 1;
+      }
+      expectingKey = false;
+      continue;
+    }
+
+    if (ch === '{') {
+      containerStack.push('{');
+      expectingKey = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      containerStack.push('[');
+      expectingKey = false;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '}' || ch === ']') {
+      if (containerStack.length > 0) containerStack.pop();
+      expectingKey = false;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === ',') {
+      if (containerStack[containerStack.length - 1] === '{') {
+        expectingKey = true;
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === ':') {
+      expectingKey = false;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    // Unquoted object key: `{ summary: ... }` or `,\n  markerRange: ...`
+    if (expectingKey && /[A-Za-z_$]/.test(ch)) {
+      let j = i;
+      while (j < len && /[A-Za-z0-9_$-]/.test(input[j])) j += 1;
+      const ident = input.slice(i, j);
+      const next = peekNextNonWs(j);
+      if (next === ':') {
+        out += `"${ident}"`;
+        i = j;
+        expectingKey = false;
+        continue;
+      }
+    }
+
+    // Special Python-like literals outside strings
+    if (!expectingKey && /[A-Za-z]/.test(ch)) {
+      let j = i;
+      while (j < len && /[A-Za-z0-9_]/.test(input[j])) j += 1;
+      const word = input.slice(i, j);
+      if (word === 'True') { out += 'true'; i = j; continue; }
+      if (word === 'False') { out += 'false'; i = j; continue; }
+      if (word === 'None') { out += 'null'; i = j; continue; }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function closeTruncatedJson(candidate: string): string {
+  let fixed = candidate.trim();
+  let inString = false;
+  let escaped = false;
+  const stack: string[] = [];
+
+  for (let i = 0; i < fixed.length; i += 1) {
+    const ch = fixed[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{') stack.push('}');
+    else if (ch === '[') stack.push(']');
+    else if (ch === '}' || ch === ']') {
+      if (stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
+    }
+  }
+
+  if (inString) {
+    if (fixed.endsWith('\\')) fixed = fixed.slice(0, -1);
+    fixed += '"';
+  }
+  fixed = fixed.replace(/,\s*$/, '');
+  // Remove dangling trailing key without value (`"foo":` or `"foo"`)
+  fixed = fixed.replace(/,\s*"[^"]*"\s*:\s*$/, '');
+  fixed = fixed.replace(/,\s*"[^"]*"\s*$/, '');
+  while (stack.length > 0) {
+    const closer = stack.pop()!;
+    fixed = fixed.replace(/,\s*$/, '');
+    fixed += closer;
+  }
+  return fixed.replace(/,\s*([}\]])/g, '$1');
+}
+
+/**
+ * Resilient JSON parser: strips `<think>` blocks & markdown fences, extracts outer JSON container,
+ * repairs unquoted keys / single quotes / comments / raw control chars / trailing commas,
+ * and attempts lightweight bracket closure if truncated.
  */
 export function repairAndParseJson(raw: string): { ok: true; value: unknown; repaired: boolean } | { ok: false; error: string } {
   const trimmed = raw.trim();
@@ -370,66 +666,28 @@ export function repairAndParseJson(raw: string): { ok: true; value: unknown; rep
     // Continue to repair
   }
 
-  let candidate = trimmed
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
+  const extracted = extractJsonContainer(trimmed);
+  const attempts: string[] = [
+    extracted,
+    extracted.replace(/,\s*([}\]])/g, '$1'),
+    normalizeRelaxedJson(extracted),
+    closeTruncatedJson(extracted.replace(/,\s*([}\]])/g, '$1')),
+    closeTruncatedJson(normalizeRelaxedJson(extracted)),
+  ];
 
-  const firstBrace = candidate.indexOf('{');
-  if (firstBrace > 0) {
-    candidate = candidate.slice(firstBrace);
-  }
-  const lastBrace = candidate.lastIndexOf('}');
-  if (lastBrace > 0 && lastBrace < candidate.length - 1) {
-    candidate = candidate.slice(0, lastBrace + 1);
-  }
-
-  candidate = candidate.replace(/,\s*([}\]])/g, '$1');
-
-  try {
-    return { ok: true, value: JSON.parse(candidate) as unknown, repaired: true };
-  } catch {
-    let fixed = candidate;
-    let inString = false;
-    let escaped = false;
-    const stack: string[] = [];
-
-    for (let i = 0; i < fixed.length; i += 1) {
-      const ch = fixed[i];
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-      if (ch === '\\') {
-        escaped = true;
-        continue;
-      }
-      if (ch === '"') {
-        inString = !inString;
-        continue;
-      }
-      if (inString) continue;
-      if (ch === '{') stack.push('}');
-      else if (ch === '[') stack.push(']');
-      else if (ch === '}' || ch === ']') {
-        if (stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
-      }
-    }
-
-    if (inString) fixed += '"';
-    fixed = fixed.replace(/,\s*$/, '');
-    while (stack.length > 0) {
-      fixed += stack.pop();
-    }
-    fixed = fixed.replace(/,\s*([}\]])/g, '$1');
-
+  let lastErr = 'SyntaxError';
+  const seen = new Set<string>();
+  for (const cand of attempts) {
+    if (!cand || seen.has(cand)) continue;
+    seen.add(cand);
     try {
-      return { ok: true, value: JSON.parse(fixed) as unknown, repaired: true };
+      return { ok: true, value: JSON.parse(cand) as unknown, repaired: true };
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'SyntaxError';
-      return { ok: false, error: `Ошибка разбора JSON: ${msg}` };
+      lastErr = err instanceof Error ? err.message : 'SyntaxError';
     }
   }
+
+  return { ok: false, error: `Ошибка разбора JSON: ${lastErr}` };
 }
 
 export function extractGeminiError(err: unknown): { status: number; code: string; message: string; retryable: boolean } {

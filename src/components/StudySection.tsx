@@ -979,6 +979,12 @@ export function StudySection({
                   const doneOutlines = src.completedOutlineOrders.length;
                   const incomplete = doneOutlines < totalOutlines;
                   const isResuming = resumingSourceId === src.id;
+                  const srcLessons = generatedLessons.filter((l) => l.sourceId === src.id);
+                  const totalCards = srcLessons.reduce((acc, l) => acc + (l.flashcards?.length ?? 0), 0);
+                  const totalQuiz = srcLessons.reduce((acc, l) => acc + (l.quizList?.length ?? 0), 0);
+                  const totalQa = srcLessons.reduce((acc, l) => acc + (l.qaBreakdown?.length ?? 0), 0);
+                  const expectedQa = src.detectedQACount ?? 0;
+                  const chunksInfo = src.chunksCount ? `${src.coveredChunksCount ?? src.chunksCount}/${src.chunksCount} фрагм.` : '';
                   return (
                     <ObsidianPanel
                       key={src.id}
@@ -992,7 +998,15 @@ export function StudySection({
                             {src.title}
                           </div>
                           <div className="text-[11px] font-mono text-warm-500 dark:text-warm-400">
-                            {src.detectedLanguage} · {doneOutlines}/{totalOutlines} уроков · {src.sourceKind.toUpperCase()}
+                            {src.detectedLanguage} · {doneOutlines}/{totalOutlines} уроков
+                            {chunksInfo ? ` · ${chunksInfo}` : ''}
+                            {src.materialType === 'qa_bank' ? ' · Q&A' : ` · ${src.sourceKind.toUpperCase()}`}
+                          </div>
+                          <div className="text-[11px] font-mono text-cyan-700 dark:text-cyan-300 mt-0.5">
+                            {expectedQa > 0
+                              ? `Вопросов: ${totalQa || totalQuiz}/${expectedQa} · `
+                              : ''}
+                            Карточек: {totalCards} · Квиз: {totalQuiz}
                           </div>
                         </div>
                         <button
