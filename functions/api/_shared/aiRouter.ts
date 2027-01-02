@@ -50,17 +50,24 @@ export interface AiRouterEnv {
   OPENROUTER_API_KEYS?: string;
   TOOKEN_API_KEY?: string;
   TOOKEN_API_KEYS?: string;
+  TOOKEN_BASE_URL?: string;
+  GROQ_BASE_URL?: string;
+  OPENROUTER_BASE_URL?: string;
   CF_AI_API_TOKEN?: string;
   CF_AI_API_TOKENS?: string;
   CF_ACCOUNT_ID?: string;
   NVIDIA_API_KEY?: string;
   NVIDIA_API_KEYS?: string;
+  NVIDIA_BASE_URL?: string;
   COHERE_API_KEY?: string;
   COHERE_API_KEYS?: string;
+  COHERE_BASE_URL?: string;
   OPENAI_API_KEY?: string;
   OPENAI_API_KEYS?: string;
+  OPENAI_BASE_URL?: string;
   DEEPSEEK_API_KEY?: string;
   DEEPSEEK_API_KEYS?: string;
+  DEEPSEEK_BASE_URL?: string;
   AI?: CloudflareAiBinding;
   AI_HEALTH_KV?: KvNamespaceLike;
   API_ACCESS_TOKEN?: string;
@@ -203,6 +210,107 @@ export function normalizeProviderBaseUrl(provider: AiProviderId, rawUrl?: string
     return `${cleaned}/v2`;
   }
   return cleaned;
+}
+
+/** Smart key-prefix detection so provider keys never get dispatched to the wrong upstream host. */
+export function detectProviderByKeyPrefix(rawKey: string): {
+  provider: AiProviderId;
+  defaultBaseUrl: string;
+} | null {
+  const k = rawKey.trim();
+  if (/^(tc_live_|tc_test_)/i.test(k)) {
+    return { provider: 'tooken', defaultBaseUrl: PROVIDER_DESCRIPTORS.tooken.defaultBaseUrl };
+  }
+  if (/^sk-or-/i.test(k)) {
+    return { provider: 'openrouter', defaultBaseUrl: PROVIDER_DESCRIPTORS.openrouter.defaultBaseUrl };
+  }
+  if (/^gsk_/i.test(k)) {
+    return { provider: 'groq', defaultBaseUrl: PROVIDER_DESCRIPTORS.groq.defaultBaseUrl };
+  }
+  if (/^nvapi-/i.test(k)) {
+    return { provider: 'nvidia', defaultBaseUrl: PROVIDER_DESCRIPTORS.nvidia.defaultBaseUrl };
+  }
+  if (/^AIza/i.test(k)) {
+    return { provider: 'gemini', defaultBaseUrl: PROVIDER_DESCRIPTORS.gemini.defaultBaseUrl };
+  }
+  if (/^sk-proj-/i.test(k)) {
+    return { provider: 'openai', defaultBaseUrl: PROVIDER_DESCRIPTORS.openai.defaultBaseUrl };
+  }
+  return null;
+}
+
+/**
+ * Last-line-of-defense routing guardrail: ensures a key like `tc_live_...` can NEVER be sent
+ * to `https://api.openai.com/v1` even if placed in `OPENAI_API_KEY` or the wrong Settings card.
+ */
+export function enforceKeyPrefixRouting(
+  provider: AiProviderId,
+  apiKey: string,
+  requestedBaseUrl?: string,
+): { provider: AiProviderId; baseUrl: string; redirectedFrom?: AiProviderId } {
+  const detected = detectProviderByKeyPrefix(apiKey);
+  const explicitCustom = requestedBaseUrl?.trim();
+  const hasExplicitNonDefaultProxy = Boolean(
+    explicitCustom
+    && isSafePublicBaseUrl(explicitCustom)
+    && !/^https?:\/\/api\.openai\.com\b/i.test(explicitCustom),
+  );
+
+  // If the key unequivocally belongs to another provider and the target is default/api.openai.com, redirect it!
+  if (detected && detected.provider !== provider) {
+    // Allow explicit non-OpenAI custom proxy URLs for OpenAI-compatible keys (except AIza which must hit Gemini).
+    if (detected.provider !== 'gemini' && hasExplicitNonDefaultProxy && explicitCustom) {
+      return {
+        provider,
+        baseUrl: normalizeProviderBaseUrl(provider, explicitCustom),
+      };
+    }
+    // Always protect Tooken/OpenRouter/Groq/NVIDIA/Gemini keys from hitting the wrong official host
+    return {
+      provider: detected.provider,
+      baseUrl: detected.defaultBaseUrl,
+      redirectedFrom: provider,
+    };
+  }
+
+  return {
+    provider,
+    baseUrl: normalizeProviderBaseUrl(provider, explicitCustom),
+  };
+}
+
+/** Prevents leaking another provider's model ID (e.g. `gemini-helium` to OpenAI/Groq) and picks vision model when needed. */
+export function resolveSafeModelForSlot(
+  provider: AiProviderId,
+  requestedModel: string | undefined,
+  capabilities: AiCapability[] = ['text'],
+): string {
+  const desc = PROVIDER_DESCRIPTORS[provider];
+  const needsVision = capabilities.includes('vision');
+  const trimmed = requestedModel?.trim() || '';
+
+  const isForeignModel = Boolean(trimmed) && (
+    (provider !== 'gemini' && provider !== 'tooken' && provider !== 'openrouter' && /^gemini-/i.test(trimmed))
+    || (provider !== 'cloudflare' && trimmed.startsWith('@cf/'))
+    || (provider !== 'cohere' && /^command-(a|r)/i.test(trimmed))
+    || (provider === 'openai' && /^(gemini-|@cf\/|llama-|deepseek-|command-)/i.test(trimmed))
+    || (provider === 'groq' && /^gemini-/i.test(trimmed))
+    || (provider === 'deepseek' && !/deepseek/i.test(trimmed))
+  );
+
+  if (needsVision && desc.defaultVisionModel) {
+    if (!trimmed || isForeignModel) return desc.defaultVisionModel;
+    // Groq text defaults (gpt-oss / llama-3.3 / qwen3) do NOT accept image_url — auto-switch to vision model.
+    if (provider === 'groq' && !/(vision|vl|scout|maverick|llama-4)/i.test(trimmed)) {
+      return desc.defaultVisionModel;
+    }
+    if (provider === 'openrouter' && !/(gemma-3|vl|vision|gemini|gpt-4o|claude-3|llama-4)/i.test(trimmed)) {
+      return desc.defaultVisionModel;
+    }
+  }
+
+  if (!trimmed || isForeignModel) return desc.defaultModel;
+  return trimmed;
 }
 
 /** Splits comma-, semicolon-, or newline-separated secret strings into deduplicated clean keys. */
@@ -387,45 +495,68 @@ export function resolveKeyPool(env: AiRouterEnv, request?: Request, overridePayl
     // User-supplied keys (placed first inside each provider so user choice takes priority)
     const userEntries = (overrides.keys ?? []).filter((k) => k.provider === provider);
     userEntries.forEach((entry, idx) => {
-      if (seenKeys.has(entry.apiKey)) return;
-      seenKeys.add(entry.apiKey);
-      const keyId = `user:${provider}:${entry.id}`;
-      const baseUrl = normalizeProviderBaseUrl(provider, entry.baseUrl);
-      const model = entry.model?.trim() || providerModel;
+      const guarded = enforceKeyPrefixRouting(provider, entry.apiKey, entry.baseUrl);
+      if (guarded.redirectedFrom) {
+        console.warn(
+          `[aiRouter] Auto-redirected key ${maskApiKey(entry.apiKey)} from provider=${guarded.redirectedFrom} to provider=${guarded.provider} (${guarded.baseUrl})`,
+        );
+      }
+      const targetProvider = guarded.provider;
+      const keyId = `user:${targetProvider}:${entry.id}`;
+      if (slots.some((s) => s.provider === targetProvider && s.apiKey === entry.apiKey)) return;
+      const targetDesc = PROVIDER_DESCRIPTORS[targetProvider];
+      const targetProviderModel = selectedModels[targetProvider]?.trim() || targetDesc.defaultModel;
+      const rawModel = guarded.redirectedFrom ? targetProviderModel : (entry.model?.trim() || targetProviderModel);
+      const model = resolveSafeModelForSlot(targetProvider, rawModel, ['text']);
       const slot: ResolvedKeySlot = {
         keyId,
-        provider,
-        label: entry.label?.trim() || `User #${idx + 1}`,
+        provider: targetProvider,
+        label: entry.label?.trim() || (guarded.redirectedFrom ? `Auto (${targetDesc.shortName})` : `User #${idx + 1}`),
         apiKey: entry.apiKey,
         source: 'user',
-        enabled: entry.enabled !== false && !disabledSet.has(keyId),
+        enabled: entry.enabled !== false && !disabledSet.has(keyId) && !disabledSet.has(`user:${provider}:${entry.id}`),
         model,
-        baseUrl,
+        baseUrl: guarded.baseUrl,
         accountId: entry.accountId?.trim() || cfAccountId || undefined,
       };
-      byProvider[provider].push(slot);
+      byProvider[targetProvider].push(slot);
       slots.push(slot);
     });
 
-    // Server keys from Cloudflare Secrets / .env
+    // Server keys from Cloudflare Secrets / .env (respects optional <PROVIDER>_BASE_URL, e.g. OPENAI_BASE_URL)
+    const envBaseUrl = desc.envBaseUrl && typeof env[desc.envBaseUrl] === 'string'
+      ? (env[desc.envBaseUrl] as string).trim()
+      : undefined;
     const serverKeys = collectServerKeysForProvider(env, provider);
     serverKeys.forEach((apiKey, idx) => {
-      if (seenKeys.has(apiKey)) return;
-      seenKeys.add(apiKey);
-      // Cloudflare REST API requires CF_ACCOUNT_ID to work
-      const keyId = `server:${provider}#${idx + 1}`;
+      const guarded = enforceKeyPrefixRouting(provider, apiKey, envBaseUrl);
+      if (guarded.redirectedFrom) {
+        console.warn(
+          `[aiRouter] Auto-redirected server key ${maskApiKey(apiKey)} from provider=${guarded.redirectedFrom} to provider=${guarded.provider} (${guarded.baseUrl})`,
+        );
+      }
+      const targetProvider = guarded.provider;
+      if (seenKeys.has(`${targetProvider}:${apiKey}`) || slots.some((s) => s.provider === targetProvider && s.apiKey === apiKey)) {
+        return;
+      }
+      seenKeys.add(`${targetProvider}:${apiKey}`);
+      const targetDesc = PROVIDER_DESCRIPTORS[targetProvider];
+      const targetProviderModel = selectedModels[targetProvider]?.trim() || targetDesc.defaultModel;
+      const keyId = guarded.redirectedFrom
+        ? `server:${targetProvider}#from_${guarded.redirectedFrom}_${idx + 1}`
+        : `server:${targetProvider}#${idx + 1}`;
       const slot: ResolvedKeySlot = {
         keyId,
-        provider,
-        label: `Key #${idx + 1}`,
+        provider: targetProvider,
+        label: guarded.redirectedFrom ? `Key #${idx + 1} (auto)` : `Key #${idx + 1}`,
         apiKey,
         source: 'server',
-        enabled: !disabledSet.has(keyId),
-        model: providerModel,
-        baseUrl: desc.defaultBaseUrl,
-        accountId: provider === 'cloudflare' ? cfAccountId || undefined : undefined,
+        enabled: !disabledSet.has(keyId) && !disabledSet.has(`server:${provider}#${idx + 1}`),
+        model: resolveSafeModelForSlot(targetProvider, targetProviderModel, ['text']),
+        baseUrl: guarded.baseUrl,
+        accountId: targetProvider === 'cloudflare' ? cfAccountId || undefined : undefined,
       };
-      byProvider[provider].push(slot);
+      byProvider[targetProvider].push(slot);
       slots.push(slot);
     });
   }
@@ -706,8 +837,11 @@ export function classifyFailure(status: number | null, message: string): {
     }
     return { healthStatus: 'cooldown', retryable: true, reason: '429 Rate Limit' };
   }
-  if (status === 403 && (m.includes('quota') || m.includes('exhausted') || m.includes('limit') || m.includes('billing'))) {
-    return { healthStatus: 'exhausted_daily', retryable: true, reason: '403 Quota Exceeded' };
+  if (status === 403) {
+    if (m.includes('quota') || m.includes('exhausted') || m.includes('limit') || m.includes('billing')) {
+      return { healthStatus: 'exhausted_daily', retryable: true, reason: '403 Quota Exceeded' };
+    }
+    return { healthStatus: 'invalid', retryable: true, reason: '403 Auth/Access Denied' };
   }
   if (status === 503 || status === 529 || m.includes('overloaded') || m.includes('temporarily unavailable')) {
     return { healthStatus: 'cooldown', retryable: true, reason: `${status ?? 503} Overloaded` };
@@ -854,13 +988,15 @@ export function selectCandidates(
     capabilities?: AiCapability[];
     preferredProvider?: AiProviderId;
     allowFailover?: boolean;
+    strategyOverride?: RoutingStrategy;
   } = {},
 ): ResolvedKeySlot[] {
   const required = opts.capabilities ?? ['text'];
   const effectiveFailover = opts.allowFailover ?? pool.prefs.autoFailover;
+  const strategy = opts.strategyOverride ?? pool.prefs.strategy;
 
   let providerList: AiProviderId[];
-  if (pool.prefs.strategy === 'free_first') {
+  if (strategy === 'free_first') {
     providerList = [...FREE_FIRST_PROVIDER_ORDER];
   } else {
     providerList = [...pool.prefs.providerOrder];
@@ -874,9 +1010,12 @@ export function selectCandidates(
   const result: ResolvedKeySlot[] = [];
   for (const provider of providerList) {
     if (!supportsCapabilities(provider, required)) continue;
-    const orderedKeys = orderProviderKeys(provider, pool.byProvider[provider], pool.prefs.strategy);
+    const orderedKeys = orderProviderKeys(provider, pool.byProvider[provider], strategy);
     if (orderedKeys.length === 0) continue;
-    result.push(...orderedKeys);
+    result.push(...orderedKeys.map((slot) => ({
+      ...slot,
+      model: resolveSafeModelForSlot(slot.provider, slot.model, required),
+    })));
     if (!effectiveFailover) break;
   }
 
@@ -892,6 +1031,7 @@ export function buildRouteMeta(
   ttfbMs: number | null,
   failoverChain: FailoverAttemptLog[],
   strategy: RoutingStrategy,
+  endpointUrl?: string,
 ): AiRouteMeta {
   const rec = getOrCreateHealth(slot.keyId, slot.provider);
   return {
@@ -902,6 +1042,7 @@ export function buildRouteMeta(
     maskedKey: maskApiKey(slot.apiKey),
     source: slot.source,
     model: slot.model,
+    endpointUrl: endpointUrl ?? (slot.source === 'binding' ? 'env.AI' : slot.baseUrl),
     latencyMs: Math.round(latencyMs),
     ttfbMs: ttfbMs !== null ? Math.round(ttfbMs) : null,
     fromFallback: failoverChain.length > 0,

@@ -183,6 +183,18 @@ export function maskClientKey(raw: string): string {
   return `${s.slice(0, len)}...${s.slice(-4)}`;
 }
 
+/** Detects the likely provider from a pasted API key prefix so users never save keys under the wrong card. */
+export function detectClientKeyProvider(rawKey: string): AiProviderId | null {
+  const k = rawKey.trim();
+  if (/^(tc_live_|tc_test_)/i.test(k)) return 'tooken';
+  if (/^sk-or-/i.test(k)) return 'openrouter';
+  if (/^gsk_/i.test(k)) return 'groq';
+  if (/^nvapi-/i.test(k)) return 'nvidia';
+  if (/^AIza/i.test(k)) return 'gemini';
+  if (/^sk-proj-/i.test(k)) return 'openai';
+  return null;
+}
+
 /** Formats a compact telemetry badge string from route metadata. */
 export function formatRouteBadge(meta?: AiRouteMeta | null): string | null {
   if (!meta) return null;
@@ -190,9 +202,9 @@ export function formatRouteBadge(meta?: AiRouteMeta | null): string | null {
   if (meta.fromFallback && meta.failoverChain.length > 0) {
     const lastFail = meta.failoverChain[meta.failoverChain.length - 1];
     const reasonTag = lastFail.status ? `${lastFail.status}` : lastFail.reason;
-    return `↻ Auto-Failover: ${lastFail.provider} ${lastFail.keyLabel} (${reasonTag}) → ${meta.providerName} ${meta.keyLabel} · ${ms}`;
+    return `↻ Failover: ${lastFail.provider} ${lastFail.keyLabel} (${reasonTag}) → ${meta.providerName} ${meta.keyLabel} (${meta.model}) · ${ms}`;
   }
-  return `⚡ ${meta.providerName} ${meta.keyLabel} · ${ms}`;
+  return `⚡ ${meta.providerName} ${meta.keyLabel} (${meta.model}) · ${ms}`;
 }
 
 export async function fetchProvidersSnapshot(): Promise<ProvidersApiResponse> {

@@ -350,6 +350,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
             thinkingLevel,
             maxOutputTokens,
             capabilities,
+            strategyOverride: action === 'map_chunk' ? 'round_robin' : undefined,
             ttfbTimeoutMs: action === 'blueprint' ? 18_000 : 12_000,
           },
           (event) => {

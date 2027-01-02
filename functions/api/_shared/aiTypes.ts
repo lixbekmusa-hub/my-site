@@ -137,7 +137,9 @@ export interface FailoverAttemptLog {
   provider: AiProviderId;
   keyId: string;
   keyLabel: string;
+  maskedKey?: string;
   model: string;
+  endpointUrl?: string;
   status: number | null;
   reason: string;
   latencyMs: number;
@@ -151,6 +153,7 @@ export interface AiRouteMeta {
   maskedKey: string;
   source: KeySourceKind;
   model: string;
+  endpointUrl?: string;
   latencyMs: number;
   ttfbMs: number | null;
   fromFallback: boolean;
@@ -168,6 +171,7 @@ export interface ProviderDescriptor {
   role: string;
   envPlural: string;
   envSingle: string;
+  envBaseUrl?: string;
   envExtras?: string[];
   defaultBaseUrl: string;
   defaultModel: string;
@@ -282,6 +286,7 @@ export const PROVIDER_DESCRIPTORS: Record<AiProviderId, ProviderDescriptor> = {
     role: 'OpenAI-совместимый шлюз с живым балансом (/v1/balance), vision и /v1/audio/speech.',
     envPlural: 'TOOKEN_API_KEYS',
     envSingle: 'TOOKEN_API_KEY',
+    envBaseUrl: 'TOOKEN_BASE_URL',
     defaultBaseUrl: 'https://tooken.club/v1',
     defaultModel: 'gpt-4o-mini',
     defaultVisionModel: 'gpt-4o-mini',
@@ -327,6 +332,7 @@ export const PROVIDER_DESCRIPTORS: Record<AiProviderId, ProviderDescriptor> = {
     role: 'Высокоскоростные открытые модели через NVIDIA API с жёстким таймаутом.',
     envPlural: 'NVIDIA_API_KEYS',
     envSingle: 'NVIDIA_API_KEY',
+    envBaseUrl: 'NVIDIA_BASE_URL',
     defaultBaseUrl: 'https://integrate.api.nvidia.com/v1',
     defaultModel: 'meta/llama-3.3-70b-instruct',
     suggestedModels: [
@@ -350,6 +356,7 @@ export const PROVIDER_DESCRIPTORS: Record<AiProviderId, ProviderDescriptor> = {
     role: 'Cohere v2 Chat API (Command A / R) — надёжный текстовый резерв (1000 req/mo trial).',
     envPlural: 'COHERE_API_KEYS',
     envSingle: 'COHERE_API_KEY',
+    envBaseUrl: 'COHERE_BASE_URL',
     defaultBaseUrl: 'https://api.cohere.com/v2',
     defaultModel: 'command-a-03-2025',
     suggestedModels: ['command-a-03-2025', 'command-r-plus-08-2024', 'command-r-08-2024'],
@@ -369,6 +376,7 @@ export const PROVIDER_DESCRIPTORS: Record<AiProviderId, ProviderDescriptor> = {
     role: 'Резервный флагман для текста, vision, JSON-схем и озвучки TTS.',
     envPlural: 'OPENAI_API_KEYS',
     envSingle: 'OPENAI_API_KEY',
+    envBaseUrl: 'OPENAI_BASE_URL',
     defaultBaseUrl: 'https://api.openai.com/v1',
     defaultModel: 'gpt-4o-mini',
     defaultVisionModel: 'gpt-4o-mini',
@@ -390,6 +398,7 @@ export const PROVIDER_DESCRIPTORS: Record<AiProviderId, ProviderDescriptor> = {
     role: 'Экономичный текстовый резерв для разбора кода, сетей и учебных конспектов.',
     envPlural: 'DEEPSEEK_API_KEYS',
     envSingle: 'DEEPSEEK_API_KEY',
+    envBaseUrl: 'DEEPSEEK_BASE_URL',
     defaultBaseUrl: 'https://api.deepseek.com/v1',
     defaultModel: 'deepseek-chat',
     suggestedModels: ['deepseek-chat', 'deepseek-reasoner'],

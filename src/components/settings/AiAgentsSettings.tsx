@@ -34,6 +34,7 @@ import {
   type RoutingStrategy,
 } from '../../../functions/api/_shared/aiTypes';
 import {
+  detectClientKeyProvider,
   fetchProvidersSnapshot,
   loadClientAiRouterState,
   maskClientKey,
@@ -240,16 +241,28 @@ export function AiAgentsSettings({
     try {
       const res = await postProvidersAction<{
         ok: boolean;
-        result?: { ok: boolean; latencyMs: number | null; error?: string; quotaLabel?: string | null };
+        result?: {
+          ok: boolean;
+          provider?: AiProviderId;
+          maskedKey?: string;
+          endpointUrl?: string;
+          status?: number | null;
+          latencyMs: number | null;
+          error?: string;
+          quotaLabel?: string | null;
+        };
         snapshot?: ProvidersApiResponse;
       }>({ action: 'ping_key', keyId, provider });
       if (res.snapshot) setSnapshot(res.snapshot);
-      if (res.result?.ok) {
+      const r = res.result;
+      const endpointTag = r?.endpointUrl ? ` · ${r.endpointUrl}` : '';
+      const keyTag = r?.maskedKey ? ` · ${r.maskedKey}` : '';
+      if (r?.ok) {
         playSound('success');
-        setNotice(`${PROVIDER_DESCRIPTORS[provider].shortName}: ${res.result.latencyMs ?? 0}ms · OK${res.result.quotaLabel ? ` (${res.result.quotaLabel})` : ''}`);
+        setNotice(`[provider=${r.provider ?? provider}]${endpointTag}${keyTag} · HTTP ${r.status ?? 200} (${r.latencyMs ?? 0}ms)${r.quotaLabel ? ` · ${r.quotaLabel}` : ''}`);
       } else {
         playSound('alert');
-        setNotice(`${PROVIDER_DESCRIPTORS[provider].shortName}: ${res.result?.error ?? 'Ошибка проверки'}`);
+        setNotice(r?.error ?? `${PROVIDER_DESCRIPTORS[provider].shortName}: Ошибка проверки`);
       }
     } catch (err) {
       playSound('alert');
@@ -339,28 +352,50 @@ export function AiAgentsSettings({
     const customBase = baseUrlDraft.trim();
     const accountId = accountIdDraft.trim();
     const baseLabel = labelDraft.trim();
+    const hasCustomNonOpenAiProxy = Boolean(customBase && !/^https?:\/\/api\.openai\.com\b/i.test(customBase));
+    const redirectedNames = new Set<string>();
+
     persistRouter((prev) => {
-      const existingCount = prev.userKeys.filter((k) => k.provider === provider).length;
-      const additions = parsed.map((apiKey, idx) => ({
-        id: `${Date.now().toString(36)}_${idx}`,
-        provider,
-        apiKey,
-        label: baseLabel ? (parsed.length > 1 ? `${baseLabel} #${idx + 1}` : baseLabel) : `User #${existingCount + idx + 1}`,
-        baseUrl: customBase || undefined,
-        accountId: provider === 'cloudflare' && accountId ? accountId : undefined,
-        enabled: true,
-      }));
+      const additions = parsed.map((apiKey, idx) => {
+        const detected = detectClientKeyProvider(apiKey);
+        const shouldRedirect = Boolean(
+          detected
+          && detected !== provider
+          && (detected === 'gemini' || !hasCustomNonOpenAiProxy),
+        );
+        const targetProvider = shouldRedirect && detected ? detected : provider;
+        if (shouldRedirect && detected) {
+          redirectedNames.add(`${PROVIDER_DESCRIPTORS[detected].shortName} (${PROVIDER_DESCRIPTORS[detected].defaultBaseUrl})`);
+        }
+        const existingCount = prev.userKeys.filter((k) => k.provider === targetProvider).length;
+        const resolvedBaseUrl = shouldRedirect && detected
+          ? PROVIDER_DESCRIPTORS[detected].defaultBaseUrl
+          : (customBase || undefined);
+        return {
+          id: `${Date.now().toString(36)}_${idx}`,
+          provider: targetProvider,
+          apiKey,
+          label: baseLabel ? (parsed.length > 1 ? `${baseLabel} #${idx + 1}` : baseLabel) : `User #${existingCount + idx + 1}`,
+          baseUrl: resolvedBaseUrl,
+          accountId: targetProvider === 'cloudflare' && accountId ? accountId : undefined,
+          enabled: true,
+        };
+      });
       return {
         ...prev,
         userKeys: [...prev.userKeys, ...additions],
-        customBaseUrls: customBase
+        customBaseUrls: customBase && redirectedNames.size === 0
           ? { ...prev.customBaseUrls, [provider]: customBase }
           : prev.customBaseUrls,
       };
     });
     setBulkKeysDraft('');
     setLabelDraft('');
-    setNotice(`Добавлено ключей (${PROVIDER_DESCRIPTORS[provider].shortName}): ${parsed.length}`);
+    if (redirectedNames.size > 0) {
+      setNotice(`Ключи (${parsed.length}) автоматически направлены к правильному провайдеру: ${[...redirectedNames].join(', ')}.`);
+    } else {
+      setNotice(`Добавлено ключей (${PROVIDER_DESCRIPTORS[provider].shortName}): ${parsed.length}`);
+    }
   };
 
   const handleDeleteUserKey = (userKeyId: string) => {
@@ -764,11 +799,16 @@ export function AiAgentsSettings({
                                 <span className="font-bold text-warm-900 dark:text-amber-50">{k.label}</span>
                                 <span className="opacity-70">{k.maskedKey}</span>
                                 <span className="opacity-60">[{k.source}]</span>
+                                {k.baseUrl && (
+                                  <span className="text-[10px] opacity-65 truncate max-w-[190px]" title={k.baseUrl}>
+                                    {k.baseUrl}
+                                  </span>
+                                )}
                                 {k.rateLimitInfo?.quotaLabel && (
                                   <span className="text-emerald-700 dark:text-emerald-300">{k.rateLimitInfo.quotaLabel}</span>
                                 )}
                                 {k.lastError && (
-                                  <span className="text-rose-700 dark:text-rose-300 truncate max-w-[220px]" title={k.lastError}>
+                                  <span className="text-rose-700 dark:text-rose-300 truncate max-w-[260px]" title={k.lastError}>
                                     {k.lastError}
                                   </span>
                                 )}
@@ -828,6 +868,20 @@ export function AiAgentsSettings({
                         placeholder={`Вставьте один или несколько ключей (${maskClientKey('tc_live_example_1234')})`}
                         className="w-full rounded-lg border border-[color:var(--ng-border)] bg-warm-50 dark:bg-black/40 p-2 text-xs font-mono text-warm-900 dark:text-amber-50"
                       />
+                      {(() => {
+                        const detectedSet = new Set(
+                          parseMultilineKeysInput(bulkKeysDraft)
+                            .map((k) => detectClientKeyProvider(k))
+                            .filter((p): p is AiProviderId => Boolean(p && p !== providerId)),
+                        );
+                        if (detectedSet.size === 0) return null;
+                        const names = [...detectedSet].map((p) => `${PROVIDER_DESCRIPTORS[p].name} → ${PROVIDER_DESCRIPTORS[p].defaultBaseUrl}`).join(', ');
+                        return (
+                          <div className="rounded-lg border border-amber-500/50 bg-amber-500/12 px-2.5 py-2 text-[11px] text-amber-900 dark:text-amber-100">
+                            Обнаружен ключ другого провайдера: <span className="font-mono font-bold">{names}</span>. При нажатии «Добавить в пул» он автоматически пойдёт на правильный Base URL (не на api.openai.com).
+                          </div>
+                        );
+                      })()}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <input
                           type="text"

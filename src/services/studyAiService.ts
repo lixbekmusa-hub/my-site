@@ -135,6 +135,12 @@ async function postSseJson<T>(
           } as { stage?: string; approxTokens?: number; elapsedMs?: number; message?: string });
         } else if (eventName === 'complete') {
           finalData = parsed.data as T;
+          const route = parsed.route as { provider?: string; model?: string; maskedKey?: string; endpointUrl?: string; latencyMs?: number } | undefined;
+          if (route?.provider) {
+            console.info(
+              `[study] [provider=${route.provider}] ${route.endpointUrl || ''} · model=${route.model || ''} · key=${route.maskedKey || ''} · HTTP 200 (${route.latencyMs ?? 0}ms)`,
+            );
+          }
         } else if (eventName === 'error') {
           const status = typeof parsed.status === 'number' ? parsed.status : undefined;
           const code = typeof parsed.code === 'string' ? parsed.code : undefined;
@@ -528,15 +534,61 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
   const MAP_REDUCE_THRESHOLD = 12_000;
   const MAX_MAP_CHUNKS = 30;
 
+  const MAP_CHECKPOINT_KEY = 'netguard_study_map_checkpoint_v1';
+  const buildDocFingerprint = (title: string, text: string): string => {
+    const sample = `${title}|${text.length}|${text.slice(0, 180)}|${text.slice(-180)}`;
+    let hash = 2166136261;
+    for (let i = 0; i < sample.length; i += 1) {
+      hash ^= sample.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `mr_${(hash >>> 0).toString(36)}_${text.length}`;
+  };
+  const loadMapCheckpoint = (fp: string): string[] => {
+    try {
+      const raw = window.localStorage.getItem(MAP_CHECKPOINT_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as { fp?: string; summaries?: unknown };
+      if (parsed.fp !== fp || !Array.isArray(parsed.summaries)) return [];
+      return parsed.summaries.filter((s): s is string => typeof s === 'string');
+    } catch {
+      return [];
+    }
+  };
+  const saveMapCheckpoint = (fp: string, summaries: string[]) => {
+    try {
+      window.localStorage.setItem(MAP_CHECKPOINT_KEY, JSON.stringify({ fp, summaries, updatedAt: Date.now() }));
+    } catch {
+      // Non-fatal if storage quota is full
+    }
+  };
+  const clearMapCheckpoint = () => {
+    try {
+      window.localStorage.removeItem(MAP_CHECKPOINT_KEY);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  let mapFingerprint = '';
   if (extractedText.length > MAP_REDUCE_THRESHOLD) {
     const allChunks = splitIntoOverlappingChunks(extractedText, 10_000, 1_000);
     const chunks = allChunks.slice(0, MAX_MAP_CHUNKS);
     if (allChunks.length > MAX_MAP_CHUNKS) {
       pushLog(`⚠ Документ очень большой (${allChunks.length} фрагментов): разобраны первые ${MAX_MAP_CHUNKS}.`, 'map', 64);
     }
-    pushLog(`Полный Map-Reduce разбор (${chunks.length} перекрывающихся фрагментов, без потерь)…`, 'map', 64);
-    const mapSummaries: string[] = [];
-    for (let i = 0; i < chunks.length; i += 1) {
+    mapFingerprint = buildDocFingerprint(rawTitle, extractedText);
+    const mapSummaries = loadMapCheckpoint(mapFingerprint).slice(0, chunks.length);
+    if (mapSummaries.length > 0 && mapSummaries.length < chunks.length) {
+      pushLog(`↻ Восстановлен чекпоинт Map-Reduce: продолжение с ${mapSummaries.length + 1}/${chunks.length} фрагмента`, 'map', Math.round(64 + (mapSummaries.length / chunks.length) * 14));
+    } else if (mapSummaries.length >= chunks.length) {
+      pushLog(`↻ Все ${chunks.length}/${chunks.length} фрагментов найдены в чекпоинте — переходим к плану курса`, 'map', 78);
+    } else {
+      pushLog(`Полный Map-Reduce разбор (${chunks.length} перекрывающихся фрагментов, ротация ключей)…`, 'map', 64);
+    }
+
+    const MAX_CHUNK_RETRIES = 2;
+    for (let i = mapSummaries.length; i < chunks.length; i += 1) {
       if (opts.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
       const chunk = chunks[i];
       opts.onProgress({
@@ -545,7 +597,8 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
         percent: Math.round(64 + ((i + 1) / chunks.length) * 14),
         logs: [...logs],
       });
-      const mapped = await postSseJson<{
+
+      let mapped: {
         markerRange?: string;
         summary?: string;
         keyConcepts?: string[];
@@ -553,18 +606,49 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
         formulasAndCommands?: string[];
         factsAndExamples?: string[];
         examTraps?: string[];
-      }>(
-        '/api/study/analyze',
-        {
-          action: 'map_chunk',
-          sourceKind: opts.sourceKind,
-          title: rawTitle,
-          markerRange: chunk.markerRange,
-          chunkText: chunk.text,
-        },
-        undefined,
-        opts.signal,
-      );
+      } | null = null;
+      let lastChunkErr = '';
+
+      for (let attempt = 0; attempt <= MAX_CHUNK_RETRIES; attempt += 1) {
+        if (opts.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+        if (attempt > 0) {
+          const isRateLimit = /429|RATE_LIMIT|quota/i.test(lastChunkErr);
+          const backoffMs = isRateLimit ? Math.min(8000, 3500 * attempt) : 1500 * attempt;
+          pushLog(`↻ Пауза ${Math.round(backoffMs / 1000)}с и повтор ${attempt}/${MAX_CHUNK_RETRIES} для фрагмента ${i + 1}/${chunks.length}…`, 'map', Math.round(64 + (i / chunks.length) * 14));
+          await waitMs(backoffMs, opts.signal);
+        }
+        try {
+          mapped = await postSseJson(
+            '/api/study/analyze',
+            {
+              action: 'map_chunk',
+              sourceKind: opts.sourceKind,
+              title: rawTitle,
+              markerRange: chunk.markerRange,
+              chunkText: chunk.text,
+            },
+            (tick) => {
+              if (tick.stage === 'failover' && tick.message) {
+                pushLog(tick.message, 'map', Math.round(64 + ((i + 0.5) / chunks.length) * 14));
+              }
+            },
+            opts.signal,
+          );
+          break;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          lastChunkErr = err instanceof Error ? err.message : 'ошибка фрагмента';
+          pushLog(`[WARN] Фрагмент ${i + 1}/${chunks.length}, попытка ${attempt + 1}: ${lastChunkErr}`, 'map', Math.round(64 + (i / chunks.length) * 14));
+        }
+      }
+
+      if (!mapped) {
+        saveMapCheckpoint(mapFingerprint, mapSummaries);
+        throw new Error(
+          `Прогресс сохранён (${mapSummaries.length}/${chunks.length} фрагментов). Повторите запуск, чтобы продолжить с ${mapSummaries.length + 1}/${chunks.length}. Причина: ${lastChunkErr}`,
+        );
+      }
+
       mapSummaries.push([
         `### ${mapped.markerRange || chunk.markerRange}`,
         mapped.summary || '',
@@ -574,6 +658,7 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
         mapped.factsAndExamples?.length ? `Факты и примеры:\n- ${mapped.factsAndExamples.join('\n- ')}` : '',
         mapped.examTraps?.length ? `Ловушки:\n- ${mapped.examTraps.join('\n- ')}` : '',
       ].filter(Boolean).join('\n'));
+      saveMapCheckpoint(mapFingerprint, mapSummaries);
     }
     mapSummary = mapSummaries.join('\n\n');
     blueprintInputText = mapSummary;
@@ -634,6 +719,7 @@ export async function runStudyIngestPipeline(opts: RunIngestOptions): Promise<{
   };
 
   await saveStudySource(source);
+  if (mapFingerprint) clearMapCheckpoint();
   opts.onSourceCreated?.(source);
   pushLog(`План готов: ${blueprint.lessonOutlines.length} уроков (${blueprint.detectedLanguage})`, 'lessons', 82);
 

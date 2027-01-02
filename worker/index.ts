@@ -45,17 +45,24 @@ export interface WorkerEnv extends AiRouterEnv {
   OPENROUTER_API_KEYS?: string;
   TOOKEN_API_KEY?: string;
   TOOKEN_API_KEYS?: string;
+  TOOKEN_BASE_URL?: string;
+  GROQ_BASE_URL?: string;
+  OPENROUTER_BASE_URL?: string;
   CF_AI_API_TOKEN?: string;
   CF_AI_API_TOKENS?: string;
   CF_ACCOUNT_ID?: string;
   NVIDIA_API_KEY?: string;
   NVIDIA_API_KEYS?: string;
+  NVIDIA_BASE_URL?: string;
   COHERE_API_KEY?: string;
   COHERE_API_KEYS?: string;
+  COHERE_BASE_URL?: string;
   OPENAI_API_KEY?: string;
   OPENAI_API_KEYS?: string;
+  OPENAI_BASE_URL?: string;
   DEEPSEEK_API_KEY?: string;
   DEEPSEEK_API_KEYS?: string;
+  DEEPSEEK_BASE_URL?: string;
   FISH_AUDIO_API_KEY?: string;
   ELEVENLABS_API_KEY?: string;
 }
