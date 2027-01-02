@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { VoiceModelImporter } from '../settings/VoiceModelImporter';
 import {
   AlertTriangle,
   Bell,
@@ -1251,6 +1252,11 @@ export function AgentSettingsPanel({
             >
               <div className="font-sans font-semibold text-xs">Трассировка звука (живой статус)</div>
               <div className="leading-relaxed break-words">{voiceStatus.traceLine}</div>
+              <div className="leading-relaxed break-words text-[10px] text-warm-600 dark:text-amber-200/70">
+                Профайлер: Кэш: {voiceStatus.timings.cacheMs !== null ? `${voiceStatus.timings.cacheMs} мс` : '—'} | Синтез TTS:{' '}
+                {voiceStatus.timings.synthMs !== null ? `${voiceStatus.timings.synthMs} мс` : '—'} | Старт звука:{' '}
+                {voiceStatus.timings.startMs !== null ? `${voiceStatus.timings.startMs} мс` : '—'} | Движок: {voiceStatus.timings.engine}
+              </div>
               {voiceStatus.lastError && (
                 <div className="flex items-start gap-1.5 pt-1 text-rose-700 dark:text-rose-300 font-sans text-xs">
                   <AlertTriangle size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
@@ -1394,6 +1400,8 @@ export function AgentSettingsPanel({
                 </label>
               </div>
             </div>
+
+            <VoiceModelImporter />
           </section>
 
           {/* 4. Permissions */}

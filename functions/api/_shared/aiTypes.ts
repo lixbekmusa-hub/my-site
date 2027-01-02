@@ -219,7 +219,7 @@ export const PROVIDER_DESCRIPTORS: Record<AiProviderId, ProviderDescriptor> = {
     defaultBaseUrl: 'https://generativelanguage.googleapis.com',
     defaultModel: 'gemini-helium',
     defaultVisionModel: 'gemini-helium',
-    defaultTtsModel: 'gemini-3.8-flash-lite-tts',
+    defaultTtsModel: 'gemini-3.8-flash-tts',
     suggestedModels: ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-neon', 'gemini-4-hydrogen'],
     supportsVision: true,
     supportsAudio: true,
